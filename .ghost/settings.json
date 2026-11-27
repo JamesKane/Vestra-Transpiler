@@ -1,0 +1,19 @@
+{
+  "gates": {
+    "test": {
+      "command": "cmake --build build/debug -j && ctest --test-dir build/debug -j8",
+      "parser": "ctest",
+      "expectedSeconds": 300,
+      "description": "Build build/debug (system CMake, never cmake-build-debug) and run ctest. HANDOFF.md, Verifying a change."
+    },
+    "sweep": {
+      "command": "./scripts/sweep_codegen_corpus.sh --build --compare build/sweep/before.txt",
+      "expectedSeconds": 300,
+      "description": "Codegen corpus sweep against the baseline taken before the change (see the vestra-gate skill for taking it). Report TOTAL DIVERGENT LINES before and after."
+    }
+  },
+  "autopilot": {
+    "decisions": "recommended",
+    "escalate": "changing the language itself (VESTRA_DRAFT*.md, VESTRA_ANNEX_A.md) or a decision HANDOFF.md records; deciding which side of a bootstrap/self-hosted difference is the reference; anything in ../Vestra-POC beyond the spike; anything that can't be undone"
+  }
+}
