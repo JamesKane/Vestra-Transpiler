@@ -15,5 +15,23 @@
   "autopilot": {
     "decisions": "recommended",
     "escalate": "changing the language itself (VESTRA_DRAFT*.md, VESTRA_ANNEX_A.md) or a decision HANDOFF.md records; deciding which side of a bootstrap/self-hosted difference is the reference; anything in ../Vestra-POC beyond the spike; anything that can't be undone"
-  }
+  },
+  "corpus": [
+    {
+      "name": "spec",
+      "files": [
+        "VESTRA_ANNEX_A.md",
+        "VESTRA_DRAFT_3_4.md",
+        "VESTRA_DRAFT_3_3.md",
+        "VESTRA_DRAFT.md"
+      ]
+    },
+    {
+      "name": "gaps",
+      "files": [
+        "SPEC_GAPS.md",
+        "HANDOFF.md"
+      ]
+    }
+  ]
 }
