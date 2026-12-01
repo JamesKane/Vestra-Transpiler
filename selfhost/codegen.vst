@@ -10314,7 +10314,7 @@ func tyAddSymSpelling(_ env: inout TyEnv, _ name: String, _ sp: String) using Al
 func emitAssign(_ env: inout TyEnv, _ indent: Str, _ op: Str, _ t: Vec[Nd], _ v: Vec[Nd]) using Alloc, Log {
     print(indent)
     // §4 `x /= y` and `x %= y` check the divisor as `/` and `%` do.
-    if (streq(op, "/=") || streq(op, "%=")) && !divisorIsSafe(v) {
+    if (streq(op, "/=") && !divisorIsSafe(v)) || streq(op, "%=") {
         if streq(op, "/=") { print("__vstr::idiv_assign(") } else { print("__vstr::irem_assign(") }
         emitBoxed(env, t)
         print(", ")
@@ -13483,7 +13483,13 @@ func tryEmitScalarCast(_ env: inout TyEnv, _ callee: Vec[Nd], _ args: Vec[Nd]) u
     if args.len() != 1 { return false }
     let nm = identBaseName(callee)
     if !tyIsNumeric(nm) { return false }
-    print("static_cast<")
+    // §4 a float converted to an integer type is checked, as `x.to[T]()` is.
+    let from = tyInferBoxed(env, argValue(args.get(0) ?? Nd.wildcard))
+    if tyIsInt(own(nm)) && (streq(from, "Float32") || streq(from, "Float64")) {
+        print("__vstr::num_to<")
+    } else {
+        print("static_cast<")
+    }
     print(cppNamed(nm))
     print(">(")
     emitArgList(env, args)
@@ -14915,7 +14921,8 @@ func emitBinary(_ env: inout TyEnv, _ op: Str, _ l: Vec[Nd], _ r: Vec[Nd]) using
     }
     // §4 division or remainder by zero traps: unless the divisor is a
     // nonzero literal, the prelude's idiv / irem check it.
-    if (streq(op, "/") || streq(op, "%")) && !divisorIsSafe(r) {
+    // `%` always does: C++ has no `%` on a float, and irem gives fmod.
+    if (streq(op, "/") && !divisorIsSafe(r)) || streq(op, "%") {
         if streq(op, "/") { print("__vstr::idiv(") } else { print("__vstr::irem(") }
         emitBoxed(env, l)
         print(", ")

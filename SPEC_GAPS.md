@@ -82,6 +82,7 @@ Each gap has one of four kinds:
 | §4 | `Enum.from(raw)` discriminants | weaker | `E.from(raw)` takes any integer and yields `E?`, but a case's discriminant is just its declaration index, and an enum whose cases carry payloads has none: the draft gives enums no explicit discriminants or raw type (see "Spec holes"). |
 | §4, §12.1 | An interpolation folds to `StrConst` in a comptime context | weaker | In a `const` initializer, an interpolation whose every value folds (integers, floats, `Bool`, strings, other consts) is a `StrConst`: it emits as one literal, allocates nothing, and needs no `Alloc`. Values render as the runtime `{}` format would. Other comptime contexts (a `comptime func` body, `comptime { }`) still build a `String`. The self-hosted compilers don't fold strings. A `const` annotated `String` lowers to an immutable `inline const std::string` (built at startup, not at compile time). |
 | §4 | `StrConst` copies freely | weaker | A `StrConst` is Trivial, as are `Ptr[T]` and `MutPtr[T]`: each copies at every use, so one may go to two `sink` parameters. The self-hosted checker doesn't know `StrConst` as a written type, so it rejects a parameter annotated with it. |
+| §4, §13 | A literal meeting a `Float32` | divergent | The C++ backend emits a float literal as a C++ `double`, so `x * 0.1` with `x: Float32` computes in double and rounds once at the end, where the literal is a `Float32` and the product rounds in float. The results can differ in the last bit. The LLVM backend computes in the operands' type. |
 | §3 | A block's tail value is its result | missing (partial) | `{ K }` with an untyped const gives "can reach the end of its body without returning". |
 | §3, §17.1 | `'\u{...}'` char escapes | weaker | `\u{HEX}` works in char and string literals (lowered to C++'s `\U`), and a char literal may be any one UTF-8 character (`'é'`). Escapes are otherwise C++'s and aren't validated. Both emitters lower `\u{HEX}`. A `Char` spliced into an interpolation (`"\(c)"`) is UTF-8 encoded; elsewhere `Char` stays byte-oriented (`s.chars()` yields one `Char` per byte, so a non-ASCII string splits into bytes that re-encode differently). |
 | §3 | Identifiers that are C++ keywords | missing | A declaration named with a C++ keyword (`mutable`, `class`, `signed`, `double`) is rejected with a diagnostic that asks for a rename, since the C++ backend writes names as they are. Words that are only contextual in C++ (`final`, `override`) and a payload enum's cases (lowered as `<case>_t`) are accepted. The backend does not rename them yet. |
@@ -367,6 +368,11 @@ These are problems in the spec itself, not in the compiler:
   shifted out of the top are lost and `>>` on a signed type is arithmetic.
   On constants an out-of-range amount is a compile error. Both backends do
   this; the draft's §4 text still needs the rule.
+- §4 checks `x.to[T]()` but says nothing of the conversion-call form
+  `Int32(x)`. Decided (2026-12-01): from a float to an integer type it is
+  checked as `to` is (a value whose truncation doesn't fit, NaN included,
+  panics in every profile); between integers it still truncates or extends
+  like `toWrapping`.
 - §4 types `addingChecked` as `(T, overflow: Bool)`, but §17's tuple type
   is `'(' type (',' type)+ ')'`, with no element labels.
 - §4's `Command.from(raw)` "checks the discriminant", but nothing in the

@@ -12,6 +12,8 @@
 
 #include "vestra/codegen/llvm_backend.hpp"
 
+#include <bit>
+#include <cstdint>
 #include <format>
 #include <set>
 #include <sstream>
@@ -33,6 +35,8 @@ std::string ty_name(Ty t) {
         return "i1";
     case Ty::Kind::Int:
         return std::format("i{}", t.bits);
+    case Ty::Kind::Float:
+        return t.bits == 32 ? "float" : "double";
     }
     return "void";
 }
@@ -77,6 +81,11 @@ std::string operand(const Operand& o) {
     if (o.ty.kind == Ty::Kind::Bool) {
         return o.imm != 0 ? "true" : "false";
     }
+    if (o.ty.is_float()) {
+        // LLVM spells a float constant exactly as the hex of its double
+        // value (a Float32 immediate is exactly representable as one).
+        return std::format("0x{:016X}", std::bit_cast<std::uint64_t>(o.fimm));
+    }
     return std::to_string(o.imm);
 }
 
@@ -112,8 +121,38 @@ std::string_view bin_name(mir::BinOp op) {
         return "lshr";
     case mir::BinOp::AShr:
         return "ashr";
+    case mir::BinOp::FAdd:
+        return "fadd";
+    case mir::BinOp::FSub:
+        return "fsub";
+    case mir::BinOp::FMul:
+        return "fmul";
+    case mir::BinOp::FDiv:
+        return "fdiv";
+    case mir::BinOp::FRem:
+        return "frem";
     }
     return "add";
+}
+
+// A float comparison is ordered (false when either side is NaN) except
+// `!=`, which is true then, as in C++ and IEEE.
+std::string_view fcmp_name(mir::CmpOp op) {
+    switch (op) {
+    case mir::CmpOp::Eq:
+        return "oeq";
+    case mir::CmpOp::Ne:
+        return "une";
+    case mir::CmpOp::Lt:
+        return "olt";
+    case mir::CmpOp::Le:
+        return "ole";
+    case mir::CmpOp::Gt:
+        return "ogt";
+    case mir::CmpOp::Ge:
+        return "oge";
+    }
+    return "oeq";
 }
 
 std::string_view cmp_name(mir::CmpOp op, bool is_signed) {
@@ -276,9 +315,11 @@ private:
         os_ << std::format("  %t{} = extractvalue {{ {}, i1 }} %t{}.pair, 1\n", i.flag, t, i.value);
     }
     void print(const mir::Function&, const mir::Cmp& i) {
-        os_ << std::format("  %t{} = icmp {} {} {}, {}\n",
+        const bool f = i.a.ty.is_float();
+        os_ << std::format("  %t{} = {} {} {} {}, {}\n",
                            i.dst,
-                           cmp_name(i.op, i.a.ty.is_signed),
+                           f ? "fcmp" : "icmp",
+                           f ? fcmp_name(i.op) : cmp_name(i.op, i.a.ty.is_signed),
                            ty_name(i.a.ty),
                            operand(i.a),
                            operand(i.b));
@@ -299,9 +340,31 @@ private:
         os_ << ")\n";
     }
 
+    void print(const mir::Function&, const mir::FNeg& i) {
+        os_ << std::format("  %t{} = fneg {}\n", i.dst, typed(i.a));
+    }
     void print(const mir::Function&, const mir::Cast& i) {
         const auto from = i.a.ty.kind == Ty::Kind::Bool ? 1U : unsigned{i.a.ty.bits};
         const auto to = unsigned{i.to.bits};
+        if (i.a.ty.is_float() || i.to.is_float()) {
+            const char* op = nullptr;
+            if (i.a.ty.is_float() && i.to.is_float()) {
+                op = from < to ? "fpext" : from > to ? "fptrunc" : nullptr;
+            } else if (i.to.is_float()) {
+                op = i.a.ty.is_signed ? "sitofp" : "uitofp";
+            } else {
+                op = i.to.is_signed ? "fptosi" : "fptoui";
+            }
+            if (op == nullptr) {
+                os_ << std::format("  %t{} = fadd {} {}, 0x8000000000000000\n",
+                                   i.dst,
+                                   ty_name(i.to),
+                                   operand(i.a));
+                return;
+            }
+            os_ << std::format("  %t{} = {} {} to {}\n", i.dst, op, typed(i.a), ty_name(i.to));
+            return;
+        }
         if (from == to) {
             // Same width: the value is unchanged, only its sign reading.
             os_ << std::format("  %t{} = add {} {}, 0\n", i.dst, ty_name(i.to), operand(i.a));

@@ -75,12 +75,12 @@ spec assumes.
 **Where it stands.** `vestra build --backend=llvm` lowers a checked unit
 through the mid-level IR (`include/vestra/codegen/mir.hpp`,
 `src/codegen/mir_lower.cpp`) to a `.ll` (`src/codegen/llvm_emitter.cpp`).
-It covers part of step 3.1: integer and Bool scalars, locals, `if` (also as
+It covers part of step 3.1: integer, float and Bool scalars, locals, `if` (also as
 a value), `while` / `repeat`, `break` / `continue`, calls, `const` values,
-integer conversions, `@extern("C")` declarations, and §4 checked arithmetic
+numeric conversions (float to integer checked), `@extern("C")` declarations, and §4 checked arithmetic
 (overflow, division, shifts) in both profiles. Anything else, and any build with
 imports or `--no-libc`, is reported as not lowered yet. Next in 3.1:
-floats, `Int128`, loop labels (the parser takes them only on `break`), and
+`Int128`, loop labels (the parser takes them only on `break`), and
 the hosted runtime's entry (`args()`) and panic handler. Tests:
 `tests/e2e/llvm/` (`run_diff.sh` is the behavioural differential).
 

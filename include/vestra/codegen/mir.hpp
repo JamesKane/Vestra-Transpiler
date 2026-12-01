@@ -20,9 +20,10 @@
 namespace vestra::mir {
 
 // A machine type. `Bool` is one bit; an integer carries its width and
-// whether its comparisons, division and overflow checks are signed.
+// whether its comparisons, division and overflow checks are signed; a float
+// is 32 or 64 bits (IEEE binary32 / binary64).
 struct Ty {
-    enum class Kind : std::uint8_t { Void, Bool, Int };
+    enum class Kind : std::uint8_t { Void, Bool, Int, Float };
     Kind kind = Kind::Void;
     std::uint8_t bits = 0;
     bool is_signed = false;
@@ -30,6 +31,8 @@ struct Ty {
     static Ty void_() { return {}; }
     static Ty boolean() { return {Kind::Bool, 1, false}; }
     static Ty integer(std::uint8_t bits, bool is_signed) { return {Kind::Int, bits, is_signed}; }
+    static Ty floating(std::uint8_t bits) { return {Kind::Float, bits, true}; }
+    [[nodiscard]] bool is_float() const { return kind == Kind::Float; }
     [[nodiscard]] bool is_void() const { return kind == Kind::Void; }
     friend bool operator==(const Ty&, const Ty&) = default;
 };
@@ -45,13 +48,38 @@ struct Operand {
     Temp temp = 0;
     std::int64_t imm = 0;  // two's complement in `ty`'s width
     Ty ty;
+    double fimm = 0;  // a float immediate (a Float32 one is exactly a float)
 
-    static Operand of(Temp t, Ty ty) { return {Kind::Temp, t, 0, ty}; }
-    static Operand imm_of(std::int64_t v, Ty ty) { return {Kind::Imm, 0, v, ty}; }
+    static Operand of(Temp t, Ty ty) { return {Kind::Temp, t, 0, ty, 0}; }
+    static Operand imm_of(std::int64_t v, Ty ty) { return {Kind::Imm, 0, v, ty, 0}; }
+    static Operand fimm_of(double v, Ty ty) {
+        return {
+            Kind::Imm, 0, 0, ty, ty.bits == 32 ? static_cast<double>(static_cast<float>(v)) : v};
+    }
 };
 
 // Shl, LShr and AShr need an amount below the width; lowering checks it.
-enum class BinOp : std::uint8_t { Add, Sub, Mul, SDiv, UDiv, SRem, URem, And, Or, Xor, Shl, LShr, AShr };
+// The F* ops are IEEE arithmetic (FRem is C's fmod).
+enum class BinOp : std::uint8_t {
+    Add,
+    Sub,
+    Mul,
+    SDiv,
+    UDiv,
+    SRem,
+    URem,
+    And,
+    Or,
+    Xor,
+    Shl,
+    LShr,
+    AShr,
+    FAdd,
+    FSub,
+    FMul,
+    FDiv,
+    FRem
+};
 enum class OvOp : std::uint8_t { Add, Sub, Mul };
 enum class CmpOp : std::uint8_t { Eq, Ne, Lt, Le, Gt, Ge };
 
@@ -86,14 +114,20 @@ struct Call {
     std::uint32_t callee = 0;  // index into Module::functions
     std::vector<Operand> args;
 };
-// An integer width change: truncation, or extension by the source's sign.
-// The same width is a plain copy (a reinterpretation of the sign).
+// A numeric conversion. Integer to integer truncates or extends by the
+// source's sign (the same width is a plain copy); integer to float and
+// float to float round to nearest; float to integer truncates toward zero
+// and needs the value in range, which lowering checks first.
 struct Cast {
     Temp dst = 0;
     Operand a;
     Ty to;
 };
-using Inst = std::variant<Load, Store, Bin, Overflow, Cmp, Call, Cast>;
+struct FNeg {
+    Temp dst = 0;
+    Operand a;
+};
+using Inst = std::variant<Load, Store, Bin, Overflow, Cmp, Call, Cast, FNeg>;
 
 struct Br {
     BlockId target = 0;

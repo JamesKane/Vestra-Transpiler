@@ -3636,8 +3636,9 @@ void CppEmitter::emit_expr(std::ostream& os, const ast::Expr& e) {
         }
         // §4 integer division or remainder by zero traps: unless the
         // divisor is a nonzero literal, the prelude's idiv / irem check it.
-        if ((b.op == ast::BinaryOp::Div || b.op == ast::BinaryOp::Mod)
-            && !divisor_is_safe(*b.rhs)) {
+        // `%` always does: C++ has no `%` on a float, and irem gives fmod.
+        if ((b.op == ast::BinaryOp::Div && !divisor_is_safe(*b.rhs))
+            || b.op == ast::BinaryOp::Mod) {
             os << (b.op == ast::BinaryOp::Div ? "__vstr::idiv(" : "__vstr::irem(");
             emit_expr(os, *b.lhs);
             os << ", ";
@@ -4878,7 +4879,17 @@ void CppEmitter::emit_expr(std::ostream& os, const ast::Expr& e) {
             if (auto it = m.find(callee_ident.name);
                 it != m.end() && it->first != "Bool" && it->first != "Char" && it->first != "Unit"
                 && it->first != "String" && it->first != "Str" && it->first != "StrConst") {
-                os << "static_cast<" << it->second << ">(";
+                // §4 a float converted to an integer type is checked, as
+                // `x.to[T]()` is: a value whose truncation doesn't fit T
+                // (NaN included) panics, in every profile, where a
+                // static_cast would be undefined behaviour.
+                const auto target = sema::TypeArena::primitive_kind_by_name(it->first);
+                const auto arg_t =
+                    resolution_ != nullptr ? resolution_->type_of(c.args[0].value.get()) : nullptr;
+                const bool checked = arg_t != nullptr && arg_t->is_float()
+                                     && target != sema::TypeKind::Float32
+                                     && target != sema::TypeKind::Float64;
+                os << (checked ? "__vstr::num_to<" : "static_cast<") << it->second << ">(";
                 emit_expr(os, *c.args[0].value);
                 os << ")";
                 break;

@@ -332,15 +332,23 @@ constexpr auto idiv(A a, B b) -> decltype(a / b) {
     return a / b;
 }
 template <class A, class B>
-constexpr auto irem(A a, B b) -> decltype(a % b) {
-    if constexpr (div_int<A>::v && div_int<B>::v) {
+constexpr auto irem(A a, B b) {
+    // A float `%` is the remainder of the truncated quotient (C's fmod), and
+    // takes the operands' type, as `+` does.
+    if constexpr (num_float<A> || num_float<B>) {
+        using F = decltype(a + b);
+        if constexpr (__is_same(F, float)) { return __builtin_fmodf(a, b); }
+        else { return static_cast<F>(__builtin_fmod(a, b)); }
+    } else {
         using R = decltype(a % b);
-        if (b == B(0)) { panic("remainder by zero"); }
-        if constexpr (R(-1) < R(0) && B(-1) < B(0)) {
-            if (b == B(-1)) { return R(0); }
+        if constexpr (div_int<A>::v && div_int<B>::v) {
+            if (b == B(0)) { panic("remainder by zero"); }
+            if constexpr (R(-1) < R(0) && B(-1) < B(0)) {
+                if (b == B(-1)) { return R(0); }
+            }
         }
+        return a % b;
     }
-    return a % b;
 }
 // §4 a shift amount outside [0, width) panics, or is taken mod the width
 // under VESTRA_RELEASE. The shift happens in the operands' Vestra type, so

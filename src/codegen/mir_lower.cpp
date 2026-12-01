@@ -11,7 +11,9 @@
 
 #include "vestra/codegen/llvm_backend.hpp"
 
+#include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <format>
 #include <limits>
 #include <string>
@@ -51,6 +53,10 @@ std::optional<Ty> ty_of_kind(sema::TypeKind k) {
     case K::UInt64:
     case K::UInt:
         return Ty::integer(64, false);
+    case K::Float32:
+        return Ty::floating(32);
+    case K::Float64:
+        return Ty::floating(64);
     case K::Bool:
         return Ty::boolean();
     case K::Unit:
@@ -86,6 +92,8 @@ std::optional<Ty> ty_of_ast(const ast::Type* t) {
         {"UInt", K::UInt},
         {"Bool", K::Bool},
         {"Unit", K::Unit},
+        {"Float32", K::Float32},
+        {"Float64", K::Float64},
     };
     for (const auto& [name, kind] : names) {
         if (n.path[0] == name) {
@@ -103,6 +111,8 @@ std::string ty_spelling(Ty t) {
         return "Bool";
     case Ty::Kind::Int:
         return std::format("{}Int{}", t.is_signed ? "" : "U", t.bits);
+    case Ty::Kind::Float:
+        return std::format("Float{}", t.bits);
     }
     return "Unit";
 }
@@ -590,6 +600,23 @@ private:
         }
         const Operand cur = load(slot);
         const Operand rhs = lower_as(*a.value, t);
+        if (t.is_float()) {
+            static constexpr std::pair<ast::AssignOp, ast::BinaryOp> ops[] = {
+                {ast::AssignOp::AddAssign, ast::BinaryOp::Add},
+                {ast::AssignOp::SubAssign, ast::BinaryOp::Sub},
+                {ast::AssignOp::MulAssign, ast::BinaryOp::Mul},
+                {ast::AssignOp::DivAssign, ast::BinaryOp::Div},
+                {ast::AssignOp::ModAssign, ast::BinaryOp::Mod},
+            };
+            for (const auto& [aop, bop] : ops) {
+                if (aop == a.op) {
+                    store(slot, bin(*float_op(bop), cur, rhs));
+                    return;
+                }
+            }
+            unsupported(a.range, "this compound assignment on a float");
+            return;
+        }
         Operand r;
         switch (a.op) {
         case ast::AssignOp::AddAssign:
@@ -670,10 +697,18 @@ private:
         const auto* fv = res_.folded_value(&e);
         using CK = sema::ComptimeValue::Kind;
         if (fv == nullptr
-            || (fv->kind != CK::Int && fv->kind != CK::UInt && fv->kind != CK::Bool)) {
+            || (fv->kind != CK::Int && fv->kind != CK::UInt && fv->kind != CK::Bool
+                && fv->kind != CK::Float)) {
             return std::nullopt;
         }
         auto t = ty_of_kind(fv->type);
+        if (fv->kind == CK::Float) {
+            if (t && t->is_float() && hint && hint->is_float()) {
+                t = hint;
+            }
+            return t && t->is_float() ? std::optional<Operand>{Operand::fimm_of(fv->f, *t)}
+                                      : std::nullopt;
+        }
         if (t && t->kind == Ty::Kind::Int && hint && hint->kind == Ty::Kind::Int) {
             t = hint;
         }
@@ -712,6 +747,8 @@ private:
             return lower_expr(*static_cast<const ast::ParenExpr&>(e).inner, hint);
         case ast::NodeKind::IntLit:
             return lower_int_lit(static_cast<const ast::IntLit&>(e), hint, false);
+        case ast::NodeKind::FloatLit:
+            return lower_float_lit(static_cast<const ast::FloatLit&>(e), hint, false);
         case ast::NodeKind::BoolLit:
             return Operand::imm_of(static_cast<const ast::BoolLit&>(e).value ? 1 : 0,
                                    Ty::boolean());
@@ -752,7 +789,37 @@ private:
         }
     }
 
+    // §13 a float literal is the nearest value of its type (a Float32 one
+    // rounds through the double, as the C++ backend's `float x = 0.1` does).
+    Operand lower_float_lit(const ast::FloatLit& lit, std::optional<Ty> hint, bool negate) {
+        const std::optional<Ty> t = hint && hint->is_float() ? hint : sema_ty(lit);
+        if (!t || !t->is_float()) {
+            return unsupported(lit.range, "a float literal of this type");
+        }
+        std::string text;
+        for (char c : lit.text) {
+            if (c != '_') {
+                text += c;
+            }
+        }
+        char* end = nullptr;
+        const double v = std::strtod(text.c_str(), &end);
+        if (end == nullptr || *end != '\0') {
+            return unsupported(lit.range, "this float literal");
+        }
+        return Operand::fimm_of(negate ? -v : v, *t);
+    }
+
     Operand lower_int_lit(const ast::IntLit& lit, std::optional<Ty> hint, bool negate) {
+        if (hint && hint->is_float()) {
+            // An integer literal where a float is expected is that float.
+            const auto v = parse_int_literal(lit.text);
+            if (!v) {
+                return unsupported(lit.range, "this integer literal");
+            }
+            const double d = static_cast<double>(*v);
+            return Operand::fimm_of(negate ? -d : d, *hint);
+        }
         std::optional<Ty> t = hint && hint->kind == Ty::Kind::Int ? hint : sema_ty(lit);
         if (!t || t->kind != Ty::Kind::Int) {
             return unsupported(lit.range, "an integer literal of this type");
@@ -772,7 +839,8 @@ private:
     // other side's.
     std::optional<Ty> operand_ty(const ast::BinaryExpr& b) {
         const auto& l = strip_parens(*b.lhs);
-        const bool lhs_lit = l.kind == ast::NodeKind::IntLit || res_.folded_value(&l) != nullptr;
+        const bool lhs_lit = l.kind == ast::NodeKind::IntLit || l.kind == ast::NodeKind::FloatLit
+                             || res_.folded_value(&l) != nullptr;
         const auto lt = sema_ty(l);
         const auto rt = sema_ty(*b.rhs);
         if (lhs_lit && rt) {
@@ -786,10 +854,21 @@ private:
         case ast::UnaryOp::Neg: {
             const auto& inner = strip_parens(*u.operand);
             if (inner.kind == ast::NodeKind::IntLit) {
-                const auto t = hint && hint->kind == Ty::Kind::Int ? hint : sema_ty(u);
+                const auto t = hint && hint->kind != Ty::Kind::Bool ? hint : sema_ty(u);
                 return lower_int_lit(static_cast<const ast::IntLit&>(inner), t, true);
             }
+            if (inner.kind == ast::NodeKind::FloatLit) {
+                return lower_float_lit(static_cast<const ast::FloatLit&>(inner),
+                                       hint && hint->is_float() ? hint : sema_ty(u),
+                                       true);
+            }
             const auto t = sema_ty(u);
+            if (t && t->is_float()) {
+                const Operand x = lower_as(*u.operand, *t);
+                const Temp r = temp();
+                emit(mir::FNeg{r, x});
+                return Operand::of(r, *t);
+            }
             if (!t || t->kind != Ty::Kind::Int) {
                 return unsupported(u.range, "a negation of this type");
             }
@@ -850,6 +929,15 @@ private:
             && strip_parens(*b.lhs).kind == ast::NodeKind::IntLit
             && strip_parens(*b.rhs).kind == ast::NodeKind::IntLit) {
             t = hint;
+        }
+        if (t && t->is_float()) {
+            const auto fop = float_op(b.op);
+            if (!fop) {
+                return unsupported(b.range, "this operator on a float");
+            }
+            const Operand l = lower_as(*b.lhs, *t);
+            const Operand r = lower_as(*b.rhs, *t);
+            return bin(*fop, l, r);
         }
         if (!t || t->kind != Ty::Kind::Int) {
             return unsupported(b.range, "this operator on this type");
@@ -983,6 +1071,51 @@ private:
         return bin(op, a, n);
     }
 
+    static std::optional<mir::BinOp> float_op(ast::BinaryOp op) {
+        switch (op) {
+        case ast::BinaryOp::Add:
+            return mir::BinOp::FAdd;
+        case ast::BinaryOp::Sub:
+            return mir::BinOp::FSub;
+        case ast::BinaryOp::Mul:
+            return mir::BinOp::FMul;
+        case ast::BinaryOp::Div:
+            return mir::BinOp::FDiv;
+        case ast::BinaryOp::Mod:
+            return mir::BinOp::FRem;
+        default:
+            return std::nullopt;
+        }
+    }
+
+    // A conversion with a float on either side. Float to integer is checked
+    // as the C++ prelude's num_to checks it: the value's truncation toward
+    // zero must fit the target (NaN never does), or it panics in every
+    // profile.
+    Operand convert_float(Operand a, Ty to) {
+        if (a.ty == to) {
+            return a;
+        }
+        if (a.ty.is_float() && to.kind == Ty::Kind::Int) {
+            const Ty f = a.ty;
+            const int bits = to.bits - (to.is_signed ? 1 : 0);
+            const double hi = std::ldexp(1.0, bits);
+            const double lo = to.is_signed ? -hi : 0.0;
+            // ok = v < hi && (v >= lo || lo - v < 1)
+            const Operand below_hi = cmp(mir::CmpOp::Lt, a, Operand::fimm_of(hi, f));
+            const Operand above_lo = cmp(mir::CmpOp::Ge, a, Operand::fimm_of(lo, f));
+            const Operand gap = bin(mir::BinOp::FSub, Operand::fimm_of(lo, f), a);
+            const Operand near_lo = cmp(mir::CmpOp::Lt, gap, Operand::fimm_of(1.0, f));
+            const Operand ok =
+                bin(mir::BinOp::And, below_hi, bin(mir::BinOp::Or, above_lo, near_lo));
+            panic_if(bin(mir::BinOp::Xor, ok, Operand::imm_of(1, Ty::boolean())),
+                     "a checked conversion's value doesn't fit the target type");
+        }
+        const Temp t = temp();
+        emit(mir::Cast{t, a, to});
+        return Operand::of(t, to);
+    }
+
     Operand short_circuit(const ast::BinaryExpr& b) {
         const bool is_and = b.op == ast::BinaryOp::And;
         const Slot out = new_slot(Ty::boolean());
@@ -1007,11 +1140,15 @@ private:
             && res_.symbol_of(&callee) == nullptr) {
             const auto kind = sema::TypeArena::primitive_kind_by_name(
                 static_cast<const ast::IdentExpr&>(callee).name);
-            if (const auto to = ty_of_kind(kind); to && to->kind == Ty::Kind::Int) {
+            if (const auto to = ty_of_kind(kind);
+                to && (to->kind == Ty::Kind::Int || to->is_float())) {
                 const auto& arg = *c.args[0].value;
                 const auto from = sema_ty(arg);
-                if (!from || from->kind != Ty::Kind::Int) {
+                if (!from || (from->kind != Ty::Kind::Int && !from->is_float())) {
                     return unsupported(c.range, "a conversion from this type");
+                }
+                if (from->is_float() || to->is_float()) {
+                    return convert_float(lower_as(arg, *from), *to);
                 }
                 const Operand a = lower_expr(arg, from);
                 if (a.kind == Operand::Kind::Imm) {

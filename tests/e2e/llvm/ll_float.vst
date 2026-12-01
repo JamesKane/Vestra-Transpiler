@@ -1,0 +1,85 @@
+// §13 Float32 and Float64 arithmetic, comparisons (NaN compares unequal and unordered), `%` as C's fmod, and §4 conversions: int to float rounds, float to int truncates toward zero and panics in every profile when the result doesn't fit.
+
+@extern("C") func putchar(_ c: Int32) -> Int32
+
+func show(_ v: Int64) using Extern {
+    if v < 0 {
+        putchar(45)
+        show(0 - v)
+        return
+    }
+    if v >= 10 { show(v / 10) }
+    putchar(48 + Int32(v % 10))
+}
+
+func sp() using Extern { putchar(32) }
+
+func flag(_ b: Bool) using Extern {
+    if b { putchar(84) } else { putchar(70) }
+}
+
+func half(_ x: Float64) -> Float64 { return x / 2.0 }
+func area(_ w: Float32, _ h: Float32) -> Float32 { return w * h }
+func rem(_ a: Float64, _ b: Float64) -> Float64 { return a % b }
+func neg(_ x: Float32) -> Float32 { return -x }
+func widen(_ x: Float32) -> Float64 { return Float64(x) }
+func narrow(_ x: Float64) -> Float32 { return Float32(x) }
+func toI(_ x: Float64) -> Int32 { return Int32(x) }
+func toU8(_ x: Float64) -> UInt8 { return UInt8(x) }
+func toF(_ n: Int64) -> Float64 { return Float64(n) }
+func div(_ a: Float64, _ b: Float64) -> Float64 { return a / b }
+
+func main() using Extern -> Int32 {
+    show(Int64(half(9.0) * 4.0))
+    sp()
+    show(Int64(area(2.5, 6.0)))
+    sp()
+    show(Int64(rem(7.5, 2.0) * 10.0))
+    sp()
+    show(Int64(rem(-7.5, 2.0) * 10.0))
+    sp()
+    show(Int64(neg(3.25) * 4.0))
+    sp()
+    show(Int64(widen(0.75) * 100.0))
+    sp()
+    show(Int64(narrow(1048576.5) * 2.0))
+    putchar(10)
+
+    // Truncation toward zero, and the edges of the target type.
+    show(Int64(toI(2.9)))
+    sp()
+    show(Int64(toI(-2.9)))
+    sp()
+    show(Int64(toU8(255.5)))
+    sp()
+    show(Int64(toU8(-0.5)))
+    sp()
+    show(Int64(toI(2147483647.0)))
+    sp()
+    show(Int64(toF(9007199254740993) - 9007199254740992.0))
+    putchar(10)
+
+    // NaN.
+    let nan = div(0.0, 0.0)
+    flag(nan == nan)
+    flag(nan != nan)
+    flag(nan < 1.0)
+    flag(nan >= 1.0)
+    flag(1.5 <= 1.5)
+    flag(-0.0 == 0.0)
+    putchar(10)
+
+    var acc: Float64 = 1.0
+    acc += 2.0
+    acc *= 8.0
+    acc -= 0.5
+    acc /= 2.0
+    acc %= 5.0
+    show(Int64(acc * 100.0))
+    putchar(10)
+
+    // 300.5 doesn't fit a UInt8: a panic, in every profile.
+    show(Int64(toU8(300.5)))
+    putchar(10)
+    return 0
+}
