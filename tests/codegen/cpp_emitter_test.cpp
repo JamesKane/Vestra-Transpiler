@@ -3336,7 +3336,9 @@ TEST_CASE("binary operands are parenthesized where C++ precedence would regroup 
                       "}\n");
     CHECK(f.out.source.find("return (x & m) != 0 || (x ^ m) == m;") != std::string::npos);
     CHECK(f.out.source.find("return a == (b | 1);") != std::string::npos);
-    CHECK(f.out.source.find("return __vstr::add(a, __vstr::mul(b, __vstr::wlit(2))) << 1;") != std::string::npos);
+    // A shift is a prelude call (§4 amount check), so it needs no parentheses.
+    CHECK(f.out.source.find("return __vstr::shl(__vstr::add(a, __vstr::mul(b, __vstr::wlit(2))), 1);")
+          != std::string::npos);
 }
 
 TEST_CASE("@extern functions pass read parameters by value (Tier C)") {

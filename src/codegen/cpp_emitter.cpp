@@ -3562,6 +3562,8 @@ void CppEmitter::emit_expr(std::ostream& os, const ast::Expr& e) {
                 case ast::BinaryOp::Mul: fn = "mul"; break;
                 case ast::BinaryOp::Div: fn = "idiv"; break;
                 case ast::BinaryOp::Mod: fn = "irem"; break;
+                case ast::BinaryOp::Shl: fn = "shl"; break;
+                case ast::BinaryOp::Shr: fn = "shr"; break;
                 case ast::BinaryOp::WrappingAdd: fn = "wrap_add"; break;
                 case ast::BinaryOp::WrappingSub: fn = "wrap_sub"; break;
                 case ast::BinaryOp::WrappingMul: fn = "wrap_mul"; break;
@@ -3637,6 +3639,17 @@ void CppEmitter::emit_expr(std::ostream& os, const ast::Expr& e) {
         if ((b.op == ast::BinaryOp::Div || b.op == ast::BinaryOp::Mod)
             && !divisor_is_safe(*b.rhs)) {
             os << (b.op == ast::BinaryOp::Div ? "__vstr::idiv(" : "__vstr::irem(");
+            emit_expr(os, *b.lhs);
+            os << ", ";
+            emit_expr(os, *b.rhs);
+            os << ")";
+            break;
+        }
+        // §4 a shift amount outside [0, width) traps (and is taken mod the
+        // width under VESTRA_RELEASE); the prelude's shl / shr check it and
+        // shift in the operands' Vestra type.
+        if (b.op == ast::BinaryOp::Shl || b.op == ast::BinaryOp::Shr) {
+            os << (b.op == ast::BinaryOp::Shl ? "__vstr::shl(" : "__vstr::shr(");
             emit_expr(os, *b.lhs);
             os << ", ";
             emit_expr(os, *b.rhs);

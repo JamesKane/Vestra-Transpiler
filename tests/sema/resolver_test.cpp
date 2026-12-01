@@ -3163,6 +3163,24 @@ TEST_CASE("a bare name in a match pattern compares against an existing value") {
     CHECK(open.first_message == "match is not exhaustive: case 'b' is not covered");
 }
 
+TEST_CASE("§4 a shift on constants by an amount outside 0 to the width is an error") {
+    auto wide = check_detail("func f() -> Int32 { return 1 << 32 }\n");
+    CHECK(wide.error_count == 1);
+    CHECK(wide.first_message
+          == "this shift on constants has an amount outside 0 to the width of Int32, so it "
+             "would trap at run time");
+    auto neg = check_detail("const K: Int8 = 1\nconst S: Int8 = K >> -1\n");
+    CHECK(neg.error_count == 1);
+    // In range: the bits shifted out of the top are lost, not an overflow.
+    CHECK(check_detail("const A: Int8 = 3 << 7\n"
+                       "const B: Int32 = 1 << 31\n"
+                       "const C: UInt8 = 0xF0 << 2\n"
+                       "const D: Int16 = -64 >> 15\n"
+                       "func f(_ n: Int32) -> Int32 { return 1 << n }\n")
+              .error_count
+          == 0);
+}
+
 TEST_CASE("§4 integer arithmetic on constants that overflows its type is an error") {
     const std::string msg =
         "this arithmetic on constants overflows Int8, so it would trap at run time";

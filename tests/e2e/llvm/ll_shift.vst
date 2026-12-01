@@ -1,0 +1,44 @@
+// §4 shifts happen in the operands' type (bits shifted out of the top are lost; `>>` is arithmetic on a signed type), and an amount outside [0, width) panics, or is taken mod the width under --profile=release.
+
+@extern("C") func putchar(_ c: Int32) -> Int32
+
+func show(_ v: Int64) using Extern {
+    if v < 0 {
+        putchar(45)
+        show(0 - v)
+        return
+    }
+    if v >= 10 { show(v / 10) }
+    putchar(48 + Int32(v % 10))
+}
+
+func shl8(_ a: Int8, _ n: Int8) -> Int8 { return a << n }
+func shr8(_ a: Int8, _ n: Int8) -> Int8 { return a >> n }
+func shlU16(_ a: UInt16, _ n: UInt16) -> UInt16 { return a << n }
+func shrU32(_ a: UInt32, _ n: UInt32) -> UInt32 { return a >> n }
+func shl64(_ a: Int64, _ n: Int64) -> Int64 { return a << n }
+func bit(_ n: Int32) -> Int32 { return 1 << n }
+
+func main() using Extern -> Int32 {
+    show(Int64(shl8(3, 7)))
+    putchar(32)
+    show(Int64(shr8(-64, 3)))
+    putchar(32)
+    show(Int64(shlU16(0xF0F0, 4)))
+    putchar(32)
+    show(Int64(shrU32(4000000000, 30)))
+    putchar(32)
+    show(shl64(1, 62))
+    putchar(32)
+    show(Int64(bit(31)))
+    putchar(32)
+    var m: UInt8 = 0x81
+    m <<= 1
+    m >>= 1
+    show(Int64(m))
+    putchar(10)
+    // 33 is outside [0, 32): a panic, or 33 mod 32 = 1 under release.
+    show(Int64(bit(33)))
+    putchar(10)
+    return 0
+}

@@ -616,6 +616,12 @@ private:
         case ast::AssignOp::BitXorAssign:
             r = bin(mir::BinOp::Xor, cur, rhs);
             break;
+        case ast::AssignOp::ShlAssign:
+            r = shift(true, cur, rhs);
+            break;
+        case ast::AssignOp::ShrAssign:
+            r = shift(false, cur, rhs);
+            break;
         default:
             unsupported(a.range, "this compound assignment");
             return;
@@ -860,6 +866,8 @@ private:
         case Op::BitAnd:
         case Op::BitOr:
         case Op::BitXor:
+        case Op::Shl:
+        case Op::Shr:
             break;
         default:
             return unsupported(b.range, "this binary operator");
@@ -885,6 +893,10 @@ private:
             return bin(mir::BinOp::And, l, r);
         case Op::BitOr:
             return bin(mir::BinOp::Or, l, r);
+        case Op::Shl:
+            return shift(true, l, r);
+        case Op::Shr:
+            return shift(false, l, r);
         default:
             return bin(mir::BinOp::Xor, l, r);
         }
@@ -944,6 +956,31 @@ private:
         terminate(mir::Br{join});
         switch_to(join);
         return load(out);
+    }
+
+    // §4 a shift amount outside [0, width) panics, or is taken mod the
+    // width under the release profile. Comparing it unsigned catches a
+    // negative amount too. `>>` is arithmetic on a signed type.
+    Operand shift(bool left, Operand a, Operand n) {
+        const Ty t = a.ty;
+        const std::int64_t width = t.bits;
+        const bool in_range = n.kind == Operand::Kind::Imm && n.imm >= 0 && n.imm < width;
+        if (!in_range) {
+            if (opts_.release) {
+                n = bin(mir::BinOp::And, n, Operand::imm_of(width - 1, t));
+            } else {
+                Ty u = t;
+                u.is_signed = false;
+                Operand nu = n;
+                nu.ty = u;
+                panic_if(cmp(mir::CmpOp::Ge, nu, Operand::imm_of(normalize(width, u), u)),
+                         "shift amount out of range");
+            }
+        }
+        const mir::BinOp op = left          ? mir::BinOp::Shl
+                              : t.is_signed ? mir::BinOp::AShr
+                                            : mir::BinOp::LShr;
+        return bin(op, a, n);
     }
 
     Operand short_circuit(const ast::BinaryExpr& b) {

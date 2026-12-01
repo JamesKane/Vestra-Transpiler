@@ -220,9 +220,11 @@ public:
     // §4, §19.9 integer `+ - *` or `-x` whose folded result doesn't fit its
     // type (a run would trap): each such expression's range and type, from
     // the folds since the last take. The fold itself gives no value.
+    // `shift` marks a `<<` / `>>` whose amount is outside [0, width).
     struct Overflow {
         diag::SourceRange range;
         TypeKind type;
+        bool shift = false;
     };
     [[nodiscard]] std::vector<Overflow> take_overflows() const {
         return std::exchange(overflows_, {});

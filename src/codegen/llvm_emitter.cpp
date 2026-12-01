@@ -106,6 +106,12 @@ std::string_view bin_name(mir::BinOp op) {
         return "or";
     case mir::BinOp::Xor:
         return "xor";
+    case mir::BinOp::Shl:
+        return "shl";
+    case mir::BinOp::LShr:
+        return "lshr";
+    case mir::BinOp::AShr:
+        return "ashr";
     }
     return "add";
 }

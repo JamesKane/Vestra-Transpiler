@@ -50,7 +50,8 @@ struct Operand {
     static Operand imm_of(std::int64_t v, Ty ty) { return {Kind::Imm, 0, v, ty}; }
 };
 
-enum class BinOp : std::uint8_t { Add, Sub, Mul, SDiv, UDiv, SRem, URem, And, Or, Xor };
+// Shl, LShr and AShr need an amount below the width; lowering checks it.
+enum class BinOp : std::uint8_t { Add, Sub, Mul, SDiv, UDiv, SRem, URem, And, Or, Xor, Shl, LShr, AShr };
 enum class OvOp : std::uint8_t { Add, Sub, Mul };
 enum class CmpOp : std::uint8_t { Eq, Ne, Lt, Le, Gt, Ge };
 

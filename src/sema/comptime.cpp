@@ -244,6 +244,53 @@ ComptimeValue make_uint(std::uint64_t v, TypeKind hint) {
     return cv;
 }
 
+// The width of a folded integer type, or 0 for one the folder doesn't
+// shift (the 128-bit types: it holds 64 bits).
+int fold_bits(TypeKind k) {
+    switch (k) {
+    case TypeKind::Int8:
+    case TypeKind::UInt8: return 8;
+    case TypeKind::Int16:
+    case TypeKind::UInt16: return 16;
+    case TypeKind::Int32:
+    case TypeKind::UInt32: return 32;
+    case TypeKind::Int64:
+    case TypeKind::UInt64:
+    case TypeKind::Int:
+    case TypeKind::UInt: return 64;
+    default: return 0;
+    }
+}
+
+// §4 a shift on constants, in the operand's type: bits shifted out of the
+// top are lost, and `>>` on a signed type is arithmetic. No value when the
+// amount is outside [0, width) (`out_of_range` says so: a run would trap)
+// or the type is one the folder doesn't shift.
+std::optional<ComptimeValue> fold_shift(const ComptimeValue& lhs, const ComptimeValue& rhs,
+                                        bool left, bool& out_of_range) {
+    const int width = fold_bits(lhs.type);
+    if (width == 0 || (lhs.kind != ComptimeValue::Kind::Int && lhs.kind != ComptimeValue::Kind::UInt)) {
+        return std::nullopt;
+    }
+    const bool neg = rhs.kind == ComptimeValue::Kind::Int && rhs.i < 0;
+    const std::uint64_t amount = rhs.kind == ComptimeValue::Kind::Int ? static_cast<std::uint64_t>(rhs.i) : rhs.u;
+    if (neg || amount >= static_cast<std::uint64_t>(width)) {
+        out_of_range = true;
+        return std::nullopt;
+    }
+    const std::uint64_t mask = width == 64 ? ~std::uint64_t{0} : (std::uint64_t{1} << width) - 1;
+    if (lhs.kind == ComptimeValue::Kind::UInt) {
+        const std::uint64_t v = left ? (lhs.u << amount) & mask : lhs.u >> amount;
+        return make_uint(v, lhs.type);
+    }
+    if (!left) {
+        return make_int(lhs.i >> amount, lhs.type);
+    }
+    const std::uint64_t bits = (static_cast<std::uint64_t>(lhs.i) << amount) & mask;
+    const std::uint64_t sign = std::uint64_t{1} << (width - 1);
+    return make_int(static_cast<std::int64_t>((bits ^ sign) - sign), lhs.type);
+}
+
 ComptimeValue make_float(double v, TypeKind hint) {
     ComptimeValue cv;
     cv.kind = ComptimeValue::Kind::Float;
@@ -1571,21 +1618,14 @@ std::optional<ComptimeValue> ComptimeFolder::fold_with(
             return std::nullopt;
 
         case ast::BinaryOp::Shl:
-            if (lhs->kind == ComptimeValue::Kind::Int) {
-                return fold_int([](auto a, auto b) { return a << b; });
+        case ast::BinaryOp::Shr: {
+            bool out_of_range = false;
+            auto v = fold_shift(*lhs, *rhs, bin.op == ast::BinaryOp::Shl, out_of_range);
+            if (out_of_range) {
+                overflows_.push_back({bin.range, lhs->type, true});
             }
-            if (lhs->kind == ComptimeValue::Kind::UInt) {
-                return fold_uint([](auto a, auto b) { return a << b; });
-            }
-            return std::nullopt;
-        case ast::BinaryOp::Shr:
-            if (lhs->kind == ComptimeValue::Kind::Int) {
-                return fold_int([](auto a, auto b) { return a >> b; });
-            }
-            if (lhs->kind == ComptimeValue::Kind::UInt) {
-                return fold_uint([](auto a, auto b) { return a >> b; });
-            }
-            return std::nullopt;
+            return v;
+        }
         case ast::BinaryOp::BitAnd:
             if (lhs->kind == ComptimeValue::Kind::Int) {
                 return fold_int([](auto a, auto b) { return a & b; });
@@ -1793,9 +1833,10 @@ apply_compound(ast::AssignOp op, const ComptimeValue& cur, const ComptimeValue& 
     case ast::AssignOp::BitXorAssign:
         return on_int([](auto a, auto b) { return a ^ b; });
     case ast::AssignOp::ShlAssign:
-        return on_int([](auto a, auto b) { return a << b; });
-    case ast::AssignOp::ShrAssign:
-        return on_int([](auto a, auto b) { return a >> b; });
+    case ast::AssignOp::ShrAssign: {
+        bool out_of_range = false;
+        return fold_shift(cur, rhs, op == ast::AssignOp::ShlAssign, out_of_range);
+    }
     case ast::AssignOp::Assign:
         return rhs;
     }

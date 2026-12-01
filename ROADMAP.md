@@ -78,8 +78,8 @@ through the mid-level IR (`include/vestra/codegen/mir.hpp`,
 It covers part of step 3.1: integer and Bool scalars, locals, `if` (also as
 a value), `while` / `repeat`, `break` / `continue`, calls, `const` values,
 integer conversions, `@extern("C")` declarations, and §4 checked arithmetic
-(overflow, division) in both profiles. Anything else, and any build with
-imports or `--no-libc`, is reported as not lowered yet. Next in 3.1: shifts,
+(overflow, division, shifts) in both profiles. Anything else, and any build with
+imports or `--no-libc`, is reported as not lowered yet. Next in 3.1:
 floats, `Int128`, loop labels (the parser takes them only on `break`), and
 the hosted runtime's entry (`args()`) and panic handler. Tests:
 `tests/e2e/llvm/` (`run_diff.sh` is the behavioural differential).

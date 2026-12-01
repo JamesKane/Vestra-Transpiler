@@ -10322,6 +10322,15 @@ func emitAssign(_ env: inout TyEnv, _ indent: Str, _ op: Str, _ t: Vec[Nd], _ v:
         print(");\n")
         return
     }
+    // §4 `x <<= n` and `x >>= n` check the amount as `<<` and `>>` do.
+    if streq(op, "<<=") || streq(op, ">>=") {
+        if streq(op, "<<=") { print("__vstr::shl_assign(") } else { print("__vstr::shr_assign(") }
+        emitBoxed(env, t)
+        print(", ")
+        emitBoxed(env, v)
+        print(");\n")
+        return
+    }
     // §4 `x += y`, `x -= y` and `x *= y` trap on integer overflow as `+`,
     // `-` and `*` do.
     if streq(op, "+=") || streq(op, "-=") || streq(op, "*=") {
@@ -14914,6 +14923,16 @@ func emitBinary(_ env: inout TyEnv, _ op: Str, _ l: Vec[Nd], _ r: Vec[Nd]) using
         print(")")
         return
     }
+    // §4 a shift amount outside [0, width) traps (and is taken mod the width
+    // under VESTRA_RELEASE); the prelude's shl / shr check it.
+    if streq(op, "<<") || streq(op, ">>") {
+        if streq(op, "<<") { print("__vstr::shl(") } else { print("__vstr::shr(") }
+        emitBoxed(env, l)
+        print(", ")
+        emitBoxed(env, r)
+        print(")")
+        return
+    }
     // F7: the tree encodes §17.7 precedence but C++ re-parses with its own
     // table (`&`/`^`/`|` looser than the comparisons). Parenthesize an operand
     // only where the two disagree (mirrors binop_operand_needs_parens).
@@ -15021,6 +15040,8 @@ func lrBinaryFn(_ env: inout TyEnv, _ op: Str, _ l: Vec[Nd], _ r: Vec[Nd]) using
     if streq(op, "*") { return own("mul") }
     if streq(op, "/") { return own("idiv") }
     if streq(op, "%") { return own("irem") }
+    if streq(op, "<<") { return own("shl") }
+    if streq(op, ">>") { return own("shr") }
     if streq(op, "&+") { return own("wrap_add") }
     if streq(op, "&-") { return own("wrap_sub") }
     if streq(op, "&*") { return own("wrap_mul") }

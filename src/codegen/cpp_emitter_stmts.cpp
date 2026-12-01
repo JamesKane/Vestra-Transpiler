@@ -268,6 +268,16 @@ void CppEmitter::emit_stmt(std::ostream& os, const ast::Stmt& s, int indent) {
             os << ");\n";
             break;
         }
+        // §4 `x <<= n` and `x >>= n` check the amount as `<<` and `>>` do.
+        if (a.op == ast::AssignOp::ShlAssign || a.op == ast::AssignOp::ShrAssign) {
+            os << (a.op == ast::AssignOp::ShlAssign ? "__vstr::shl_assign("
+                                                    : "__vstr::shr_assign(");
+            emit_expr(os, *a.target);
+            os << ", ";
+            emit_expr(os, *a.value);
+            os << ");\n";
+            break;
+        }
         // §4 `x += y`, `x -= y` and `x *= y` trap on integer overflow as
         // `+`, `-` and `*` do.
         if (a.op == ast::AssignOp::AddAssign || a.op == ast::AssignOp::SubAssign

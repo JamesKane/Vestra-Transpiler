@@ -360,6 +360,13 @@ These are problems in the spec itself, not in the compiler:
   result and calls the atomic order `MemoryOrder`. Its cases (`.relaxed`
   … `.seqCst`) are unchanged, so only code that writes the type name
   differs from the annex.
+- §4 doesn't say what a shift does when its amount is negative or at least
+  the operand's width. Decided (2026-12-01) to follow §4 overflow: it traps
+  in debug ("shift amount out of range") and the amount is taken mod the
+  width in release. The shift happens in the operands' type, so bits
+  shifted out of the top are lost and `>>` on a signed type is arithmetic.
+  On constants an out-of-range amount is a compile error. Both backends do
+  this; the draft's §4 text still needs the rule.
 - §4 types `addingChecked` as `(T, overflow: Bool)`, but §17's tuple type
   is `'(' type (',' type)+ ')'`, with no element labels.
 - §4's `Command.from(raw)` "checks the discriminant", but nothing in the

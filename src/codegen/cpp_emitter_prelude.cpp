@@ -303,11 +303,14 @@ template <> struct div_int<long> { static constexpr bool v = true; };
 template <> struct div_int<unsigned long> { static constexpr bool v = true; };
 template <> struct div_int<long long> { static constexpr bool v = true; };
 template <> struct div_int<unsigned long long> { static constexpr bool v = true; };
-// The Vestra type of a division: both operands share it, except that a
-// literal operand arrives as a C++ int, so it is the narrower of the two.
-// (C++ promotes an Int8 or Int16 to int, where `MIN / -1` doesn't overflow.)
-template <class A, class B, bool = (sizeof(A) < sizeof(B))> struct div_ty { using type = B; };
-template <class A, class B> struct div_ty<A, B, true> { using type = A; };
+// The Vestra type of a division or shift: both operands share it, except
+// that a literal operand arrives as a C++ int, so when exactly one side is
+// an int the type is the other side's. (C++ promotes an Int8 or Int16 to
+// int, where `MIN / -1` doesn't overflow and `<<` loses no bits.)
+template <class A> struct op_int { static constexpr bool v = false; };
+template <> struct op_int<int> { static constexpr bool v = true; };
+template <class A, class B, bool = (op_int<A>::v && !op_int<B>::v)> struct div_ty { using type = A; };
+template <class A, class B> struct div_ty<A, B, true> { using type = B; };
 template <class A, class B>
 constexpr auto idiv(A a, B b) -> decltype(a / b) {
     if constexpr (div_int<A>::v && div_int<B>::v) {
@@ -339,6 +342,36 @@ constexpr auto irem(A a, B b) -> decltype(a % b) {
     }
     return a % b;
 }
+// §4 a shift amount outside [0, width) panics, or is taken mod the width
+// under VESTRA_RELEASE. The shift happens in the operands' Vestra type, so
+// bits shifted out of the top are lost; `>>` on a signed type is arithmetic.
+template <class T, class B> constexpr B shift_amount(B b) {
+    constexpr B w = B(sizeof(T) * 8);
+#ifdef VESTRA_RELEASE
+    return B(b & B(w - 1));
+#else
+    if constexpr (B(-1) < B(0)) {
+        if (b < B(0)) { panic("shift amount out of range"); }
+    }
+    if (b >= w) { panic("shift amount out of range"); }
+    return b;
+#endif
+}
+template <class A, class B> constexpr auto shl(A a, B b) {
+    if constexpr (div_int<A>::v && div_int<B>::v) {
+        using T = typename div_ty<A, B>::type;
+        using W = typename wrap_uw<T>::type;
+        return static_cast<T>(static_cast<W>(static_cast<T>(a)) << shift_amount<T>(b));
+    } else { return a << b; }
+}
+template <class A, class B> constexpr auto shr(A a, B b) {
+    if constexpr (div_int<A>::v && div_int<B>::v) {
+        using T = typename div_ty<A, B>::type;
+        return static_cast<T>(static_cast<T>(a) >> shift_amount<T>(b));
+    } else { return a >> b; }
+}
+template <class A, class B> constexpr void shl_assign(A& a, B b) { a = static_cast<A>(shl(a, b)); }
+template <class A, class B> constexpr void shr_assign(A& a, B b) { a = static_cast<A>(shr(a, b)); }
 template <class A, class B> constexpr void idiv_assign(A& a, B b) { a = static_cast<A>(idiv(a, b)); }
 template <class A, class B> constexpr void irem_assign(A& a, B b) { a = static_cast<A>(irem(a, b)); }
 // §4, §19.9 integer `+ - *` trap on overflow (a trap is a panic), and wrap

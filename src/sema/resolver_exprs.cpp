@@ -1360,7 +1360,8 @@ void Resolver::check_constant_overflow(const ast::Expr& e, TypePtr t) {
     }
     if (e.kind == ast::NodeKind::BinaryExpr) {
         const auto op = static_cast<const ast::BinaryExpr&>(e).op;
-        if (op != ast::BinaryOp::Add && op != ast::BinaryOp::Sub && op != ast::BinaryOp::Mul) {
+        if (op != ast::BinaryOp::Add && op != ast::BinaryOp::Sub && op != ast::BinaryOp::Mul
+            && op != ast::BinaryOp::Shl && op != ast::BinaryOp::Shr) {
             return;
         }
     } else if (static_cast<const ast::UnaryExpr&>(e).op != ast::UnaryOp::Neg) {
@@ -1370,9 +1371,12 @@ void Resolver::check_constant_overflow(const ast::Expr& e, TypePtr t) {
     for (const auto& o : folder_.take_overflows()) {
         if (overflow_reported_.insert(o.range.begin.offset).second) {
             error_at(o.range,
-                     std::format("this arithmetic on constants overflows {}, so it would trap "
-                                 "at run time",
-                                 types_->primitive(o.type)->describe()));
+                     o.shift ? std::format("this shift on constants has an amount outside 0 to "
+                                           "the width of {}, so it would trap at run time",
+                                           types_->primitive(o.type)->describe())
+                             : std::format("this arithmetic on constants overflows {}, so it "
+                                           "would trap at run time",
+                                           types_->primitive(o.type)->describe()));
         }
     }
 }
