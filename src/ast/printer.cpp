@@ -694,6 +694,9 @@ void Printer::print_stmt(std::ostream& os, const Stmt& s, int indent) {
     }
     case NodeKind::WhileStmt: {
         const auto& w = static_cast<const WhileStmt&>(s);
+        if (!w.label.empty()) {
+            os << w.label << ": ";
+        }
         if (w.repeat) {
             os << "repeat ";
             print_expr(os, *w.body);
@@ -711,6 +714,9 @@ void Printer::print_stmt(std::ostream& os, const Stmt& s, int indent) {
     }
     case NodeKind::ForStmt: {
         const auto& f = static_cast<const ForStmt&>(s);
+        if (!f.label.empty()) {
+            os << f.label << ": ";
+        }
         os << "for ";
         if (f.pattern) {
             print_pattern(os, *f.pattern);

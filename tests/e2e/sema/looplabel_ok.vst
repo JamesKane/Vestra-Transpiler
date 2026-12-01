@@ -1,0 +1,22 @@
+// §17.4 a loop may be labeled `L: while` / `L: for` / `L: repeat`, and `break L` / `continue L` name any enclosing loop's label.
+
+func scan(_ n: Int32) -> Int32 {
+    var hits: Int32 = 0
+    var i: Int32 = 0
+    outer: while i < n {
+        i += 1
+        var j: Int32 = 0
+        inner: repeat {
+            j += 1
+            if j == 3 { continue outer }
+            if i * j > 12 { break outer }
+            if j == 5 { break inner }
+            hits += 1
+        } while j < n
+    }
+    rows: for k in 0..<n {
+        if k == 2 { continue rows }
+        hits += 100
+    }
+    return hits
+}

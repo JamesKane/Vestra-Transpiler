@@ -1,0 +1,27 @@
+// §17.4 `break L` and `continue L` leave or restart the named enclosing loop, in both backends.
+
+@extern("C") func putchar(_ c: Int32) -> Int32
+
+func scan(_ n: Int32) using Extern -> Int32 {
+    var hits: Int32 = 0
+    var i: Int32 = 0
+    outer: while i < n {
+        i += 1
+        var j: Int32 = 0
+        inner: repeat {
+            j += 1
+            let t = i * j
+            if j == 3 { continue outer }
+            if t > 12 { break outer }
+            putchar(48 + t % 10)
+            hits += 1
+        } while j < n
+        putchar(124)
+    }
+    putchar(10)
+    return hits
+}
+
+func main() using Extern -> Int32 {
+    return scan(9)
+}

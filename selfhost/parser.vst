@@ -908,9 +908,9 @@ enum Nd {
     case exprS(Vec[Nd])
     case retS(Vec[Nd])                       // value?
     case assignS(String, Vec[Nd], Vec[Nd])   // op, target, value
-    case whileS(Vec[Nd], Vec[Nd])            // cond, body (block)
-    case repeatS(Vec[Nd], Vec[Nd])           // cond, body (block): `repeat { B } while C`
-    case forS(Vec[Nd], Vec[Nd], Vec[Nd])     // pattern, iter, body (block)
+    case whileS(Vec[Nd], Vec[Nd], String)            // cond, body (block)
+    case repeatS(Vec[Nd], Vec[Nd], String)           // cond, body (block): `repeat { B } while C`
+    case forS(Vec[Nd], Vec[Nd], Vec[Nd], String)     // pattern, iter, body (block)
     case breakS(String)                      // label ("" if none)
     case continueS(String)
     case withS                               // parsed but printed as /*?stmt*/ (no printer case in C++)
@@ -1656,32 +1656,18 @@ func parseStmt(_ p: inout Ps) using Alloc -> Nd {
         }
         return Nd.retS(v)
     }
-    // §14.9.3 `repeat { B } while C`: `repeat` is contextual, an identifier
-    // opening a statement and followed by `{`, as the bootstrap reads it.
-    if isKind(p, TokKind.identifier) && streq(curRaw(p), "repeat") && isKindAt(p, 1, TokKind.lbrace) {
+    // §17.4 a labeled loop: `IDENT ':' (for | while | repeat {)`. The label
+    // is what `break IDENT` / `continue IDENT` name.
+    if isKind(p, TokKind.identifier) && isKindAt(p, 1, TokKind.colon)
+        && (isKindAt(p, 2, TokKind.kwWhile) || isKindAt(p, 2, TokKind.kwFor)
+            || (isKindAt(p, 2, TokKind.identifier) && streq(rawAtP(p, 2), "repeat")
+                && isKindAt(p, 3, TokKind.lbrace))) {
+        let label = curText(p)
         advP(&p)
-        let body = bE(parseBlock(&p))
-        eat(p, TokKind.kwWhile)
-        let cond = bE(parseExpr(&p))
-        return Nd.repeatS(cond, body)
-    }
-    if isKind(p, TokKind.kwWhile) {
         advP(&p)
-        // §9 `while let x = e { B }` is `while true { if let x = e { B } else
-        // { break } }`, as the bootstrap parser desugars it.
-        if eat(p, TokKind.kwLet) { return parseWhileLet(&p) }
-        let cond = bE(parseExpr(&p))
-        let body = bE(parseBlock(&p))
-        return Nd.whileS(cond, body)
+        return parseLoopStmt(&p, label)
     }
-    if isKind(p, TokKind.kwFor) {
-        advP(&p)
-        let pat = bP(parsePattern(&p))
-        eat(p, TokKind.kwIn)
-        let iter = bE(parseExpr(&p))
-        let body = bE(parseBlock(&p))
-        return Nd.forS(pat, iter, body)
-    }
+    if isLoopStart(p) { return parseLoopStmt(&p, own("")) }
     if isKind(p, TokKind.kwWith) { return parseWith(&p) }
     if isKind(p, TokKind.kwBreak) {
         advP(&p)
@@ -2156,7 +2142,43 @@ func parseMatch(_ p: inout Ps) using Alloc -> Nd {
     return Nd.matchE(bE(scrut), arms)
 }
 
-func parseWhileLet(_ p: inout Ps) using Alloc -> Nd {
+// The raw text of the token `n` ahead.
+func rawAtP(_ p: inout Ps, _ n: Int) -> Str { let t = p.toks.get(p.pos + n) ?? eofTok(); return t.text }
+
+// §14.9.3 `repeat { B } while C`: `repeat` is contextual, an identifier
+// opening a statement and followed by `{`, as the bootstrap reads it.
+func isLoopStart(_ p: inout Ps) -> Bool {
+    return (isKind(p, TokKind.identifier) && streq(curRaw(p), "repeat") && isKindAt(p, 1, TokKind.lbrace))
+        || isKind(p, TokKind.kwWhile) || isKind(p, TokKind.kwFor)
+}
+
+// A `repeat`, `while` or `for` statement, carrying `label` ("" if none).
+func parseLoopStmt(_ p: inout Ps, _ label: String) using Alloc -> Nd {
+    if isKind(p, TokKind.kwWhile) {
+        advP(&p)
+        // §9 `while let x = e { B }` is `while true { if let x = e { B } else
+        // { break } }`, as the bootstrap parser desugars it.
+        if eat(p, TokKind.kwLet) { return parseWhileLet(&p, label) }
+        let cond = bE(parseExpr(&p))
+        let body = bE(parseBlock(&p))
+        return Nd.whileS(cond, body, label)
+    }
+    if isKind(p, TokKind.kwFor) {
+        advP(&p)
+        let pat = bP(parsePattern(&p))
+        eat(p, TokKind.kwIn)
+        let iter = bE(parseExpr(&p))
+        let body = bE(parseBlock(&p))
+        return Nd.forS(pat, iter, body, label)
+    }
+    advP(&p)
+    let body = bE(parseBlock(&p))
+    eat(p, TokKind.kwWhile)
+    let cond = bE(parseExpr(&p))
+    return Nd.repeatS(cond, body, label)
+}
+
+func parseWhileLet(_ p: inout Ps, _ label: String) using Alloc -> Nd {
     let letName = curText(p)
     advP(&p)
     eat(p, TokKind.assign)
@@ -2168,7 +2190,7 @@ func parseWhileLet(_ p: inout Ps) using Alloc -> Nd {
     let ifx = Nd.ifE(letName, letInit, Vec.new(), thenB, els)
     var body: Vec[Nd] = Vec.new()
     body.push(Nd.exprS(bE(ifx)))
-    return Nd.whileS(bE(Nd.boolLit(true)), bE(Nd.block(body)))
+    return Nd.whileS(bE(Nd.boolLit(true)), bE(Nd.block(body)), label)
 }
 
 func parseIf(_ p: inout Ps) using Alloc -> Nd {
@@ -2662,16 +2684,17 @@ func printStmt(_ s: Nd, _ indent: Int) using Alloc, Log {
         case .exprS(let e): printExprStmt(e)
         case .retS(let v): printReturn(v)
         case .assignS(let op, let t, let v): printAssign(op, t, v)
-        case .whileS(let c, let b): printWhile(c, b)
-        case .repeatS(let c, let b): printRepeat(c, b)
-        case .forS(let pat, let iter, let b): printFor(pat, iter, b)
+        case .whileS(let c, let b, let wLbl): printWhile(wLbl, c, b)
+        case .repeatS(let c, let b, let wLbl): printRepeat(wLbl, c, b)
+        case .forS(let pat, let iter, let b, let wLbl): printFor(wLbl, pat, iter, b)
         case .breakS(let label): printBreakContinue("break", label)
         case .continueS(let label): printBreakContinue("continue", label)
         default: print("/*?stmt*/\n")
     }
 }
 
-func printFor(_ pat: Vec[Nd], _ iter: Vec[Nd], _ b: Vec[Nd]) using Alloc, Log {
+func printFor(_ label: String, _ pat: Vec[Nd], _ iter: Vec[Nd], _ b: Vec[Nd]) using Alloc, Log {
+    printLoopLabel(label)
     print("for ")
     printPat(pat.get(0) ?? errP())
     print(" in ")
@@ -2679,6 +2702,14 @@ func printFor(_ pat: Vec[Nd], _ iter: Vec[Nd], _ b: Vec[Nd]) using Alloc, Log {
     print(" ")
     printExpr(b.get(0) ?? errE())
     print("\n")
+}
+
+// §17.4 a loop's label, printed before it as written.
+func printLoopLabel(_ label: String) using Log {
+    if !streq(label, "") {
+        print(label)
+        print(": ")
+    }
 }
 
 func printBreakContinue(_ kw: Str, _ label: String) using Log {
@@ -2725,7 +2756,8 @@ func printAssign(_ op: String, _ t: Vec[Nd], _ v: Vec[Nd]) using Alloc, Log {
     print("\n")
 }
 
-func printRepeat(_ c: Vec[Nd], _ b: Vec[Nd]) using Alloc, Log {
+func printRepeat(_ label: String, _ c: Vec[Nd], _ b: Vec[Nd]) using Alloc, Log {
+    printLoopLabel(label)
     print("repeat ")
     printExpr(b.get(0) ?? errE())
     print(" while ")
@@ -2733,7 +2765,8 @@ func printRepeat(_ c: Vec[Nd], _ b: Vec[Nd]) using Alloc, Log {
     print("\n")
 }
 
-func printWhile(_ c: Vec[Nd], _ b: Vec[Nd]) using Alloc, Log {
+func printWhile(_ label: String, _ c: Vec[Nd], _ b: Vec[Nd]) using Alloc, Log {
+    printLoopLabel(label)
     print("while ")
     printExpr(c.get(0) ?? errE())
     print(" ")

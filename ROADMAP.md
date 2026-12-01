@@ -76,11 +76,11 @@ spec assumes.
 through the mid-level IR (`include/vestra/codegen/mir.hpp`,
 `src/codegen/mir_lower.cpp`) to a `.ll` (`src/codegen/llvm_emitter.cpp`).
 It covers part of step 3.1: integer (to 128 bits), float and Bool scalars, locals, `if` (also as
-a value), `while` / `repeat`, `break` / `continue`, calls, `const` values,
+a value), `while` / `repeat`, `break` / `continue` (labeled too), calls, `const` values,
 numeric conversions (float to integer checked), `@extern("C")` declarations, and §4 checked arithmetic
 (overflow, division, shifts) in both profiles. Anything else, and any build with
 imports or `--no-libc`, is reported as not lowered yet. Next in 3.1:
-128-bit constants past the Int64 range, loop labels (the parser takes them only on `break`), and
+128-bit constants past the Int64 range, `for` loops, and
 the hosted runtime's entry (`args()`) and panic handler. Tests:
 `tests/e2e/llvm/` (`run_diff.sh` is the behavioural differential).
 

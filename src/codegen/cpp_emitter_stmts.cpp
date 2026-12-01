@@ -25,12 +25,23 @@ namespace vestra::codegen {
 using detail::write_indent;
 
 void CppEmitter::emit_block(std::ostream& os, const ast::BlockExpr& b, int indent) {
-    os << "{\n";
+    // §17.4 a labeled loop's body is a block inside the loop's, so the
+    // `continue` label after it is outside the body's locals (a goto may
+    // not jump into their scope).
+    std::string label;
+    if (auto it = labeled_bodies_.find(&b); it != labeled_bodies_.end()) {
+        label = std::move(it->second);
+        labeled_bodies_.erase(it);
+    }
+    os << (label.empty() ? "{\n" : "{ {\n");
     for (const auto& s : b.stmts) {
         emit_stmt(os, *s, indent + 1);
     }
     write_indent(os, indent);
     os << "}";
+    if (!label.empty()) {
+        os << " __vstr_cont_" << label << ": __attribute__((unused)); }";
+    }
 }
 
 void CppEmitter::collect_tuple_pat_names(
@@ -104,6 +115,19 @@ void CppEmitter::emit_stmt(std::ostream& os, const ast::Stmt& s, int indent) {
     }
     const auto* prev_hoists = active_hoists_;
     active_hoists_ = &hoists;
+    // §17.4 a labeled loop: its body ends in the `continue` label, and the
+    // `break` label follows the loop.
+    std::string loop_label;
+    if (s.kind == ast::NodeKind::WhileStmt || s.kind == ast::NodeKind::ForStmt) {
+        const bool is_while = s.kind == ast::NodeKind::WhileStmt;
+        loop_label = is_while ? static_cast<const ast::WhileStmt&>(s).label
+                              : static_cast<const ast::ForStmt&>(s).label;
+        const ast::Expr* body = is_while ? static_cast<const ast::WhileStmt&>(s).body.get()
+                                         : static_cast<const ast::ForStmt&>(s).body.get();
+        if (!loop_label.empty() && body != nullptr && body->kind == ast::NodeKind::BlockExpr) {
+            labeled_bodies_[static_cast<const ast::BlockExpr*>(body)] = loop_label;
+        }
+    }
     write_indent(os, indent);
     switch (s.kind) {
     case ast::NodeKind::LetStmt: {
@@ -249,12 +273,18 @@ void CppEmitter::emit_stmt(std::ostream& os, const ast::Stmt& s, int indent) {
     case ast::NodeKind::AsmStmt:
         emit_asm(os, static_cast<const ast::AsmStmt&>(s), indent);
         break;
-    case ast::NodeKind::BreakStmt:
-        os << "break;\n";
+    // §17.4 `break L` / `continue L` jump to the labels around loop L.
+    case ast::NodeKind::BreakStmt: {
+        const auto& label = static_cast<const ast::BreakStmt&>(s).label;
+        os << (label.empty() ? std::string{"break;\n"} : "goto __vstr_brk_" + label + ";\n");
         break;
-    case ast::NodeKind::ContinueStmt:
-        os << "continue;\n";
+    }
+    case ast::NodeKind::ContinueStmt: {
+        const auto& label = static_cast<const ast::ContinueStmt&>(s).label;
+        os << (label.empty() ? std::string{"continue;\n"}
+                             : "goto __vstr_cont_" + label + ";\n");
         break;
+    }
     case ast::NodeKind::AssignStmt: {
         const auto& a = static_cast<const ast::AssignStmt&>(s);
         // §4 `x /= y` and `x %= y` check the divisor as `/` and `%` do.
@@ -547,6 +577,10 @@ void CppEmitter::emit_stmt(std::ostream& os, const ast::Stmt& s, int indent) {
         unsupported(os, "stmt", s.range);
         os << "\n";
         break;
+    }
+    if (!loop_label.empty()) {
+        write_indent(os, indent);
+        os << "__vstr_brk_" << loop_label << ": __attribute__((unused));\n";
     }
     active_hoists_ = prev_hoists;
 }

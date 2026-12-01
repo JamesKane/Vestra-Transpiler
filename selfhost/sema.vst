@@ -907,10 +907,10 @@ enum Nd {
     case exprS(Vec[Nd])
     case retS(Vec[Nd])                       // value?
     case assignS(String, Vec[Nd], Vec[Nd])   // op, target, value
-    case whileS(Vec[Nd], Vec[Nd])            // cond, body (block)
-    case repeatS(Vec[Nd], Vec[Nd])           // cond, body (block): `repeat { B } while C`
+    case whileS(Vec[Nd], Vec[Nd], String)            // cond, body (block)
+    case repeatS(Vec[Nd], Vec[Nd], String)           // cond, body (block): `repeat { B } while C`
     case attrS(String)                       // `@allow_weak_cas` / `@no_auto_barrier`: applies to the next statement
-    case forS(Vec[Nd], Vec[Nd], Vec[Nd])     // pattern, iter, body (block)
+    case forS(Vec[Nd], Vec[Nd], Vec[Nd], String)     // pattern, iter, body (block)
     case breakS(String)                      // label ("" if none)
     case continueS(String)
     case withS(Vec[Nd], Vec[Nd], Vec[Nd])    // granted cap types, binding values, body (printed /*?stmt*/)
@@ -1763,32 +1763,18 @@ func parseStmt(_ p: inout Ps) using Alloc -> Nd {
         }
         return Nd.retS(v)
     }
-    // §14.9.3 `repeat { B } while C`: `repeat` is contextual, an identifier
-    // opening a statement and followed by `{`, as the bootstrap reads it.
-    if isKind(p, TokKind.identifier) && streq(curRaw(p), "repeat") && isKindAt(p, 1, TokKind.lbrace) {
+    // §17.4 a labeled loop: `IDENT ':' (for | while | repeat {)`. The label
+    // is what `break IDENT` / `continue IDENT` name.
+    if isKind(p, TokKind.identifier) && isKindAt(p, 1, TokKind.colon)
+        && (isKindAt(p, 2, TokKind.kwWhile) || isKindAt(p, 2, TokKind.kwFor)
+            || (isKindAt(p, 2, TokKind.identifier) && streq(rawAtP(p, 2), "repeat")
+                && isKindAt(p, 3, TokKind.lbrace))) {
+        let label = curText(p)
         advP(&p)
-        let body = bE(parseBlock(&p))
-        eat(p, TokKind.kwWhile)
-        let cond = bE(parseExpr(&p))
-        return Nd.repeatS(cond, body)
-    }
-    if isKind(p, TokKind.kwWhile) {
         advP(&p)
-        // §9 `while let x = e { B }` is `while true { if let x = e { B } else
-        // { break } }`, as the bootstrap parser desugars it.
-        if eat(p, TokKind.kwLet) { return parseWhileLet(&p) }
-        let cond = bE(parseExpr(&p))
-        let body = bE(parseBlock(&p))
-        return Nd.whileS(cond, body)
+        return parseLoopStmt(&p, label)
     }
-    if isKind(p, TokKind.kwFor) {
-        advP(&p)
-        let pat = bP(parsePattern(&p))
-        eat(p, TokKind.kwIn)
-        let iter = bE(parseExpr(&p))
-        let body = bE(parseBlock(&p))
-        return Nd.forS(pat, iter, body)
-    }
+    if isLoopStart(p) { return parseLoopStmt(&p, own("")) }
     if isKind(p, TokKind.kwWith) { return parseWith(&p) }
     if isKind(p, TokKind.kwBreak) {
         advP(&p)
@@ -2266,7 +2252,43 @@ func parseMatch(_ p: inout Ps) using Alloc -> Nd {
     return Nd.matchE(bE(scrut), arms)
 }
 
-func parseWhileLet(_ p: inout Ps) using Alloc -> Nd {
+// The raw text of the token `n` ahead.
+func rawAtP(_ p: inout Ps, _ n: Int) -> Str { let t = p.toks.get(p.pos + n) ?? eofTok(); return t.text }
+
+// §14.9.3 `repeat { B } while C`: `repeat` is contextual, an identifier
+// opening a statement and followed by `{`, as the bootstrap reads it.
+func isLoopStart(_ p: inout Ps) -> Bool {
+    return (isKind(p, TokKind.identifier) && streq(curRaw(p), "repeat") && isKindAt(p, 1, TokKind.lbrace))
+        || isKind(p, TokKind.kwWhile) || isKind(p, TokKind.kwFor)
+}
+
+// A `repeat`, `while` or `for` statement, carrying `label` ("" if none).
+func parseLoopStmt(_ p: inout Ps, _ label: String) using Alloc -> Nd {
+    if isKind(p, TokKind.kwWhile) {
+        advP(&p)
+        // §9 `while let x = e { B }` is `while true { if let x = e { B } else
+        // { break } }`, as the bootstrap parser desugars it.
+        if eat(p, TokKind.kwLet) { return parseWhileLet(&p, label) }
+        let cond = bE(parseExpr(&p))
+        let body = bE(parseBlock(&p))
+        return Nd.whileS(cond, body, label)
+    }
+    if isKind(p, TokKind.kwFor) {
+        advP(&p)
+        let pat = bP(parsePattern(&p))
+        eat(p, TokKind.kwIn)
+        let iter = bE(parseExpr(&p))
+        let body = bE(parseBlock(&p))
+        return Nd.forS(pat, iter, body, label)
+    }
+    advP(&p)
+    let body = bE(parseBlock(&p))
+    eat(p, TokKind.kwWhile)
+    let cond = bE(parseExpr(&p))
+    return Nd.repeatS(cond, body, label)
+}
+
+func parseWhileLet(_ p: inout Ps, _ label: String) using Alloc -> Nd {
     let letName = curText(p)
     advP(&p)
     eat(p, TokKind.assign)
@@ -2278,7 +2300,7 @@ func parseWhileLet(_ p: inout Ps) using Alloc -> Nd {
     let ifx = Nd.ifE(letName, letInit, Vec.new(), thenB, els)
     var body: Vec[Nd] = Vec.new()
     body.push(Nd.exprS(bE(ifx)))
-    return Nd.whileS(bE(Nd.boolLit(true)), bE(Nd.block(body)))
+    return Nd.whileS(bE(Nd.boolLit(true)), bE(Nd.block(body)), label)
 }
 
 func parseIf(_ p: inout Ps) using Alloc -> Nd {
@@ -2772,16 +2794,17 @@ func printStmt(_ s: Nd, _ indent: Int) using Alloc, Log {
         case .exprS(let e): printExprStmt(e)
         case .retS(let v): printReturn(v)
         case .assignS(let op, let t, let v): printAssign(op, t, v)
-        case .whileS(let c, let b): printWhile(c, b)
-        case .repeatS(let c, let b): printRepeat(c, b)
-        case .forS(let pat, let iter, let b): printFor(pat, iter, b)
+        case .whileS(let c, let b, let wLbl): printWhile(wLbl, c, b)
+        case .repeatS(let c, let b, let wLbl): printRepeat(wLbl, c, b)
+        case .forS(let pat, let iter, let b, let wLbl): printFor(wLbl, pat, iter, b)
         case .breakS(let label): printBreakContinue("break", label)
         case .continueS(let label): printBreakContinue("continue", label)
         default: print("/*?stmt*/\n")
     }
 }
 
-func printFor(_ pat: Vec[Nd], _ iter: Vec[Nd], _ b: Vec[Nd]) using Alloc, Log {
+func printFor(_ label: String, _ pat: Vec[Nd], _ iter: Vec[Nd], _ b: Vec[Nd]) using Alloc, Log {
+    printLoopLabel(label)
     print("for ")
     printPat(pat.get(0) ?? errP())
     print(" in ")
@@ -2789,6 +2812,14 @@ func printFor(_ pat: Vec[Nd], _ iter: Vec[Nd], _ b: Vec[Nd]) using Alloc, Log {
     print(" ")
     printExpr(b.get(0) ?? errE())
     print("\n")
+}
+
+// §17.4 a loop's label, printed before it as written.
+func printLoopLabel(_ label: String) using Log {
+    if !streq(label, "") {
+        print(label)
+        print(": ")
+    }
 }
 
 func printBreakContinue(_ kw: Str, _ label: String) using Log {
@@ -2835,7 +2866,8 @@ func printAssign(_ op: String, _ t: Vec[Nd], _ v: Vec[Nd]) using Alloc, Log {
     print("\n")
 }
 
-func printRepeat(_ c: Vec[Nd], _ b: Vec[Nd]) using Alloc, Log {
+func printRepeat(_ label: String, _ c: Vec[Nd], _ b: Vec[Nd]) using Alloc, Log {
+    printLoopLabel(label)
     print("repeat ")
     printExpr(b.get(0) ?? errE())
     print(" while ")
@@ -2843,7 +2875,8 @@ func printRepeat(_ c: Vec[Nd], _ b: Vec[Nd]) using Alloc, Log {
     print("\n")
 }
 
-func printWhile(_ c: Vec[Nd], _ b: Vec[Nd]) using Alloc, Log {
+func printWhile(_ label: String, _ c: Vec[Nd], _ b: Vec[Nd]) using Alloc, Log {
+    printLoopLabel(label)
     print("while ")
     printExpr(c.get(0) ?? errE())
     print(" ")
@@ -3623,9 +3656,9 @@ func resolveStmt(_ env: inout Env, _ s: Nd) using Alloc {
         case .exprS(let e): resolveBoxed(env, e)
         case .retS(let v): resolveBoxed(env, v)
         case .assignS(let op, let t, let v): resolvePair(env, t, v)
-        case .whileS(let c, let b): resolvePair(env, c, b)
-        case .repeatS(let c, let b): resolvePair(env, b, c)
-        case .forS(let pat, let iter, let b): resolveFor(env, pat, iter, b)
+        case .whileS(let c, let b, let wLbl): resolvePair(env, c, b)
+        case .repeatS(let c, let b, let wLbl): resolvePair(env, b, c)
+        case .forS(let pat, let iter, let b, let wLbl): resolveFor(env, pat, iter, b)
         default: noop()
     }
 }
@@ -4061,9 +4094,9 @@ func tnStmt(_ env: inout TnEnv, _ s: Nd) using Alloc {
         case .varS(let pat, let ty, let val): tnLetVar(env, ty, val)
         case .exprS(let e): tnNestedBoxed(env, e)
         case .retS(let v): tnNestedBoxed(env, v)
-        case .whileS(let c, let b): tnNestedBoxed(env, b)
-        case .repeatS(let c, let b): tnNestedBoxed(env, b)
-        case .forS(let pat, let it, let b): tnNestedBoxed(env, b)
+        case .whileS(let c, let b, let wLbl): tnNestedBoxed(env, b)
+        case .repeatS(let c, let b, let wLbl): tnNestedBoxed(env, b)
+        case .forS(let pat, let it, let b, let wLbl): tnNestedBoxed(env, b)
         case .withS(let caps, let vals, let body): tnWith(env, caps, body)
         default: noop()
     }
@@ -4770,9 +4803,9 @@ func checkCapStmt(_ env: inout CapEnv, _ s: Nd) using Alloc {
         case .exprS(let e): checkCapBoxed(env, e)
         case .retS(let v): capRet(env, v)
         case .assignS(let op, let t, let v): checkCapPair(env, t, v)
-        case .whileS(let c, let b): checkCapPair(env, c, b)
-        case .repeatS(let c, let b): checkCapPair(env, c, b)
-        case .forS(let pp, let it, let b): checkCapPair(env, it, b)
+        case .whileS(let c, let b, let wLbl): checkCapPair(env, c, b)
+        case .repeatS(let c, let b, let wLbl): checkCapPair(env, c, b)
+        case .forS(let pp, let it, let b, let wLbl): checkCapPair(env, it, b)
         case .withS(let caps, let vals, let body): checkWith(env, caps, vals, body)
         default: noop()
     }
@@ -5251,9 +5284,9 @@ func exStmt(_ env: inout ExEnv, _ s: Nd) using Alloc {
         case .exprS(let e): exBoxed(env, e)
         case .retS(let v): exBoxed(env, v)
         case .assignS(let op, let t, let v): exPair(env, t, v)
-        case .whileS(let c, let b): exPair(env, c, b)
-        case .repeatS(let c, let b): exPair(env, c, b)
-        case .forS(let pp, let it, let b): exPair(env, it, b)
+        case .whileS(let c, let b, let wLbl): exPair(env, c, b)
+        case .repeatS(let c, let b, let wLbl): exPair(env, c, b)
+        case .forS(let pp, let it, let b, let wLbl): exPair(env, it, b)
         case .withS(let caps, let vals, let body): exWith(env, vals, body)
         default: noop()
     }
@@ -7216,9 +7249,9 @@ func ownStmt(_ env: inout OwnEnv, _ s: Nd) using Alloc {
         case .exprS(let e): ownExprStmt(env, e)
         case .retS(let v): ownRet(env, v)
         case .assignS(let op, let t, let v): ownAssign(env, t, v)
-        case .whileS(let c, let b): ownLoop(env, c, b, false)
-        case .repeatS(let c, let b): ownRepeat(env, c, b)
-        case .forS(let pp, let it, let b): ownLoop(env, it, b, true)
+        case .whileS(let c, let b, let wLbl): ownLoop(env, c, b, false)
+        case .repeatS(let c, let b, let wLbl): ownRepeat(env, c, b)
+        case .forS(let pp, let it, let b, let wLbl): ownLoop(env, it, b, true)
         case .withS(let caps, let vals, let body): ownWith(env, vals, body)
         default: noop()
     }
@@ -9478,8 +9511,8 @@ func tyStmtDiverges(_ env: inout TyEnv, _ s: Nd) using Alloc -> Bool {
         case .exprS(let e): tyDiverges(env, e)
         case .letS(let p, let t, let v): v.len() > 0 && tyDiverges(env, v)
         case .varS(let p, let t, let v): v.len() > 0 && tyDiverges(env, v)
-        case .whileS(let c, let b): tyIsTrueLit(c) && !tyBreaksOut(b, false)
-        case .repeatS(let c, let b): tyIsTrueLit(c) && !tyBreaksOut(b, false)
+        case .whileS(let c, let b, let wLbl): tyIsTrueLit(c) && !tyBreaksOut(b, false)
+        case .repeatS(let c, let b, let wLbl): tyIsTrueLit(c) && !tyBreaksOut(b, false)
         case .withS(let caps, let vals, let b): tyDiverges(env, b)
         default: false
     }
@@ -9514,9 +9547,9 @@ func tyNodeBreaksOut(_ n: Nd, _ inLoop: Bool) -> Bool {
         case .ifE(let ln, let li, let c, let t, let el): tyBreaksOut(t, inLoop) || tyBreaksOut(el, inLoop)
         case .matchE(let scr, let arms): tyBreaksOut(arms, inLoop)
         case .matchArm(let d, let pat, let g, let body): tyBreaksOut(body, inLoop)
-        case .whileS(let c, let b): tyBreaksOut(b, true)
-        case .repeatS(let c, let b): tyBreaksOut(b, true)
-        case .forS(let p, let it, let b): tyBreaksOut(b, true)
+        case .whileS(let c, let b, let wLbl): tyBreaksOut(b, true)
+        case .repeatS(let c, let b, let wLbl): tyBreaksOut(b, true)
+        case .forS(let p, let it, let b, let wLbl): tyBreaksOut(b, true)
         case .withS(let caps, let vals, let b): tyBreaksOut(b, inLoop)
         default: false
     }
@@ -9952,9 +9985,9 @@ func cvN(_ n: Nd, _ used: inout Vec[String], _ bound: inout Vec[String]) using A
         case .exprS(let x): cvV(x, used, bound)
         case .retS(let x): cvV(x, used, bound)
         case .assignS(let op, let t, let v): cvPair(t, v, used, bound)
-        case .whileS(let c, let b): cvPair(c, b, used, bound)
-        case .repeatS(let c, let b): cvPair(b, c, used, bound)
-        case .forS(let p, let it, let b): cvFor(p, it, b, used, bound)
+        case .whileS(let c, let b, let wLbl): cvPair(c, b, used, bound)
+        case .repeatS(let c, let b, let wLbl): cvPair(b, c, used, bound)
+        case .forS(let p, let it, let b, let wLbl): cvFor(p, it, b, used, bound)
         case .withS(let caps, let vals, let b): cvPair(vals, b, used, bound)
         case .ifE(let ln, let li, let c, let t, let e): cvIf(ln, li, c, t, e, used, bound)
         case .matchE(let sc, let arms): cvPair(sc, arms, used, bound)
@@ -11031,6 +11064,114 @@ func tyIsCloLit(_ v: Vec[Nd]) using Alloc -> Bool {
 // The C++ backend writes names as they are, so a declaration named `class`,
 // `mutable` or `signed` can't be emitted yet. Declarations and bindings are
 // visited in source order, as the bootstrap sorts its reports.
+// §17.4 `break L` / `continue L` must name an enclosing loop's label. A
+// closure's body starts with no enclosing loop.
+func lbCheck(_ u: NUnit) using Alloc -> Vec[String] {
+    var out: Vec[String] = Vec.new()
+    var labels: Vec[String] = Vec.new()
+    lbDecls(u.decls, labels, out)
+    return out
+}
+
+func lbDecls(_ ds: Vec[Nd], _ labels: inout Vec[String], _ out: inout Vec[String]) using Alloc {
+    var i: Int = 0
+    while i < ds.len() {
+        match ds.get(i) ?? Nd.wildcard {
+            case .funcD(let vis, let mods, let name, let g, let pp, let caps, let t, let r, let b): if !kwDeclMacro(mods, r) { lbV(b, labels, out) }
+            case .structD(let vis, let name, let fl, let ms, let dn, let lin, let g): lbStruct(ms, dn, labels, out)
+            case .enumD(let vis, let name, let cs, let ms, let g): lbDecls(ms, labels, out)
+            default: noop()
+        }
+        i = i + 1
+    }
+}
+
+func lbStruct(_ ms: Vec[Nd], _ dn: Vec[Nd], _ labels: inout Vec[String], _ out: inout Vec[String]) using Alloc {
+    lbDecls(ms, labels, out)
+    lbV(dn, labels, out)
+}
+
+func lbV(_ xs: Vec[Nd], _ labels: inout Vec[String], _ out: inout Vec[String]) using Alloc {
+    var i: Int = 0
+    while i < xs.len() {
+        lbN(xs.get(i) ?? Nd.wildcard, labels, out)
+        i = i + 1
+    }
+}
+
+func lbN(_ n: Nd, _ labels: inout Vec[String], _ out: inout Vec[String]) using Alloc {
+    match n {
+        case .block(let ss): lbV(ss, labels, out)
+        case .letS(let p, let t, let v): lbV(v, labels, out)
+        case .varS(let p, let t, let v): lbV(v, labels, out)
+        case .exprS(let x): lbV(x, labels, out)
+        case .retS(let x): lbV(x, labels, out)
+        case .assignS(let op, let t, let v): lbPair(t, v, labels, out)
+        case .whileS(let c, let b, let wLbl): lbLoop(wLbl, c, b, labels, out)
+        case .repeatS(let c, let b, let wLbl): lbLoop(wLbl, b, c, labels, out)
+        case .forS(let p, let it, let b, let wLbl): lbLoop(wLbl, it, b, labels, out)
+        case .breakS(let l): lbJump(l, labels, out)
+        case .continueS(let l): lbJump(l, labels, out)
+        case .withS(let caps, let vals, let b): lbPair(vals, b, labels, out)
+        case .ifE(let ln, let li, let c, let t, let e): lbIf(li, c, t, e, labels, out)
+        case .matchE(let sc, let arms): lbPair(sc, arms, labels, out)
+        case .matchArm(let d, let pt, let g, let b): lbPair(g, b, labels, out)
+        case .closureE(let ps, let b): lbClosure(b, out)
+        case .call(let c, let a): lbPair(c, a, labels, out)
+        case .arg(let l, let io, let v): lbV(v, labels, out)
+        case .paren(let x): lbV(x, labels, out)
+        case .unary(let op, let x): lbV(x, labels, out)
+        case .binary(let op, let a, let b): lbPair(a, b, labels, out)
+        case .member(let b, let nm, let c): lbV(b, labels, out)
+        case .index(let b, let ix): lbPair(b, ix, labels, out)
+        case .asE(let v, let t, let o): lbV(v, labels, out)
+        case .prefixE(let kw, let x): lbV(x, labels, out)
+        case .throwE(let x): lbV(x, labels, out)
+        case .vecLit(let xs): lbV(xs, labels, out)
+        case .tupleLit(let xs): lbV(xs, labels, out)
+        case .interpE(let lits, let xs): lbV(xs, labels, out)
+        case .doCatchE(let db, let en, let et, let cb): lbPair(db, cb, labels, out)
+        default: noop()
+    }
+}
+
+func lbPair(_ a: Vec[Nd], _ b: Vec[Nd], _ labels: inout Vec[String], _ out: inout Vec[String]) using Alloc {
+    lbV(a, labels, out)
+    lbV(b, labels, out)
+}
+
+func lbIf(_ li: Vec[Nd], _ c: Vec[Nd], _ t: Vec[Nd], _ e: Vec[Nd], _ labels: inout Vec[String], _ out: inout Vec[String]) using Alloc {
+    lbPair(li, c, labels, out)
+    lbPair(t, e, labels, out)
+}
+
+// `first` is checked outside the loop's label (a condition or iterable),
+// `second` inside it; a `repeat` passes its body first, as it runs.
+func lbLoop(_ label: Str, _ first: Vec[Nd], _ second: Vec[Nd], _ labels: inout Vec[String], _ out: inout Vec[String]) using Alloc {
+    labels.push(own(label))
+    lbV(first, labels, out)
+    lbV(second, labels, out)
+    let _ = labels.pop()
+}
+
+func lbJump(_ l: Str, _ labels: inout Vec[String], _ out: inout Vec[String]) using Alloc {
+    if streq(l, "") { return }
+    var i: Int = 0
+    while i < labels.len() {
+        if streq(labels.get(i) ?? own(""), l) { return }
+        i = i + 1
+    }
+    var m: String = "no enclosing loop is labeled '"
+    m.append(l)
+    m.append("'")
+    out.push(m)
+}
+
+func lbClosure(_ b: Vec[Nd], _ out: inout Vec[String]) using Alloc {
+    var fresh: Vec[String] = Vec.new()
+    lbV(b, fresh, out)
+}
+
 func kwCheck(_ u: NUnit) using Alloc -> Vec[String] {
     var out: Vec[String] = Vec.new()
     kwDecls(u.decls, out)
@@ -11194,9 +11335,9 @@ func kwN(_ n: Nd, _ out: inout Vec[String]) using Alloc {
         case .exprS(let x): kwV(x, out)
         case .retS(let x): kwV(x, out)
         case .assignS(let op, let t, let v): kwPair(t, v, out)
-        case .whileS(let c, let b): kwPair(c, b, out)
-        case .repeatS(let c, let b): kwPair(b, c, out)
-        case .forS(let p, let it, let b): kwFor(p, it, b, out)
+        case .whileS(let c, let b, let wLbl): kwPair(c, b, out)
+        case .repeatS(let c, let b, let wLbl): kwPair(b, c, out)
+        case .forS(let p, let it, let b, let wLbl): kwFor(p, it, b, out)
         case .withS(let caps, let vals, let b): kwPair(vals, b, out)
         case .ifE(let ln, let li, let c, let t, let e): kwIf(ln, li, c, t, e, out)
         case .matchE(let sc, let arms): kwPair(sc, arms, out)
@@ -11996,9 +12137,9 @@ func tyStmt(_ env: inout TyEnv, _ s: Nd) using Alloc {
         case .exprS(let e): tyExprStmt(env, e)
         case .retS(let v): tyRet(env, v)
         case .assignS(let op, let t, let v): tyAssign(env, op, t, v)
-        case .whileS(let c, let b): tyWhile(env, c, b)
-        case .repeatS(let c, let b): tyRepeat(env, c, b)
-        case .forS(let pp, let it, let b): tyForMu(env, pp, it, b)
+        case .whileS(let c, let b, let wLbl): tyWhile(env, c, b)
+        case .repeatS(let c, let b, let wLbl): tyRepeat(env, c, b)
+        case .forS(let pp, let it, let b, let wLbl): tyForMu(env, pp, it, b)
         case .withS(let caps, let vals, let body): tyWithEs(env, caps, vals, body)
         default: noop()
     }
@@ -14313,9 +14454,9 @@ func hlN(_ n: Nd, _ out: inout Vec[String]) using Alloc {
         case .exprS(let x): hlV(x, out)
         case .retS(let x): hlV(x, out)
         case .assignS(let op, let t, let v): hlPair(t, v, out)
-        case .whileS(let c, let b): hlPair(c, b, out)
-        case .repeatS(let c, let b): hlPair(b, c, out)
-        case .forS(let p, let it, let b): hlPair(it, b, out)
+        case .whileS(let c, let b, let wLbl): hlPair(c, b, out)
+        case .repeatS(let c, let b, let wLbl): hlPair(b, c, out)
+        case .forS(let p, let it, let b, let wLbl): hlPair(it, b, out)
         case .withS(let caps, let vals, let b): hlWith(caps, vals, b, out)
         case .ifE(let ln, let li, let c, let t, let e): hlIf(li, c, t, e, out)
         case .matchE(let sc, let arms): hlPair(sc, arms, out)
@@ -14732,6 +14873,12 @@ func main() -> Int32 {
                         if let msg = kwBad.get(kwi) { println(msg) }
                         kwi = kwi + 1
                     }
+                    let lbBad = lbCheck(u)
+                    var lbi: Int = 0
+                    while lbi < lbBad.len() {
+                        if let msg = lbBad.get(lbi) { println(msg) }
+                        lbi = lbi + 1
+                    }
                     var di: Int = 0
                     while di < env.dups.len() {
                         if let msg = env.dups.get(di) { println(msg) }
@@ -14779,7 +14926,8 @@ func main() -> Int32 {
                     // mirrors the driver: type checking is part of resolution (so
                     // its errors gate too), then ownership, exclusivity, capability.
                     if env.bad.len() > 0 || env.dups.len() > 0 || env.throwBad.len() > 0
-                        || attrBad.len() > 0 || env.modBad.len() > 0 || tnenv.bad.len() > 0 || hosted.len() > 0 { return 1 }
+                        || attrBad.len() > 0 || env.modBad.len() > 0 || tnenv.bad.len() > 0 || hosted.len() > 0
+                        || lbBad.len() > 0 { return 1 }
                     var tenv = TyEnv(funcName: Vec.new(), funcRet: Vec.new(), funcArity: Vec.new(), funcSpell: Vec.new(),
                                      pFn: Vec.new(), pIdx: Vec.new(), pType: Vec.new(),
                                      structs: Vec.new(), sFldStruct: Vec.new(), sFldName: Vec.new(),

@@ -323,6 +323,9 @@ private:
         const std::vector<std::pair<std::string, const ast::TuplePat*>>& followons,
         int indent);
     int tuple_pat_counter_ = 0;
+    // §17.4 the body block of each labeled loop being emitted, and its
+    // label: emit_block wraps that body so `continue L` can jump to its end.
+    std::unordered_map<const ast::BlockExpr*, std::string> labeled_bodies_;
 
     void unsupported(std::ostream& os, std::string_view what, diag::SourceRange r);
 

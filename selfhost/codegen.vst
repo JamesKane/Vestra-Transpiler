@@ -905,10 +905,10 @@ enum Nd {
     case exprS(Vec[Nd])
     case retS(Vec[Nd])                       // value?
     case assignS(String, Vec[Nd], Vec[Nd])   // op, target, value
-    case whileS(Vec[Nd], Vec[Nd])            // cond, body (block)
-    case repeatS(Vec[Nd], Vec[Nd])           // cond, body (block): `repeat { B } while C`
+    case whileS(Vec[Nd], Vec[Nd], String)            // cond, body (block)
+    case repeatS(Vec[Nd], Vec[Nd], String)           // cond, body (block): `repeat { B } while C`
     case attrS(String)                       // `@allow_weak_cas` / `@no_auto_barrier`: applies to the next statement
-    case forS(Vec[Nd], Vec[Nd], Vec[Nd])     // pattern, iter, body (block)
+    case forS(Vec[Nd], Vec[Nd], Vec[Nd], String)     // pattern, iter, body (block)
     case breakS(String)                      // label ("" if none)
     case continueS(String)
     case withS(Vec[Nd], Vec[Nd], Vec[Nd], Vec[Nd], Vec[Nd])  // grant-only cap types, binding names (parallel to values; "" = capability instance), binding values, binding annotations (parallel; wildcard = none), body (printed /*?stmt*/)
@@ -1716,32 +1716,18 @@ func parseStmt(_ p: inout Ps) using Alloc -> Nd {
         }
         return Nd.retS(v)
     }
-    // §14.9.3 `repeat { B } while C`: `repeat` is contextual, an identifier
-    // opening a statement and followed by `{`, as the bootstrap reads it.
-    if isKind(p, TokKind.identifier) && streq(curRaw(p), "repeat") && isKindAt(p, 1, TokKind.lbrace) {
+    // §17.4 a labeled loop: `IDENT ':' (for | while | repeat {)`. The label
+    // is what `break IDENT` / `continue IDENT` name.
+    if isKind(p, TokKind.identifier) && isKindAt(p, 1, TokKind.colon)
+        && (isKindAt(p, 2, TokKind.kwWhile) || isKindAt(p, 2, TokKind.kwFor)
+            || (isKindAt(p, 2, TokKind.identifier) && streq(rawAtP(p, 2), "repeat")
+                && isKindAt(p, 3, TokKind.lbrace))) {
+        let label = curText(p)
         advP(&p)
-        let body = bE(parseBlock(&p))
-        eat(p, TokKind.kwWhile)
-        let cond = bE(parseExpr(&p))
-        return Nd.repeatS(cond, body)
-    }
-    if isKind(p, TokKind.kwWhile) {
         advP(&p)
-        // §9 `while let x = e { B }` is `while true { if let x = e { B } else
-        // { break } }`, as the bootstrap parser desugars it.
-        if eat(p, TokKind.kwLet) { return parseWhileLet(&p) }
-        let cond = bE(parseExpr(&p))
-        let body = bE(parseBlock(&p))
-        return Nd.whileS(cond, body)
+        return parseLoopStmt(&p, label)
     }
-    if isKind(p, TokKind.kwFor) {
-        advP(&p)
-        let pat = bP(parsePattern(&p))
-        eat(p, TokKind.kwIn)
-        let iter = bE(parseExpr(&p))
-        let body = bE(parseBlock(&p))
-        return Nd.forS(pat, iter, body)
-    }
+    if isLoopStart(p) { return parseLoopStmt(&p, own("")) }
     if isKind(p, TokKind.kwWith) { return parseWith(&p) }
     if isKind(p, TokKind.kwBreak) {
         advP(&p)
@@ -2228,7 +2214,43 @@ func parseMatch(_ p: inout Ps) using Alloc -> Nd {
     return Nd.matchE(bE(scrut), arms)
 }
 
-func parseWhileLet(_ p: inout Ps) using Alloc -> Nd {
+// The raw text of the token `n` ahead.
+func rawAtP(_ p: inout Ps, _ n: Int) -> Str { let t = p.toks.get(p.pos + n) ?? eofTok(); return t.text }
+
+// §14.9.3 `repeat { B } while C`: `repeat` is contextual, an identifier
+// opening a statement and followed by `{`, as the bootstrap reads it.
+func isLoopStart(_ p: inout Ps) -> Bool {
+    return (isKind(p, TokKind.identifier) && streq(curRaw(p), "repeat") && isKindAt(p, 1, TokKind.lbrace))
+        || isKind(p, TokKind.kwWhile) || isKind(p, TokKind.kwFor)
+}
+
+// A `repeat`, `while` or `for` statement, carrying `label` ("" if none).
+func parseLoopStmt(_ p: inout Ps, _ label: String) using Alloc -> Nd {
+    if isKind(p, TokKind.kwWhile) {
+        advP(&p)
+        // §9 `while let x = e { B }` is `while true { if let x = e { B } else
+        // { break } }`, as the bootstrap parser desugars it.
+        if eat(p, TokKind.kwLet) { return parseWhileLet(&p, label) }
+        let cond = bE(parseExpr(&p))
+        let body = bE(parseBlock(&p))
+        return Nd.whileS(cond, body, label)
+    }
+    if isKind(p, TokKind.kwFor) {
+        advP(&p)
+        let pat = bP(parsePattern(&p))
+        eat(p, TokKind.kwIn)
+        let iter = bE(parseExpr(&p))
+        let body = bE(parseBlock(&p))
+        return Nd.forS(pat, iter, body, label)
+    }
+    advP(&p)
+    let body = bE(parseBlock(&p))
+    eat(p, TokKind.kwWhile)
+    let cond = bE(parseExpr(&p))
+    return Nd.repeatS(cond, body, label)
+}
+
+func parseWhileLet(_ p: inout Ps, _ label: String) using Alloc -> Nd {
     let letName = curText(p)
     advP(&p)
     eat(p, TokKind.assign)
@@ -2240,7 +2262,7 @@ func parseWhileLet(_ p: inout Ps) using Alloc -> Nd {
     let ifx = Nd.ifE(letName, letInit, Vec.new(), thenB, els)
     var body: Vec[Nd] = Vec.new()
     body.push(Nd.exprS(bE(ifx)))
-    return Nd.whileS(bE(Nd.boolLit(true)), bE(Nd.block(body)))
+    return Nd.whileS(bE(Nd.boolLit(true)), bE(Nd.block(body)), label)
 }
 
 func parseIf(_ p: inout Ps) using Alloc -> Nd {
@@ -2734,16 +2756,17 @@ func printStmt(_ s: Nd, _ indent: Int) using Alloc, Log {
         case .exprS(let e): printExprStmt(e)
         case .retS(let v): printReturn(v)
         case .assignS(let op, let t, let v): printAssign(op, t, v)
-        case .whileS(let c, let b): printWhile(c, b)
-        case .repeatS(let c, let b): printRepeat(c, b)
-        case .forS(let pat, let iter, let b): printFor(pat, iter, b)
+        case .whileS(let c, let b, let wLbl): printWhile(wLbl, c, b)
+        case .repeatS(let c, let b, let wLbl): printRepeat(wLbl, c, b)
+        case .forS(let pat, let iter, let b, let wLbl): printFor(wLbl, pat, iter, b)
         case .breakS(let label): printBreakContinue("break", label)
         case .continueS(let label): printBreakContinue("continue", label)
         default: print("/*?stmt*/\n")
     }
 }
 
-func printFor(_ pat: Vec[Nd], _ iter: Vec[Nd], _ b: Vec[Nd]) using Alloc, Log {
+func printFor(_ label: String, _ pat: Vec[Nd], _ iter: Vec[Nd], _ b: Vec[Nd]) using Alloc, Log {
+    printLoopLabel(label)
     print("for ")
     printPat(pat.get(0) ?? errP())
     print(" in ")
@@ -2751,6 +2774,14 @@ func printFor(_ pat: Vec[Nd], _ iter: Vec[Nd], _ b: Vec[Nd]) using Alloc, Log {
     print(" ")
     printExpr(b.get(0) ?? errE())
     print("\n")
+}
+
+// §17.4 a loop's label, printed before it as written.
+func printLoopLabel(_ label: String) using Log {
+    if !streq(label, "") {
+        print(label)
+        print(": ")
+    }
 }
 
 func printBreakContinue(_ kw: Str, _ label: String) using Log {
@@ -2797,7 +2828,8 @@ func printAssign(_ op: String, _ t: Vec[Nd], _ v: Vec[Nd]) using Alloc, Log {
     print("\n")
 }
 
-func printRepeat(_ c: Vec[Nd], _ b: Vec[Nd]) using Alloc, Log {
+func printRepeat(_ label: String, _ c: Vec[Nd], _ b: Vec[Nd]) using Alloc, Log {
+    printLoopLabel(label)
     print("repeat ")
     printExpr(b.get(0) ?? errE())
     print(" while ")
@@ -2805,7 +2837,8 @@ func printRepeat(_ c: Vec[Nd], _ b: Vec[Nd]) using Alloc, Log {
     print("\n")
 }
 
-func printWhile(_ c: Vec[Nd], _ b: Vec[Nd]) using Alloc, Log {
+func printWhile(_ label: String, _ c: Vec[Nd], _ b: Vec[Nd]) using Alloc, Log {
+    printLoopLabel(label)
     print("while ")
     printExpr(c.get(0) ?? errE())
     print(" ")
@@ -4450,9 +4483,9 @@ func tyStmt(_ env: inout TyEnv, _ s: Nd) using Alloc {
         case .exprS(let e): tyBoxed(env, e)
         case .retS(let v): tyRet(env, v)
         case .assignS(let op, let t, let v): tyAssign(env, t, v)
-        case .whileS(let c, let b): tyWhile(env, c, b)
-        case .repeatS(let c, let b): tyRepeat(env, c, b)
-        case .forS(let pp, let it, let b): tyPair(env, it, b)
+        case .whileS(let c, let b, let wLbl): tyWhile(env, c, b)
+        case .repeatS(let c, let b, let wLbl): tyRepeat(env, c, b)
+        case .forS(let pp, let it, let b, let wLbl): tyPair(env, it, b)
         case .withS(let caps, let names, let vals, let tys, let body): tyWith(env, vals, body)
         default: noop()
     }
@@ -8279,9 +8312,9 @@ func msNode(_ n: Nd, _ nm: Str) -> Bool {
         case .exprS(let x): msList(x, nm)
         case .retS(let x): msList(x, nm)
         case .assignS(let op, let t, let v): msList(t, nm) || msList(v, nm)
-        case .whileS(let c, let b): msList(c, nm) || msList(b, nm)
-        case .repeatS(let c, let b): msList(c, nm) || msList(b, nm)
-        case .forS(let p, let it, let b): msList(p, nm) || msList(it, nm) || msList(b, nm)
+        case .whileS(let c, let b, let wLbl): msList(c, nm) || msList(b, nm)
+        case .repeatS(let c, let b, let wLbl): msList(c, nm) || msList(b, nm)
+        case .forS(let p, let it, let b, let wLbl): msList(p, nm) || msList(it, nm) || msList(b, nm)
         case .enumP(let c, let ch): msList(ch, nm)
         case .tupleP(let ch): msList(ch, nm)
         case .orP(let ch): msList(ch, nm)
@@ -8978,9 +9011,9 @@ func collectStmtHoists(_ env: inout TyEnv, _ s: Nd) using Alloc {
         case .exprS(let e): collectExprHoists(env, e)
         case .retS(let v): collectRetHoists(env, v)
         case .assignS(let op, let t, let v): collectAssignTries(env, t, v)
-        case .whileS(let cond, let body): collectTryList(env, cond)
-        case .repeatS(let cond, let body): collectTryList(env, cond)
-        case .forS(let pat, let iter, let body): collectTryList(env, iter)
+        case .whileS(let cond, let body, let wLbl): collectTryList(env, cond)
+        case .repeatS(let cond, let body, let wLbl): collectTryList(env, cond)
+        case .forS(let pat, let iter, let body, let wLbl): collectTryList(env, iter)
         default: noop()
     }
 }
@@ -9640,13 +9673,13 @@ func emitStmt(_ env: inout TyEnv, _ s: Nd, _ indent: Str) using Alloc, Log {
         case .letS(let pat, let ty, let value): emitBinding(env, indent, pat, ty, value)
         case .varS(let pat, let ty, let value): emitBinding(env, indent, pat, ty, value)
         case .assignS(let op, let t, let v): emitAssign(env, indent, op, t, v)
-        case .whileS(let cond, let body): emitWhile(env, indent, cond, body)
-        case .repeatS(let cond, let body): emitRepeat(env, indent, cond, body)
-        case .forS(let pat, let iter, let body): emitFor(env, indent, pat, iter, body)
+        case .whileS(let cond, let body, let wLbl): emitWhile(env, indent, cond, body, wLbl)
+        case .repeatS(let cond, let body, let wLbl): emitRepeat(env, indent, cond, body, wLbl)
+        case .forS(let pat, let iter, let body, let wLbl): emitFor(env, indent, pat, iter, body, wLbl)
         case .exprS(let e): emitExprStmt(env, indent, e)
         case .retS(let v): emitReturn(env, indent, v)
-        case .breakS(let label): emitJump(indent, "break")
-        case .continueS(let label): emitJump(indent, "continue")
+        case .breakS(let label): emitJump(indent, "break", label)
+        case .continueS(let label): emitJump(indent, "continue", label)
         case .withS(let caps, let names, let vals, let tys, let body): emitWith(env, indent, names, vals, tys, body)
         default: noop()
     }
@@ -9989,11 +10022,42 @@ func identName(_ n: Nd) using Alloc -> String {
     }
 }
 
-// `break;` / `continue;` (loop labels are not handled).
-func emitJump(_ indent: Str, _ kw: Str) using Alloc, Log {
+// `break;` / `continue;`, or §17.4 `break L` / `continue L` as a goto to the
+// labels around loop L.
+func emitJump(_ indent: Str, _ kw: Str, _ label: Str) using Alloc, Log {
     print(indent)
-    print(kw)
+    if streq(label, "") {
+        print(kw)
+        print(";\n")
+        return
+    }
+    if streq(kw, "break") { print("goto __vstr_brk_") } else { print("goto __vstr_cont_") }
+    print(label)
     print(";\n")
+}
+
+// §17.4 a labeled loop's body is a block inside the loop's, so the
+// `continue` label after it is outside the body's locals (a goto may not
+// jump into their scope); the `break` label follows the loop.
+func loopOpen(_ label: Str) using Log {
+    if streq(label, "") { print("{\n") } else { print("{ {\n") }
+}
+
+func loopClose(_ label: Str) using Log {
+    print("}")
+    if !streq(label, "") {
+        print(" __vstr_cont_")
+        print(label)
+        print(": __attribute__((unused)); }")
+    }
+}
+
+func emitBrkLabel(_ indent: Str, _ label: Str) using Log {
+    if streq(label, "") { return }
+    print(indent)
+    print("__vstr_brk_")
+    print(label)
+    print(": __attribute__((unused));\n")
 }
 
 func patIsWild(_ pat: Vec[Nd]) -> Bool {
@@ -10356,25 +10420,31 @@ func emitAssign(_ env: inout TyEnv, _ indent: Str, _ op: Str, _ t: Vec[Nd], _ v:
     print(";\n")
 }
 
-func emitWhile(_ env: inout TyEnv, _ indent: Str, _ cond: Vec[Nd], _ body: Vec[Nd]) using Alloc, Log {
+func emitWhile(_ env: inout TyEnv, _ indent: Str, _ cond: Vec[Nd], _ body: Vec[Nd], _ label: Str) using Alloc, Log {
     print(indent)
     print("while (")
     emitBoxed(env, cond)
-    print(") {\n")
+    print(") ")
+    loopOpen(label)
     if body.len() > 0 { emitBlockStmts(env, body.get(0) ?? Nd.wildcard, deeper(indent)) }
     print(indent)
-    print("}\n")
+    loopClose(label)
+    print("\n")
+    emitBrkLabel(indent, label)
 }
 
 // `repeat { B } while C` is C++'s do-while: `continue` jumps to the test.
-func emitRepeat(_ env: inout TyEnv, _ indent: Str, _ cond: Vec[Nd], _ body: Vec[Nd]) using Alloc, Log {
+func emitRepeat(_ env: inout TyEnv, _ indent: Str, _ cond: Vec[Nd], _ body: Vec[Nd], _ label: Str) using Alloc, Log {
     print(indent)
-    print("do {\n")
+    print("do ")
+    loopOpen(label)
     if body.len() > 0 { emitBlockStmts(env, body.get(0) ?? Nd.wildcard, deeper(indent)) }
     print(indent)
-    print("} while (")
+    loopClose(label)
+    print(" while (")
     emitBoxed(env, cond)
     print(");\n")
+    emitBrkLabel(indent, label)
 }
 
 // An expression statement is `<expr>;`, EXCEPT a statement-position `if` (an
@@ -10383,19 +10453,23 @@ func emitRepeat(_ env: inout TyEnv, _ indent: Str, _ cond: Vec[Nd], _ body: Vec[
 // A `for v in <iter>` lowers two ways: a range `lo..<hi` / `lo..hi` becomes a
 // C-style loop with a hoisted `__vstr_end` bound (`<` exclusive, `<=` inclusive),
 // and any other iterable becomes a range-based `for (auto&& v : <iter>)`.
-func emitFor(_ env: inout TyEnv, _ indent: Str, _ pat: Vec[Nd], _ iter: Vec[Nd], _ body: Vec[Nd]) using Alloc, Log {
+func emitFor(_ env: inout TyEnv, _ indent: Str, _ pat: Vec[Nd], _ iter: Vec[Nd], _ body: Vec[Nd], _ label: Str) using Alloc, Log {
     tyRegisterForBinder(env, pat, iter)
     if forIsIterProto(env, iter) {
-        emitIterProtoFor(env, indent, pat, iter, body)
+        emitIterProtoFor(env, indent, pat, iter, body, label)
+        emitBrkLabel(indent, label)
         return
     }
     print(indent)
     print("for (")
     emitForHead(env, pat, iter)
-    print(") {\n")
+    print(") ")
+    loopOpen(label)
     if body.len() > 0 { emitBlockStmts(env, body.get(0) ?? Nd.wildcard, deeper(indent)) }
     print(indent)
-    print("}\n")
+    loopClose(label)
+    print("\n")
+    emitBrkLabel(indent, label)
 }
 
 // The loop variable types as the iterable's element, so a builtin method on
@@ -10429,16 +10503,18 @@ func forIsIterProto(_ env: inout TyEnv, _ iter: Vec[Nd]) using Alloc -> Bool {
 // A tuple loop variable (`for (i, j) in zip(a, b)`) binds by structured
 // binding over the yielded value, as the bootstrap's iterator-protocol
 // lowering does: `auto [i, j] = std::move(*__vstr_o);`.
-func emitIterProtoFor(_ env: inout TyEnv, _ indent: Str, _ pat: Vec[Nd], _ iter: Vec[Nd], _ body: Vec[Nd]) using Alloc, Log {
+func emitIterProtoFor(_ env: inout TyEnv, _ indent: Str, _ pat: Vec[Nd], _ iter: Vec[Nd], _ body: Vec[Nd], _ label: Str) using Alloc, Log {
     print(indent)
     print("{ auto __vstr_iter = ")
     emitBoxed(env, iter)
     print("; while (true) { auto __vstr_o = __vstr_iter.next(); if (!__vstr_o.has_value()) { break; } auto ")
     emitForBinder(env, pat)
-    print(" = std::move(*__vstr_o); {\n")
+    print(" = std::move(*__vstr_o); ")
+    loopOpen(label)
     if body.len() > 0 { emitBlockStmts(env, body.get(0) ?? Nd.wildcard, deeper(indent)) }
     print(indent)
-    print("} } }\n")
+    loopClose(label)
+    print(" } }\n")
 }
 
 func emitForHead(_ env: inout TyEnv, _ pat: Vec[Nd], _ iter: Vec[Nd]) using Alloc, Log {
@@ -15338,9 +15414,9 @@ func rwNd(_ m: QMap, _ mode: Int, _ n: Nd) using Alloc -> Nd {
         case .exprS(let x): Nd.exprS(rwV(m, mode, x))
         case .retS(let x): Nd.retS(rwV(m, mode, x))
         case .assignS(let op, let t, let v): Nd.assignS(own(op), rwV(m, mode, t), rwV(m, mode, v))
-        case .whileS(let c, let b): Nd.whileS(rwV(m, mode, c), rwV(m, mode, b))
-        case .repeatS(let c, let b): Nd.repeatS(rwV(m, mode, c), rwV(m, mode, b))
-        case .forS(let pt, let it, let b): Nd.forS(rwV(m, mode, pt), rwV(m, mode, it), rwV(m, mode, b))
+        case .whileS(let c, let b, let wLbl): Nd.whileS(rwV(m, mode, c), rwV(m, mode, b), own(wLbl))
+        case .repeatS(let c, let b, let wLbl): Nd.repeatS(rwV(m, mode, c), rwV(m, mode, b), own(wLbl))
+        case .forS(let pt, let it, let b, let wLbl): Nd.forS(rwV(m, mode, pt), rwV(m, mode, it), rwV(m, mode, b), own(wLbl))
         case .withS(let cs, let ns, let vs, let ans, let b): Nd.withS(rwV(m, mode, cs), ndsCopy(ns), rwV(m, mode, vs), rwV(m, mode, ans), rwV(m, mode, b))
         case .litP(let x): Nd.litP(rwV(m, mode, x))
         case .enumP(let c, let xs): Nd.enumP(own(c), rwV(m, mode, xs))

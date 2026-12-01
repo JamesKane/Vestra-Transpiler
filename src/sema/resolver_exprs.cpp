@@ -451,6 +451,19 @@ TypePtr Resolver::check_expr(const ast::Expr& e, TypePtr expected) {
         // here rather than fall through to Error so the user gets a
         // specific message.
         const auto& cx = static_cast<const ast::ClosureExpr&>(e);
+        // §17.4 a closure's body is not inside the loops around the closure:
+        // it can't break out of them.
+        struct LabelReset {
+            std::vector<std::string>& labels;
+            std::vector<std::string> saved;
+            explicit LabelReset(std::vector<std::string>& l)
+                : labels(l), saved(std::exchange(l, {})) {}
+            LabelReset(const LabelReset&) = delete;
+            LabelReset& operator=(const LabelReset&) = delete;
+            LabelReset(LabelReset&&) = delete;
+            LabelReset& operator=(LabelReset&&) = delete;
+            ~LabelReset() { labels = std::move(saved); }
+        } label_reset{loop_labels_};
         if (expected == nullptr || expected->kind() != TypeKind::Function
             || expected->parts().size() != cx.params.size()) {
             error_at(cx.range,

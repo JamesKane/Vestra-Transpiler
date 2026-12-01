@@ -117,6 +117,22 @@ ast::StmtPtr Parser::parse_statement() {
         }
         return inner;
     }
+    // §17.4 a labeled loop: `IDENT ':' (for | while | repeat)`. The label is
+    // what `break IDENT` / `continue IDENT` name.
+    if (kind == TokenKind::Identifier && peek(1).kind == TokenKind::Colon
+        && (peek(2).kind == TokenKind::KwWhile || peek(2).kind == TokenKind::KwFor
+            || (peek(2).kind == TokenKind::Identifier && peek(2).lexeme == "repeat"
+                && peek(3).kind == TokenKind::LBrace))) {
+        std::string label{advance().lexeme};
+        advance();  // ':'
+        auto loop = parse_statement();
+        if (loop && loop->kind == ast::NodeKind::WhileStmt) {
+            static_cast<ast::WhileStmt&>(*loop).label = std::move(label);
+        } else if (loop && loop->kind == ast::NodeKind::ForStmt) {
+            static_cast<ast::ForStmt&>(*loop).label = std::move(label);
+        }
+        return loop;
+    }
     // §A4 (§14.9.3) `repeat { BODY } while COND` is contextual the same way:
     // an identifier `repeat` opening a statement and followed by `{`.
     if (kind == TokenKind::Identifier && peek().lexeme == "repeat"

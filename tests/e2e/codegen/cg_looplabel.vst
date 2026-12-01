@@ -1,0 +1,22 @@
+// §17.4 a labeled loop: `break L` jumps to a label after loop L and `continue L` to a label at the end of its body, which is a block of its own so the jump never enters the scope of the body's locals.
+
+func scan(_ n: Int32) -> Int32 {
+    var hits: Int32 = 0
+    var i: Int32 = 0
+    outer: while i < n {
+        i += 1
+        var j: Int32 = 0
+        inner: repeat {
+            j += 1
+            if j == 3 { continue outer }
+            if i * j > 12 { break outer }
+            hits += 1
+        } while j < n
+    }
+    rows: for k in 0..<n {
+        if k == 2 { continue rows }
+        if k == 6 { break }
+        hits += 100
+    }
+    return hits
+}

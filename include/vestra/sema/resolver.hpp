@@ -315,6 +315,9 @@ private:
     diag::SourceRange neg_lit_range_{};
     std::unordered_set<const ast::IntLit*> lit_range_reported_;
     // §4 constant arithmetic that overflows its type, by source offset.
+    // §17.4 the labels of the loops enclosing the statement being checked
+    // ("" for an unlabeled one); a closure body starts with none.
+    std::vector<std::string> loop_labels_;
     std::unordered_set<std::size_t> overflow_reported_;
     void check_constant_overflow(const ast::Expr& e, TypePtr t);
     TypePtr check_call(const ast::CallExpr& c, TypePtr expected = nullptr);

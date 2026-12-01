@@ -1879,6 +1879,7 @@ void Resolver::check_stmt(const ast::Stmt& s) {
         if (const auto* admitted = weak_cas_of_loop(w)) {
             admitted_weak_cas_.insert(admitted);
         }
+        loop_labels_.push_back(w.label);
         if (w.repeat && w.body) {
             check_expr(*w.body);
         }
@@ -1890,6 +1891,7 @@ void Resolver::check_stmt(const ast::Stmt& s) {
         if (!w.repeat && w.body) {
             check_expr(*w.body);
         }
+        loop_labels_.pop_back();
         break;
     }
     case ast::NodeKind::ForStmt: {
@@ -1951,14 +1953,24 @@ void Resolver::check_stmt(const ast::Stmt& s) {
             // element of the iterator into a tuple pattern.
             bind_tuple_pattern(static_cast<const ast::TuplePat&>(*f.pattern), elem_type);
         }
+        loop_labels_.push_back(f.label);
         if (f.body) {
             check_expr(*f.body);
         }
+        loop_labels_.pop_back();
         break;
     }
     case ast::NodeKind::BreakStmt:
-    case ast::NodeKind::ContinueStmt:
+    case ast::NodeKind::ContinueStmt: {
+        // §17.4 `break L` / `continue L` names an enclosing loop.
+        const auto& label = s.kind == ast::NodeKind::BreakStmt
+                                ? static_cast<const ast::BreakStmt&>(s).label
+                                : static_cast<const ast::ContinueStmt&>(s).label;
+        if (!label.empty() && std::ranges::find(loop_labels_, label) == loop_labels_.end()) {
+            error_at(s.range, std::format("no enclosing loop is labeled '{}'", label));
+        }
         break;
+    }
     case ast::NodeKind::WithStmt: {
         // §17.4 `with` block. Three shapes per WithBinding (parser
         // disambiguates):
