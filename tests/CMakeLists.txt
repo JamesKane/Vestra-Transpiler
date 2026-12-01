@@ -5819,7 +5819,9 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
             "ll_min_div|debug|vestra panic: integer overflow in /"
             "ll_min_div|release|M"
             "ll_div_zero|debug|vestra panic: division by zero"
-            "ll_div_zero|release|vestra panic: division by zero")
+            "ll_div_zero|release|vestra panic: division by zero"
+            "ll_subword|debug|vestra panic: integer overflow in /"
+            "ll_subword|release|-32768")
         string(REPLACE "|" ";" parts "${spec}")
         list(GET parts 0 prog)
         list(GET parts 1 profile)

@@ -303,20 +303,26 @@ template <> struct div_int<long> { static constexpr bool v = true; };
 template <> struct div_int<unsigned long> { static constexpr bool v = true; };
 template <> struct div_int<long long> { static constexpr bool v = true; };
 template <> struct div_int<unsigned long long> { static constexpr bool v = true; };
+// The Vestra type of a division: both operands share it, except that a
+// literal operand arrives as a C++ int, so it is the narrower of the two.
+// (C++ promotes an Int8 or Int16 to int, where `MIN / -1` doesn't overflow.)
+template <class A, class B, bool = (sizeof(A) < sizeof(B))> struct div_ty { using type = B; };
+template <class A, class B> struct div_ty<A, B, true> { using type = A; };
 template <class A, class B>
 constexpr auto idiv(A a, B b) -> decltype(a / b) {
     if constexpr (div_int<A>::v && div_int<B>::v) {
         using R = decltype(a / b);
+        using T = typename div_ty<A, B>::type;
         if (b == B(0)) { panic("division by zero"); }
-        if constexpr (R(-1) < R(0) && B(-1) < B(0)) {
+        if constexpr (T(-1) < T(0) && B(-1) < B(0)) {
             if (b == B(-1)) {
-                using W = typename wrap_uw<R>::type;
+                using W = typename wrap_uw<T>::type;
 #ifndef VESTRA_RELEASE
-                if (a < A(0) && static_cast<R>(W(0) - static_cast<W>(a)) < R(0)) {
+                if (a == A(static_cast<T>(W(1) << (sizeof(T) * 8 - 1)))) {
                     panic("integer overflow in /");
                 }
 #endif
-                return static_cast<R>(W(0) - static_cast<W>(a));
+                return static_cast<R>(static_cast<T>(W(0) - static_cast<W>(a)));
             }
         }
     }

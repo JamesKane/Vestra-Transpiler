@@ -1,0 +1,41 @@
+// §4 arithmetic on Int8 / Int16 / UInt8 / UInt16 happens in the operand's own type, not C++'s promoted int: `MIN / -1` overflows there (a panic, or MIN under --profile=release), and so do `-`, `~` and unsigned underflow.
+
+@extern("C") func putchar(_ c: Int32) -> Int32
+
+func show(_ v: Int64) using Extern {
+    if v < 0 {
+        putchar(45)
+        show(0 - v)
+        return
+    }
+    if v >= 10 { show(v / 10) }
+    putchar(48 + Int32(v % 10))
+}
+
+func quot8(_ a: Int8, _ b: Int8) -> Int8 { return a / b }
+func quot16(_ a: Int16, _ b: Int16) -> Int16 { return a / b }
+func rem8(_ a: Int8, _ b: Int8) -> Int8 { return a % b }
+func flip8(_ a: UInt8) -> UInt8 { return ~a }
+func flip16(_ a: UInt16) -> UInt16 { return ~a }
+func wrapSub8(_ a: UInt8, _ b: UInt8) -> UInt8 { return a &- b }
+func byMinusOne(_ a: Int8) -> Int8 { return a / -1 }
+
+func main() using Extern -> Int32 {
+    show(Int64(quot8(-128, 2)))
+    putchar(32)
+    show(Int64(rem8(-128, -1)))
+    putchar(32)
+    show(Int64(flip8(5)))
+    putchar(32)
+    show(Int64(flip16(5)))
+    putchar(32)
+    show(Int64(wrapSub8(1, 2)))
+    putchar(32)
+    show(Int64(byMinusOne(-127)))
+    putchar(10)
+    var q: Int16 = -32768
+    q /= -1
+    show(Int64(q))
+    putchar(10)
+    return 0
+}
