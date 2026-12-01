@@ -136,6 +136,8 @@ std::string ty_spelling(Ty t) {
         return "String";
     case Ty::Kind::Ptr:
         return "a pointer";
+    case Ty::Kind::Vec:
+        return "Vec";
     }
     return "Unit";
 }
@@ -347,14 +349,14 @@ private:
                 unsupported(p.range, "an inout parameter");
                 return;
             }
-            auto t = ty_of_ast(p.type.get());
+            auto t = ty_of_sig(p.type.get());
             if (!t || t->is_void()) {
                 unsupported(p.range, "a parameter of this type");
                 return;
             }
             fn.params.push_back(*t);
         }
-        auto r = ty_of_ast(f.result.get());
+        auto r = ty_of_sig(f.result.get());
         if (!r) {
             unsupported(f.result->range, "a result of this type");
             return;
@@ -559,8 +561,82 @@ private:
         return v;
     }
 
-    void drop_slot(Slot s) {
-        emit(mir::RtCall{std::nullopt, Ty::void_(), "__vstr_string_drop", {Operand::addr_of(s)}});
+    void drop_slot(Slot s) { drop_at(Operand::addr_of(s), fn_->slots[s]); }
+
+    // Drops the owned value at `at` and leaves it empty.
+    void drop_at(Operand at, Ty t) {
+        const char* fn = t.kind == Ty::Kind::String ? "__vstr_string_drop"
+                         : mod_.types[t.elem].is_owned() ? "__vstr_vec_drop_strings"
+                                                          : "__vstr_vec_drop_plain";
+        emit(mir::RtCall{std::nullopt, Ty::void_(), fn, {at}});
+    }
+
+    // A fresh owned copy of the (borrowed) owned value `v`.
+    Operand copy_of(Operand v) {
+        if (v.ty.kind == Ty::Kind::String) {
+            return rt("__vstr_string_copy", v.ty, {v});
+        }
+        const Ty e = mod_.types[v.ty.elem];
+        if (e.is_owned()) {
+            return rt("__vstr_vec_copy_strings", v.ty, {v});
+        }
+        return rt("__vstr_vec_copy_plain", v.ty, {v, Operand::imm_of(size_of(e), Ty::integer(64, true))});
+    }
+
+    // A value's size in memory, as LLVM lays it out (i1 takes a byte).
+    static std::int64_t size_of(Ty t) {
+        switch (t.kind) {
+        case Ty::Kind::Bool:
+            return 1;
+        case Ty::Kind::Int:
+        case Ty::Kind::Float:
+            return t.bits / 8;
+        case Ty::Kind::Str:
+            return 16;
+        case Ty::Kind::String:
+        case Ty::Kind::Vec:
+            return 24;
+        default:
+            return 8;
+        }
+    }
+
+    // §18 `Vec[T]`, with T interned in the module's type table. An element
+    // is a scalar, a view or a String; a Vec of Vecs is not lowered yet.
+    std::optional<Ty> vec_of(Ty elem) {
+        if (elem.is_void() || elem.kind == Ty::Kind::Vec || elem.kind == Ty::Kind::Ptr) {
+            return std::nullopt;
+        }
+        for (std::size_t i = 0; i < mod_.types.size(); ++i) {
+            if (mod_.types[i] == elem) {
+                return Ty::vec(static_cast<std::uint32_t>(i));
+            }
+        }
+        mod_.types.push_back(elem);
+        return Ty::vec(static_cast<std::uint32_t>(mod_.types.size() - 1));
+    }
+
+    std::optional<Ty> ty_of_type(sema::TypePtr t) {
+        if (t == nullptr) {
+            return std::nullopt;
+        }
+        if (t->kind() == sema::TypeKind::Vec) {
+            const auto e = ty_of_type(t->inner());
+            return e ? vec_of(*e) : std::nullopt;
+        }
+        return ty_of_kind(t->kind());
+    }
+
+    // A signature's written type, with `Vec[T]`.
+    std::optional<Ty> ty_of_sig(const ast::Type* t) {
+        if (t != nullptr && t->kind == ast::NodeKind::NamedType) {
+            const auto& n = static_cast<const ast::NamedType&>(*t);
+            if (n.path.size() == 1 && n.path[0] == "Vec" && n.type_args.size() == 1) {
+                const auto e = ty_of_sig(n.type_args[0].get());
+                return e ? vec_of(*e) : std::nullopt;
+            }
+        }
+        return ty_of_ast(t);
     }
 
     // Drops the statement temporaries from frame `temp_depth` up and the
@@ -588,14 +664,68 @@ private:
         return dst ? Operand::of(*dst, result) : Operand::imm_of(0, Ty::void_());
     }
 
-    // A named local or parameter: using it by value copies (or borrows) it.
+    // A named local or parameter, or an element of a Vec: using it by value
+    // copies (or borrows) it.
     bool is_place(const ast::Expr& e) {
         const auto& x = strip_parens(e);
+        if (x.kind == ast::NodeKind::IndexExpr) {
+            const auto& ix = static_cast<const ast::IndexExpr&>(x);
+            const auto bt = sema_ty(*ix.base);
+            return bt && bt->kind == Ty::Kind::Vec;
+        }
         if (x.kind != ast::NodeKind::IdentExpr) {
             return false;
         }
         const auto* sym = res_.symbol_of(&x);
         return sym != nullptr && locals_.contains(sym);
+    }
+
+    // The slot of a named local, or nothing.
+    std::optional<Slot> slot_of(const ast::Expr& e) {
+        const auto& x = strip_parens(e);
+        if (x.kind != ast::NodeKind::IdentExpr) {
+            return std::nullopt;
+        }
+        const auto* sym = res_.symbol_of(&x);
+        auto it = sym != nullptr ? locals_.find(sym) : locals_.end();
+        return it != locals_.end() ? std::optional<Slot>{it->second} : std::nullopt;
+    }
+
+    // §17.4 a Vec a `for` is iterating can't change under it (the C++
+    // backend's range-for would be undefined; a borrowed element would
+    // dangle): such a change is reported.
+    std::vector<Slot> iterating_;
+    bool check_not_iterating(const ast::Expr& base, diag::SourceRange r) {
+        if (const auto s = slot_of(base); s && std::ranges::contains(iterating_, *s)) {
+            unsupported(r, "changing a Vec while a `for` iterates it");
+            return false;
+        }
+        return true;
+    }
+
+    // §19.10 the address of element `index` of the Vec `vec`, which panics
+    // ("index out of range") unless 0 <= index < its length.
+    Operand elem_addr(Operand vec, const ast::Expr& index) {
+        const auto it = sema_ty(index);
+        if (!it || it->kind != Ty::Kind::Int || it->bits > 64) {
+            return unsupported(index.range, "an index of this type");
+        }
+        Operand i = lower_as(index, *it);
+        if (it->is_signed) {
+            panic_if(cmp(mir::CmpOp::Lt, i, Operand::imm_of(0, *it)), "index out of range");
+        }
+        if (it->bits < 64) {
+            const Temp w = temp();
+            emit(mir::Cast{w, i, Ty::integer(64, it->is_signed)});
+            i = Operand::of(w, Ty::integer(64, it->is_signed));
+        }
+        Operand iu = i;
+        iu.ty = Ty::integer(64, false);
+        const Operand len = rt("__vstr_vec_len", Ty::integer(64, false), {vec});
+        panic_if(cmp(mir::CmpOp::Ge, iu, len), "index out of range");
+        const Temp a = temp();
+        emit(mir::ElemAddr{a, vec, iu, mod_.types[vec.ty.elem]});
+        return Operand::of(a, Ty::ptr());
     }
 
     // An owned value made by an expression, kept in a statement temporary
@@ -720,7 +850,7 @@ private:
             unsupported(s.range, "a binding sema didn't type");
             return;
         }
-        auto t = ty_of_kind(sym->type->kind());
+        auto t = ty_of_type(sym->type);
         if (!t || t->is_void()) {
             unsupported(s.range, std::format("a binding of type {}", sym->type->describe()));
             return;
@@ -738,6 +868,28 @@ private:
 
     void lower_assign(const ast::AssignStmt& a) {
         const auto& target = strip_parens(*a.target);
+        if (target.kind == ast::NodeKind::IndexExpr) {
+            // §18 `v[i] = x`: x is made, then the element's old value drops.
+            const auto& ix = static_cast<const ast::IndexExpr&>(target);
+            const auto vt = sema_ty(*ix.base);
+            const auto slot = slot_of(*ix.base);
+            if (!vt || vt->kind != Ty::Kind::Vec || !slot || ix.indices.size() != 1
+                || a.op != ast::AssignOp::Assign) {
+                unsupported(a.target->range, "an assignment to this place");
+                return;
+            }
+            if (!check_not_iterating(*ix.base, a.range)) {
+                return;
+            }
+            const Ty e = mod_.types[vt->elem];
+            const Operand v = lower_as(*a.value, e);
+            const Operand at = elem_addr(load(*slot), *ix.indices[0]);
+            if (e.is_owned()) {
+                drop_at(at, e);
+            }
+            emit(mir::StorePtr{at, v});
+            return;
+        }
         const sema::Symbol* sym =
             target.kind == ast::NodeKind::IdentExpr ? res_.symbol_of(&target) : nullptr;
         auto it = sym != nullptr ? locals_.find(sym) : locals_.end();
@@ -748,6 +900,9 @@ private:
         const Slot slot = it->second;
         const Ty t = fn_->slots[slot];
         if (a.op == ast::AssignOp::Assign) {
+            if (t.is_owned() && !check_not_iterating(target, a.range)) {
+                return;
+            }
             // The new value is made before the old one drops (`s = f(s)`).
             const Operand v = lower_as(*a.value, t);
             if (t.is_owned()) {
@@ -824,6 +979,10 @@ private:
     // value before stepping, so `lo..MAX` ends rather than overflowing.
     void lower_for(const ast::ForStmt& f) {
         const auto& iter = strip_parens(*f.iter);
+        if (const auto vt = sema_ty(iter); vt && vt->kind == Ty::Kind::Vec) {
+            lower_for_vec(f, *vt);
+            return;
+        }
         const auto* range = iter.kind == ast::NodeKind::BinaryExpr
                                  ? static_cast<const ast::BinaryExpr*>(&iter)
                                  : nullptr;
@@ -879,6 +1038,56 @@ private:
         switch_to(exit);
     }
 
+    // §18 `for x in v` over a Vec: v is borrowed once, and x reads each
+    // element in turn without owning it (as the C++ backend's `auto&&`).
+    void lower_for_vec(const ast::ForStmt& f, Ty vt) {
+        if (f.pattern != nullptr && f.pattern->kind != ast::NodeKind::IdentPat
+            && f.pattern->kind != ast::NodeKind::BindPat
+            && f.pattern->kind != ast::NodeKind::WildcardPat) {
+            unsupported(f.pattern->range, "a destructuring `for` binding");
+            return;
+        }
+        const Ty et = mod_.types[vt.elem];
+        const Operand v = lower_borrow(*f.iter);
+        const Operand len = rt("__vstr_vec_len", Ty::integer(64, false), {v});
+        const Slot i = new_slot(Ty::integer(64, false));
+        const Slot x = new_slot(et);
+        store(i, Operand::imm_of(0, Ty::integer(64, false)));
+        if (const auto* sym = res_.binding_symbol(&f); sym != nullptr) {
+            locals_[sym] = x;  // borrowed: not in any scope's drops
+        }
+        const auto it_slot = slot_of(*f.iter);
+        if (it_slot) {
+            iterating_.push_back(*it_slot);
+        }
+        const BlockId test = new_block();
+        const BlockId body = new_block();
+        const BlockId step = new_block();
+        const BlockId exit = new_block();
+        ensure_open();
+        terminate(mir::Br{test});
+        switch_to(test);
+        const Operand cur = load(i);
+        terminate(mir::CondBr{cmp(mir::CmpOp::Lt, cur, len), body, exit});
+        switch_to(body);
+        const Temp at = temp();
+        emit(mir::ElemAddr{at, v, load(i), et});
+        const Temp e = temp();
+        emit(mir::LoadPtr{e, Operand::of(at, Ty::ptr()), et});
+        store(x, Operand::of(e, et));
+        loops_.push_back({f.label, step, exit, scopes_.size(), temp_frames_.size()});
+        lower_body(*f.body);
+        loops_.pop_back();
+        terminate(mir::Br{step});
+        switch_to(step);
+        store(i, bin(mir::BinOp::Add, load(i), Operand::imm_of(1, Ty::integer(64, false))));
+        terminate(mir::Br{test});
+        switch_to(exit);
+        if (it_slot) {
+            iterating_.pop_back();
+        }
+    }
+
     void lower_while(const ast::WhileStmt& w) {
         const BlockId cond = new_block();
         const BlockId body = new_block();
@@ -918,7 +1127,7 @@ private:
         if (t == nullptr) {
             return std::nullopt;
         }
-        return ty_of_kind(t->kind());
+        return ty_of_type(t);
     }
 
     // The immediate the comptime folder computed for `e`, if it folded to a
@@ -981,7 +1190,7 @@ private:
             // A named String used by value is copied, as the C++ backend's
             // std::string is (a moved-from one is never read again).
             if (is_place(e)) {
-                return rt("__vstr_string_copy", Ty::string(), {lower_borrow(e)});
+                return copy_of(lower_borrow(e));
             }
         }
         if (want.kind == Ty::Kind::Str) {
@@ -1018,12 +1227,24 @@ private:
         }
         case ast::NodeKind::FloatLit:
             return lower_float_lit(static_cast<const ast::FloatLit&>(e), hint, false);
+        case ast::NodeKind::IndexExpr: {
+            const auto& ix = static_cast<const ast::IndexExpr&>(e);
+            const auto vt = sema_ty(*ix.base);
+            if (!vt || vt->kind != Ty::Kind::Vec || ix.indices.size() != 1) {
+                return unsupported(e.range, "this index expression");
+            }
+            const Operand at = elem_addr(lower_borrow(*ix.base), *ix.indices[0]);
+            const Temp t = temp();
+            const Ty et = mod_.types[vt->elem];
+            emit(mir::LoadPtr{t, at, et});
+            return Operand::of(t, et);
+        }
         case ast::NodeKind::CopyExpr: {
             // §5 `copy x`: an owned value is duplicated; a scalar is itself.
             const auto& inner = *static_cast<const ast::CopyExpr&>(e).inner;
             const auto t = sema_ty(inner);
             if (t && t->is_owned()) {
-                return rt("__vstr_string_copy", Ty::string(), {lower_borrow(inner)});
+                return copy_of(lower_borrow(inner));
             }
             return lower_expr(inner, hint);
         }
@@ -1635,12 +1856,45 @@ private:
         if (auto p = lower_print(c, callee)) {
             return *p;
         }
-        // §18 `s.len()` on a String: its byte count.
-        if (callee.kind == ast::NodeKind::MemberExpr && c.args.empty()) {
+        // §18 `s.len()` on a String (its byte count) or a Vec (its element
+        // count), `Vec.new()`, and `v.push(x)`.
+        if (callee.kind == ast::NodeKind::MemberExpr) {
             const auto& m = static_cast<const ast::MemberExpr&>(callee);
-            const auto bt = sema_ty(*m.base);
-            if (bt && bt->is_owned() && m.member == "len" && !m.is_optional_chain) {
-                return rt("__vstr_string_len", Ty::integer(64, true), {lower_borrow(*m.base)});
+            const auto bt = m.base->kind == ast::NodeKind::IdentExpr
+                                    && static_cast<const ast::IdentExpr&>(*m.base).name == "Vec"
+                                    && res_.symbol_of(m.base.get()) == nullptr
+                                ? std::nullopt
+                                : sema_ty(*m.base);
+            if (bt && bt->is_owned() && m.member == "len" && c.args.empty()
+                && !m.is_optional_chain) {
+                return rt(bt->kind == Ty::Kind::String ? "__vstr_string_len" : "__vstr_vec_len",
+                          Ty::integer(64, true), {lower_borrow(*m.base)});
+            }
+            if (!bt && m.member == "new" && c.args.empty()
+                && m.base->kind == ast::NodeKind::IdentExpr
+                && static_cast<const ast::IdentExpr&>(*m.base).name == "Vec") {
+                const auto vt = sema_ty(c);
+                if (!vt || vt->kind != Ty::Kind::Vec) {
+                    return unsupported(c.range, "a Vec of this element type");
+                }
+                return Operand::imm_of(0, *vt);  // empty: no buffer yet
+            }
+            if (bt && bt->kind == Ty::Kind::Vec && m.member == "push" && c.args.size() == 1) {
+                const auto slot = slot_of(*m.base);
+                if (!slot) {
+                    return unsupported(m.base->range, "a push to this Vec");
+                }
+                if (!check_not_iterating(*m.base, c.range)) {
+                    return Operand::imm_of(0, Ty::void_());
+                }
+                // §11 push takes its value by `sink`: made (or copied) first.
+                const Ty e = mod_.types[bt->elem];
+                const Operand v = lower_as(*c.args[0].value, e);
+                const Operand at = rt("__vstr_vec_push_slot", Ty::ptr(),
+                                      {Operand::addr_of(*slot),
+                                       Operand::imm_of(size_of(e), Ty::integer(64, true))});
+                emit(mir::StorePtr{at, v});
+                return Operand::imm_of(0, Ty::void_());
             }
         }
         // §17 `Int32(x)` converts like the C++ backend's static_cast: it

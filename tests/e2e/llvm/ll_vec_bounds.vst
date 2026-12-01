@@ -1,0 +1,13 @@
+// §19.10 a Vec index outside 0 ..< len panics with "index out of range", for a negative index and one at the length, in both backends.
+
+func at(_ v: Vec[Int32], _ i: Int32) -> Int32 { return v[i] }
+
+func main() using Log, Alloc -> Int32 {
+    var v: Vec[Int32] = Vec.new()
+    v.push(7)
+    v.push(8)
+    println("\(at(v, 1))")
+    let i: Int32 = 0 - 1
+    println("\(at(v, i))")
+    return 0
+}

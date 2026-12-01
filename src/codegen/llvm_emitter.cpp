@@ -40,6 +40,7 @@ std::string ty_name(Ty t) {
     case Ty::Kind::Str:
         return "{ ptr, i64 }";
     case Ty::Kind::String:
+    case Ty::Kind::Vec:
         return "{ ptr, i64, i64 }";
     case Ty::Kind::Ptr:
         return "ptr";
@@ -366,6 +367,123 @@ const std::vector<RuntimeFn>& runtime_fns() {
          "  %n64 = sext i32 %n to i64\n"
          "  call void @__vstr_string_push(ptr %s, ptr %buf, i64 %n64)\n"
          "  ret void\n"
+         "}\n"},
+        // §18 Vec: the address of a new last element (`size` bytes),
+        // growing the buffer (to at least 4 elements, doubling) when full.
+        {"__vstr_vec_push_slot", {"__vstr_realloc"},
+         "define internal ptr @__vstr_vec_push_slot(ptr %v, i64 %size) {\n"
+         "entry:\n"
+         "  %lenp = getelementptr inbounds { ptr, i64, i64 }, ptr %v, i32 0, i32 1\n"
+         "  %capp = getelementptr inbounds { ptr, i64, i64 }, ptr %v, i32 0, i32 2\n"
+         "  %len = load i64, ptr %lenp\n"
+         "  %cap = load i64, ptr %capp\n"
+         "  %full = icmp eq i64 %len, %cap\n"
+         "  br i1 %full, label %grow, label %place\n"
+         "grow:\n"
+         "  %dbl = shl i64 %cap, 1\n"
+         "  %small = icmp ult i64 %dbl, 4\n"
+         "  %newcap = select i1 %small, i64 4, i64 %dbl\n"
+         "  %bytes = mul i64 %newcap, %size\n"
+         "  %old = load ptr, ptr %v\n"
+         "  %np = call ptr @__vstr_realloc(ptr %old, i64 %bytes)\n"
+         "  store ptr %np, ptr %v\n"
+         "  store i64 %newcap, ptr %capp\n"
+         "  br label %place\n"
+         "place:\n"
+         "  %data = load ptr, ptr %v\n"
+         "  %off = mul i64 %len, %size\n"
+         "  %p = getelementptr i8, ptr %data, i64 %off\n"
+         "  %len1 = add i64 %len, 1\n"
+         "  store i64 %len1, ptr %lenp\n"
+         "  ret ptr %p\n"
+         "}\n"},
+        {"__vstr_vec_len", {},
+         "define internal i64 @__vstr_vec_len({ ptr, i64, i64 } %v) {\n"
+         "entry:\n"
+         "  %n = extractvalue { ptr, i64, i64 } %v, 1\n"
+         "  ret i64 %n\n"
+         "}\n"},
+        // Frees a Vec of plain elements in slot `v` and leaves it empty.
+        {"__vstr_vec_drop_plain", {"__vstr_free"},
+         "define internal void @__vstr_vec_drop_plain(ptr %v) {\n"
+         "entry:\n"
+         "  %p = load ptr, ptr %v\n"
+         "  call void @__vstr_free(ptr %p)\n"
+         "  store { ptr, i64, i64 } zeroinitializer, ptr %v\n"
+         "  ret void\n"
+         "}\n"},
+        // Drops each String element, then the buffer.
+        {"__vstr_vec_drop_strings", {"__vstr_free", "__vstr_string_drop"},
+         "define internal void @__vstr_vec_drop_strings(ptr %v) {\n"
+         "entry:\n"
+         "  %data = load ptr, ptr %v\n"
+         "  %lenp = getelementptr inbounds { ptr, i64, i64 }, ptr %v, i32 0, i32 1\n"
+         "  %len = load i64, ptr %lenp\n"
+         "  br label %test\n"
+         "test:\n"
+         "  %i = phi i64 [ 0, %entry ], [ %i1, %body ]\n"
+         "  %more = icmp ult i64 %i, %len\n"
+         "  br i1 %more, label %body, label %done\n"
+         "body:\n"
+         "  %e = getelementptr { ptr, i64, i64 }, ptr %data, i64 %i\n"
+         "  call void @__vstr_string_drop(ptr %e)\n"
+         "  %i1 = add i64 %i, 1\n"
+         "  br label %test\n"
+         "done:\n"
+         "  call void @__vstr_free(ptr %data)\n"
+         "  store { ptr, i64, i64 } zeroinitializer, ptr %v\n"
+         "  ret void\n"
+         "}\n"},
+        // A copy of a Vec of plain elements (`size` bytes each).
+        {"__vstr_vec_copy_plain", {"__vstr_alloc", "llvm.memcpy"},
+         "define internal { ptr, i64, i64 } @__vstr_vec_copy_plain({ ptr, i64, i64 } %v, i64 %size) {\n"
+         "entry:\n"
+         "  %n = extractvalue { ptr, i64, i64 } %v, 1\n"
+         "  %empty = icmp eq i64 %n, 0\n"
+         "  br i1 %empty, label %none, label %some\n"
+         "none:\n"
+         "  ret { ptr, i64, i64 } zeroinitializer\n"
+         "some:\n"
+         "  %src = extractvalue { ptr, i64, i64 } %v, 0\n"
+         "  %bytes = mul i64 %n, %size\n"
+         "  %d = call ptr @__vstr_alloc(i64 %bytes)\n"
+         "  call void @llvm.memcpy.p0.p0.i64(ptr %d, ptr %src, i64 %bytes, i1 false)\n"
+         "  %a = insertvalue { ptr, i64, i64 } poison, ptr %d, 0\n"
+         "  %b = insertvalue { ptr, i64, i64 } %a, i64 %n, 1\n"
+         "  %c = insertvalue { ptr, i64, i64 } %b, i64 %n, 2\n"
+         "  ret { ptr, i64, i64 } %c\n"
+         "}\n"},
+        // A copy of a Vec of Strings: each element copied.
+        {"__vstr_vec_copy_strings", {"__vstr_alloc", "__vstr_string_copy"},
+         "define internal { ptr, i64, i64 } @__vstr_vec_copy_strings({ ptr, i64, i64 } %v) {\n"
+         "entry:\n"
+         "  %n = extractvalue { ptr, i64, i64 } %v, 1\n"
+         "  %empty = icmp eq i64 %n, 0\n"
+         "  br i1 %empty, label %none, label %some\n"
+         "none:\n"
+         "  ret { ptr, i64, i64 } zeroinitializer\n"
+         "some:\n"
+         "  %src = extractvalue { ptr, i64, i64 } %v, 0\n"
+         "  %bytes = mul i64 %n, 24\n"
+         "  %d = call ptr @__vstr_alloc(i64 %bytes)\n"
+         "  br label %test\n"
+         "test:\n"
+         "  %i = phi i64 [ 0, %some ], [ %i1, %body ]\n"
+         "  %more = icmp ult i64 %i, %n\n"
+         "  br i1 %more, label %body, label %done\n"
+         "body:\n"
+         "  %sp = getelementptr { ptr, i64, i64 }, ptr %src, i64 %i\n"
+         "  %dp = getelementptr { ptr, i64, i64 }, ptr %d, i64 %i\n"
+         "  %e = load { ptr, i64, i64 }, ptr %sp\n"
+         "  %c = call { ptr, i64, i64 } @__vstr_string_copy({ ptr, i64, i64 } %e)\n"
+         "  store { ptr, i64, i64 } %c, ptr %dp\n"
+         "  %i1 = add i64 %i, 1\n"
+         "  br label %test\n"
+         "done:\n"
+         "  %a = insertvalue { ptr, i64, i64 } poison, ptr %d, 0\n"
+         "  %b = insertvalue { ptr, i64, i64 } %a, i64 %n, 1\n"
+         "  %r = insertvalue { ptr, i64, i64 } %b, i64 %n, 2\n"
+         "  ret { ptr, i64, i64 } %r\n"
          "}\n"},
     };
     return fns;
@@ -762,6 +880,18 @@ private:
             os_ << (a > 0 ? ", " : "") << typed(i.args[a]);
         }
         os_ << ")\n";
+    }
+    void print(const mir::Function&, const mir::ElemAddr& i) {
+        os_ << std::format("  %t{}.d = extractvalue {{ ptr, i64, i64 }} {}, 0\n", i.dst,
+                           operand(i.vec));
+        os_ << std::format("  %t{} = getelementptr {}, ptr %t{}.d, {}\n", i.dst, ty_name(i.elem),
+                           i.dst, typed(i.index));
+    }
+    void print(const mir::Function&, const mir::LoadPtr& i) {
+        os_ << std::format("  %t{} = load {}, {}\n", i.dst, ty_name(i.ty), typed(i.ptr));
+    }
+    void print(const mir::Function&, const mir::StorePtr& i) {
+        os_ << std::format("  store {}, {}\n", typed(i.value), typed(i.ptr));
     }
     void print(const mir::Function&, const mir::FNeg& i) {
         os_ << std::format("  %t{} = fneg {}\n", i.dst, typed(i.a));

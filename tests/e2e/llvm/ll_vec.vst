@@ -1,0 +1,86 @@
+// §18 Vec[T] of scalars, views and Strings: Vec.new, push (growing), len, v[i] reads and writes, `for x in v` borrowing each element, copies, read and sink parameters and returns; every Vec and String dropped once. Both backends; run_diff.sh's checked build catches a leak or a double free.
+
+func squares(_ n: Int32) using Alloc -> Vec[Int32] {
+    var v: Vec[Int32] = Vec.new()
+    var i: Int32 = 0
+    while i < n {
+        v.push(i * i)
+        i += 1
+    }
+    return v
+}
+
+func sum(_ v: Vec[Int32]) -> Int64 {
+    var t: Int64 = 0
+    for x in v { t += Int64(x) }
+    return t
+}
+
+func words(_ n: Int32) using Alloc -> Vec[String] {
+    var w: Vec[String] = Vec.new()
+    var i: Int32 = 0
+    while i < n {
+        w.push("w\(i)")
+        i += 1
+    }
+    return w
+}
+
+func joined(_ w: sink Vec[String]) using Alloc -> String {
+    var out: String = ""
+    for s in w {
+        out = "\(out)\(s),"
+    }
+    return out
+}
+
+func main() using Log, Alloc -> Int32 {
+    let sq = squares(40)
+    println("len \(sq.len()) last \(sq[39]) sum \(sum(sq)) sum2 \(sum(squares(3)))")
+
+    var flags: Vec[Bool] = Vec.new()
+    flags.push(true)
+    flags.push(false)
+    flags[1] = true
+    var fs: Vec[Float64] = Vec.new()
+    fs.push(1.5)
+    fs.push(2.25)
+    println("flags \(flags[0]) \(flags[1]) floats \(Int64(fs[0] * 4.0 + fs[1] * 4.0))")
+
+    var views: Vec[Str] = Vec.new()
+    views.push("x")
+    views.push("yy")
+    for v in views { print(v) }
+    println("")
+
+    var names = words(30)
+    names[3] = "THREE"
+    let copyOf = copy names
+    names[4] = "four-changed"
+    println("\(names[3]) \(names[4]) \(copyOf[4]) \(copyOf.len())")
+    let first: String = names[0]
+    println(first)
+
+    var hits: Int32 = 0
+    outer: for a in squares(10) {
+        for b in squares(10) {
+            if b > a { continue outer }
+            if a + b > 60 { break outer }
+            hits += 1
+        }
+    }
+    println("hits \(hits)")
+
+    var round: Int32 = 0
+    while round < 3 {
+        let fresh = words(round + 2)
+        if round == 1 {
+            round += 1
+            continue
+        }
+        println(joined(fresh))
+        round += 1
+    }
+    println("long \(joined(copy names).len() > 10)")
+    return 0
+}

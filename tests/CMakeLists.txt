@@ -5843,7 +5843,11 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
             "ll_interp|debug|vestra panic: splice panicked"
             "ll_interp|release|vestra panic: splice panicked"
             "ll_string_own|debug|total 80 item-7 inner"
-            "ll_string_own|release|total 80 item-7 inner")
+            "ll_string_own|release|total 80 item-7 inner"
+            "ll_vec|debug|long true"
+            "ll_vec|release|long true"
+            "ll_vec_bounds|debug|vestra panic: index out of range"
+            "ll_vec_bounds|release|vestra panic: index out of range")
         string(REPLACE "|" ";" parts "${spec}")
         list(GET parts 0 prog)
         list(GET parts 1 profile)
@@ -5882,7 +5886,8 @@ endif()
 foreach(spec
         "ll_unsupported|a binding of type .3.Int32"
         "ll_mixed_width|a value of type Int32 where Int64 is expected"
-        "ll_attribute|the attribute @section")
+        "ll_attribute|the attribute @section"
+        "ll_vec_iter|changing a Vec while a .for. iterates it")
     string(REPLACE "|" ";" parts "${spec}")
     list(GET parts 0 prog)
     list(GET parts 1 what)

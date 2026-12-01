@@ -26,10 +26,13 @@ namespace vestra::mir {
 struct Ty {
     // String: an owned heap string `{ data, len, cap }` (§18), dropped by
     // the scope that owns it. Ptr: a slot's address, for runtime calls.
-    enum class Kind : std::uint8_t { Void, Bool, Int, Float, Str, String, Ptr };
+    // Vec: an owned `{ data, len, cap }` of elements of type
+    // Module::types[elem] (§18).
+    enum class Kind : std::uint8_t { Void, Bool, Int, Float, Str, String, Ptr, Vec };
     Kind kind = Kind::Void;
     std::uint8_t bits = 0;
     bool is_signed = false;
+    std::uint32_t elem = 0;  // a Vec's element type, as a Module::types index
 
     static Ty void_() { return {}; }
     static Ty boolean() { return {Kind::Bool, 1, false}; }
@@ -38,9 +41,10 @@ struct Ty {
     static Ty str() { return {Kind::Str, 0, false}; }
     static Ty string() { return {Kind::String, 0, false}; }
     static Ty ptr() { return {Kind::Ptr, 0, false}; }
+    static Ty vec(std::uint32_t elem) { return {Kind::Vec, 0, false, elem}; }
     // Owns heap memory: copied when a place is used by value, dropped at
     // the end of its owner's scope.
-    [[nodiscard]] bool is_owned() const { return kind == Kind::String; }
+    [[nodiscard]] bool is_owned() const { return kind == Kind::String || kind == Kind::Vec; }
     [[nodiscard]] bool is_float() const { return kind == Kind::Float; }
     [[nodiscard]] bool is_void() const { return kind == Kind::Void; }
     friend bool operator==(const Ty&, const Ty&) = default;
@@ -167,8 +171,25 @@ struct RtCall {
     std::string fn;
     std::vector<Operand> args;
 };
+// The address of element `index` (an i64, already bounds-checked) of a
+// Vec value, and loads and stores through such an address.
+struct ElemAddr {
+    Temp dst = 0;
+    Operand vec;
+    Operand index;
+    Ty elem;
+};
+struct LoadPtr {
+    Temp dst = 0;
+    Operand ptr;
+    Ty ty;
+};
+struct StorePtr {
+    Operand ptr;
+    Operand value;
+};
 using Inst = std::variant<Load, Store, Bin, Overflow, Cmp, Call, Cast, FNeg, Print, PrintInt, StrEq,
-                          RtCall>;
+                          RtCall, ElemAddr, LoadPtr, StorePtr>;
 
 struct Br {
     BlockId target = 0;
@@ -213,6 +234,7 @@ struct Module {
     std::vector<Function> functions;
     std::vector<std::string> panic_messages;
     std::vector<std::string> strings;  // string literals' bytes
+    std::vector<Ty> types;             // Vec element types (Ty::elem)
     // A test build: every function is ASan-instrumented, and the runtime
     // counts live heap allocations and reports a leak at exit.
     bool checked = false;

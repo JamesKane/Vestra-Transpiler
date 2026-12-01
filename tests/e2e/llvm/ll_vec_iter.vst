@@ -1,0 +1,7 @@
+// §17.4 changing a Vec while a `for` iterates it is reported: the C++ backend's range-for would be undefined there, and a borrowed element would dangle.
+
+func f() using Alloc {
+    var v: Vec[Int64] = Vec.new()
+    v.push(1)
+    for x in v { v.push(x) }
+}
