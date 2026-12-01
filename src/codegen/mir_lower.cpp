@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <format>
 #include <limits>
+#include <map>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -2803,14 +2804,40 @@ private:
             if (borrows) {
                 matching_.push_back(*root);
             }
-            if (!arm.is_default && arm.pattern != nullptr
+            // A guarded or-pattern tests its guard per alternative.
+            const auto* guarded_or = arm.guard != nullptr && arm.pattern != nullptr
+                                             && arm.pattern->kind == ast::NodeKind::OrPat
+                                         ? static_cast<const ast::OrPat*>(arm.pattern.get())
+                                         : nullptr;
+            // Whether a false guard retries a nested or-pattern's next
+            // alternative isn't settled (the C++ backend doesn't bind a
+            // nested one's names at all): reported.
+            if (arm.guard != nullptr && arm.pattern != nullptr
+                && (guarded_or != nullptr
+                        ? std::ranges::any_of(guarded_or->alternatives,
+                                              [](const auto& a) { return binding_or(*a); })
+                        : binding_or(*arm.pattern))) {
+                unsupported(arm.guard->range, "a guard on an or-pattern nested in a payload that binds a name");
+                if (borrows) {
+                    matching_.pop_back();
+                }
+                return Operand::imm_of(0, Ty::void_());
+            }
+            if (guarded_or != nullptr
+                && !test_alternatives(*guarded_or, at, *st, next, arm.guard.get())) {
+                if (borrows) {
+                    matching_.pop_back();
+                }
+                return Operand::imm_of(0, Ty::void_());
+            }
+            if (guarded_or == nullptr && !arm.is_default && arm.pattern != nullptr
                 && !test_pattern(*arm.pattern, at, *st, next)) {
                 if (borrows) {
                     matching_.pop_back();
                 }
                 return Operand::imm_of(0, Ty::void_());
             }
-            if (arm.guard != nullptr) {
+            if (arm.guard != nullptr && guarded_or == nullptr) {
                 const Operand g = lower_as(*arm.guard, Ty::boolean());
                 const BlockId body = new_block();
                 terminate(mir::CondBr{g, body, next});
@@ -2853,6 +2880,12 @@ private:
         case ast::NodeKind::WildcardPat:
             return true;
         case ast::NodeKind::BindPat: {
+            // In an or-pattern, every alternative fills the name's one slot.
+            const auto& name = static_cast<const ast::BindPat&>(p).name;
+            if (const auto it = or_slots_.find(name); it != or_slots_.end()) {
+                store(it->second, load_ptr(at, t));
+                return true;
+            }
             const auto* sym = res_.pattern_symbol(&p);
             if (sym == nullptr) {
                 unsupported(p.range, "this binding pattern");
@@ -2895,30 +2928,134 @@ private:
             }
             return true;
         }
-        case ast::NodeKind::OrPat: {
-            // Alternatives in order; one that binds isn't lowered yet.
-            const auto& op = static_cast<const ast::OrPat&>(p);
-            if (std::ranges::any_of(op.alternatives, [&](const auto& a) { return binds(*a); })) {
-                unsupported(p.range, "an or-pattern that binds a name");
-                return false;
-            }
-            const BlockId ok = new_block();
-            for (std::size_t i = 0; i < op.alternatives.size(); ++i) {
-                const bool last = i + 1 == op.alternatives.size();
-                const BlockId miss = last ? fail : new_block();
-                if (!test_pattern(*op.alternatives[i], at, t, miss)) {
-                    return false;
-                }
-                terminate(mir::Br{ok});
-                if (!last) {
-                    switch_to(miss);
-                }
-            }
-            switch_to(ok);
-            return true;
-        }
+        case ast::NodeKind::OrPat:
+            return test_alternatives(static_cast<const ast::OrPat&>(p), at, t, fail, nullptr);
         default:
             unsupported(p.range, "this pattern");
+            return false;
+        }
+    }
+
+    // An or-pattern's alternatives in order. Names they bind get one slot
+    // each, which the alternative that matches fills; sema checks neither
+    // that each binds the same names nor at the same types (SPEC_GAPS §6),
+    // so a difference is reported. With an arm's `guard`, it is tested
+    // after each alternative that matches, and a false one goes on to the
+    // next alternative (as the C++ backend's per-case arms do).
+    bool test_alternatives(const ast::OrPat& op, Operand at, Ty t, BlockId fail,
+                           const ast::Expr* guard) {
+        // The names this or-pattern adds stop being shared after it.
+        const auto outer = or_slots_;
+        const auto restore = [&](bool r) {
+            or_slots_ = outer;
+            return r;
+        };
+        if (binds(op) && !or_bindings(op, t)) {
+            return restore(false);
+        }
+        const auto shared = or_slots_;
+        const BlockId ok = new_block();
+        for (std::size_t i = 0; i < op.alternatives.size(); ++i) {
+            const bool last = i + 1 == op.alternatives.size();
+            const BlockId miss = last ? fail : new_block();
+            if (!test_pattern(*op.alternatives[i], at, t, miss)) {
+                return restore(false);
+            }
+            if (guard != nullptr) {
+                or_slots_ = outer;  // a pattern in the guard has its own names
+                const Operand g = lower_as(*guard, Ty::boolean());
+                or_slots_ = shared;
+                terminate(mir::CondBr{g, ok, miss});
+            } else {
+                terminate(mir::Br{ok});
+            }
+            if (!last) {
+                switch_to(miss);
+            }
+        }
+        switch_to(ok);
+        return restore(true);
+    }
+
+    // The names an or-pattern's alternatives bind, given their slots (and
+    // their symbols, the first alternative's); false (reported) when two
+    // alternatives bind differently.
+    std::unordered_map<std::string, Slot> or_slots_;
+    bool or_bindings(const ast::OrPat& op, Ty t) {
+        using Binds = std::map<std::string, std::pair<Ty, const ast::Pattern*>>;
+        std::optional<Binds> first;
+        for (const auto& alt : op.alternatives) {
+            Binds b;
+            if (!collect_binds(*alt, t, b)) {
+                unsupported(alt->range, "this binding pattern");
+                return false;
+            }
+            const auto same = [&](const Binds& x, const Binds& y) {
+                return std::ranges::equal(x, y, [](const auto& l, const auto& r) {
+                    return l.first == r.first && l.second.first == r.second.first;
+                });
+            };
+            if (first && !same(*first, b)) {
+                unsupported(alt->range, "an or-pattern whose alternatives bind different names or types");
+                return false;
+            }
+            if (!first) {
+                first = std::move(b);
+            }
+        }
+        for (const auto& [name, tp] : *first) {
+            if (or_slots_.contains(name)) {
+                continue;  // a nested or-pattern's, made by the outer one
+            }
+            const auto* sym = res_.pattern_symbol(tp.second);
+            if (sym == nullptr) {
+                unsupported(tp.second->range, "this binding pattern");
+                return false;
+            }
+            const Slot s = new_slot(tp.first);
+            locals_[sym] = s;
+            or_slots_.emplace(name, s);
+        }
+        return true;
+    }
+
+    // The names pattern `p` (of type `t`) binds, with their types and
+    // first binding patterns; false when it holds a pattern test_pattern
+    // doesn't lower (or a name bound twice).
+    bool collect_binds(const ast::Pattern& p, Ty t,
+                       std::map<std::string, std::pair<Ty, const ast::Pattern*>>& out) {
+        switch (p.kind) {
+        case ast::NodeKind::WildcardPat:
+        case ast::NodeKind::LiteralPat:
+            return true;
+        case ast::NodeKind::BindPat:
+            return out.emplace(static_cast<const ast::BindPat&>(p).name, std::pair{t, &p}).second;
+        case ast::NodeKind::EnumPat: {
+            const auto& ep = static_cast<const ast::EnumPat&>(p);
+            const auto which = t.kind == Ty::Kind::Enum && !res_.is_optional_pattern(&p)
+                                   ? case_index(t, ep.case_name)
+                                   : std::nullopt;
+            if (!which) {
+                return false;
+            }
+            const auto& payload = mod_.enums[t.elem].cases[*which];
+            if (!ep.children.empty() && ep.children.size() != payload.size()) {
+                return false;
+            }
+            for (std::size_t i = 0; i < ep.children.size(); ++i) {
+                if (!collect_binds(*ep.children[i], payload[i], out)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        case ast::NodeKind::OrPat: {
+            // A nested one binds what its first alternative does (or_bindings
+            // checks the rest when it is lowered).
+            const auto& alts = static_cast<const ast::OrPat&>(p).alternatives;
+            return alts.empty() || collect_binds(*alts.front(), t, out);
+        }
+        default:
             return false;
         }
     }
@@ -2929,6 +3066,22 @@ private:
         const BlockId ok = new_block();
         terminate(mir::CondBr{cond, ok, fail});
         switch_to(ok);
+    }
+
+    // Whether `p` holds an or-pattern that binds a name.
+    static bool binding_or(const ast::Pattern& p) {
+        switch (p.kind) {
+        case ast::NodeKind::OrPat:
+            return binds(p);
+        case ast::NodeKind::EnumPat:
+            return std::ranges::any_of(static_cast<const ast::EnumPat&>(p).children,
+                                       [](const auto& c) { return binding_or(*c); });
+        case ast::NodeKind::TuplePat:
+            return std::ranges::any_of(static_cast<const ast::TuplePat&>(p).elements,
+                                       [](const auto& c) { return binding_or(*c); });
+        default:
+            return false;
+        }
     }
 
     static bool binds(const ast::Pattern& p) {

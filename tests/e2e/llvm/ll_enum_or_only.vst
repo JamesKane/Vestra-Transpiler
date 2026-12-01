@@ -1,0 +1,41 @@
+// §6 an or-pattern binds its names in a statement-form match whose arms leave, and nested in a payload (the C++ backend declares neither one's names, so its output doesn't compile; SPEC_GAPS §6): prints "cy 7 di - 4 5 -1". LLVM build only.
+
+enum Shape {
+    case named(String, Int32)
+    case tagged(String)
+    case labeled(Int32, String)
+    case none
+}
+
+enum R {
+    case r(Int32, Int32)
+}
+
+enum P {
+    case p(R)
+    case q
+}
+
+func pick(_ s: Shape) using Alloc -> String {
+    match s {
+        case .named(let t, let n) | .labeled(let n, let t): {
+            let copied = t
+            return "\(copied) \(n)"
+        }
+        case .tagged(let t): { return t }
+        default: { return "-" }
+    }
+}
+
+func zeroed(_ x: P) -> Int32 {
+    return match x {
+        case .p(.r(let w, 0) | .r(0, let w)): w
+        default: -1
+    }
+}
+
+func main() using Log, Alloc -> Int32 {
+    let n = Shape.named("cy", 7)
+    println("\(pick(n)) \(pick(.tagged("di"))) \(pick(.none)) \(zeroed(.p(.r(4, 0)))) \(zeroed(.p(.r(0, 5)))) \(zeroed(.q))")
+    return 0
+}

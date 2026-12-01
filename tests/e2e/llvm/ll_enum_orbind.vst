@@ -1,13 +1,13 @@
-// §17.7 an or-pattern whose alternatives bind a name isn't lowered yet (sema gives each alternative its own binding): reported.
+// §6 an or-pattern's alternatives must bind the same names at the same types; sema doesn't check it (SPEC_GAPS §6), so the LLVM backend reports alternatives that differ rather than lower a name one of them leaves unset.
 
 enum Pair {
     case left(Int32)
-    case right(Int32)
+    case right(Int64)
 }
 
 func get(_ p: Pair) -> Int32 {
     return match p {
-        case .left(let n) | .right(let n): n
+        case .left(let n) | .right(let n): 1
     }
 }
 

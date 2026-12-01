@@ -1,0 +1,46 @@
+// §6 an or-pattern's alternatives may bind names, each binding the same names at the same types: the alternative that matches gives the arm (its guard too) the values, in a payload, nested in another or-pattern, and for a payload that owns memory (borrowed, as any binding). Both backends; run_diff.sh's checked build catches a leak or a double free.
+
+enum Side {
+    case left
+    case right
+}
+
+enum Shape {
+    case circle(Int32)
+    case square(Int32)
+    case rect(Int32, Int32)
+    case named(String, Int32)
+    case tagged(String)
+    case flipped(Side, Int32)
+    case none
+}
+
+func size(_ s: Shape) -> Int32 {
+    return match s {
+        case .circle(let n) | .square(let n): n
+        case .rect(let w, let h) | .rect(let h, let w) where w > h: w - h
+        case .rect(let w, _): w
+        case .flipped(.left, let k) | .flipped(.right, let k): k * 10
+        default: 0
+    }
+}
+
+func label(_ s: Shape) using Alloc -> String {
+    return match s {
+        case .named(let t, _) | .tagged(let t): "\(t)!"
+        case .circle(let n) | .square(let n) where n > 5: "big \(n)"
+        default: "other \(size(s))"
+    }
+}
+
+func main() using Log, Alloc -> Int32 {
+    println("\(size(.circle(3))) \(size(.square(4))) \(size(.rect(2, 9))) \(size(.rect(9, 2))) \(size(.flipped(.right, 5))) \(size(.none))")
+    println("\(label(.named("ann", 1))) \(label(.tagged("bo"))) \(label(.circle(9))) \(label(.square(2)))")
+    var t = Shape.tagged("ed")
+    match t {
+        case .named(let x, _) | .tagged(let x): { println("got \(x)") }
+        default: { }
+    }
+    t = .none
+    return 0
+}

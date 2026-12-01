@@ -5855,7 +5855,9 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
             "ll_enum|debug|110 0"
             "ll_enum|release|110 0"
             "ll_enum_own|debug|leaving text extra"
-            "ll_enum_own|release|leaving text extra")
+            "ll_enum_own|release|leaving text extra"
+            "ll_enum_or|debug|got ed"
+            "ll_enum_or|release|got ed")
         string(REPLACE "|" ";" parts "${spec}")
         list(GET parts 0 prog)
         list(GET parts 1 profile)
@@ -5892,6 +5894,13 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     add_test(
         NAME    e2e_llvm_ll_enum_move
         COMMAND sh -c "rm -rf ${e2e_llvm_dir}/enum_move && $<TARGET_FILE:vestra> build --backend=llvm ${e2e_llvm_src}/ll_enum_move.vst -o ${e2e_llvm_dir}/enum_move >/dev/null && ${CMAKE_CXX_COMPILER} -Wno-override-module -x ir ${e2e_llvm_dir}/enum_move/ll_enum_move.ll -o ${e2e_llvm_dir}/enum_move/app && ${e2e_llvm_dir}/enum_move/app | grep -qx '2 yo'")
+
+    # §6 an or-pattern's names in a match whose arms leave, and nested in a
+    # payload (the C++ backend declares neither, so the LLVM build runs
+    # alone).
+    add_test(
+        NAME    e2e_llvm_ll_enum_or_only
+        COMMAND sh -c "rm -rf ${e2e_llvm_dir}/enum_or_only && $<TARGET_FILE:vestra> build --backend=llvm ${e2e_llvm_src}/ll_enum_or_only.vst -o ${e2e_llvm_dir}/enum_or_only >/dev/null && ${CMAKE_CXX_COMPILER} -Wno-override-module -x ir ${e2e_llvm_dir}/enum_or_only/ll_enum_or_only.ll -o ${e2e_llvm_dir}/enum_or_only/app && ${e2e_llvm_dir}/enum_or_only/app | grep -qx 'cy 7 di - 4 5 -1'")
 
     # §18 args(): run with arguments (RUN_ARGS reaches every build's run).
     foreach(profile debug release)
@@ -5936,7 +5945,8 @@ foreach(spec
         "ll_struct_iter|changing a Vec while a .for. iterates it"
         "ll_enum_borrow|changing a value while a .match. arm borrows part of it"
         "ll_enum_cycle|a type that holds itself by value"
-        "ll_enum_orbind|an or-pattern that binds a name"
+        "ll_enum_orbind|an or-pattern whose alternatives bind different names or types"
+        "ll_enum_or_guard|a guard on an or-pattern nested in a payload that binds a name"
         "ll_match_int|a match on a value of this type")
     string(REPLACE "|" ";" parts "${spec}")
     list(GET parts 0 prog)

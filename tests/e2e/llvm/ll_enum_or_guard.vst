@@ -1,0 +1,21 @@
+// §6 whether a false `where` guard retries the next alternative of an or-pattern nested in a payload isn't settled (a top-level one's is, as in the C++ backend; the C++ backend binds no nested one's names): a guard on such an arm is reported.
+
+enum R {
+    case r(Int32, Int32)
+}
+
+enum P {
+    case p(R)
+    case q
+}
+
+func f(_ x: P) -> Int32 {
+    return match x {
+        case .p(.r(let w, let h) | .r(let h, let w)) where w > h: w - h
+        default: -1
+    }
+}
+
+func main() -> Int32 {
+    return f(.q)
+}
