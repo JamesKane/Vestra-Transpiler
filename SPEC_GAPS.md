@@ -152,7 +152,9 @@ Each gap has one of four kinds:
 | § | Gap | Kind | Evidence |
 |---|---|---|---|
 | §19.9 | `??` short-circuits | weaker | A default with an effect (a call, an index, a division) runs in a callback handed to `__vstr::coalesce`, so `o ?? p(7)` calls `p` only when `o` is none; a plain default (a name, a literal, a member) still reads as `value_or`. Two forms stay eager: a const or static initializer (no block scope for the callback to capture from), and a default holding a `try`, `await`, `if`, `match` or other expression whose control flow a callback would change. |
-| §9 | `Ptr[T]?` is niche-optimized to one word | weaker | It lowers to `std::optional<const T*>`. |
+| §9 | `Ptr[T]?` is niche-optimized to one word | weaker | It lowers to `std::optional<const T*>`. The LLVM backend lowers `T?` as a tag and a payload (`.none` all zero) and doesn't lower `Ptr` yet, so no niche applies there either. |
+| §9, §18 | A string literal where a `String?` is wanted | divergent | Accepted: `v.push("x")` on a `Vec[String?]`, `s ?? "x"`, a `String?` argument. The C++ backend's `std::optional<std::string>` takes no `string_view`, so its output doesn't compile; the LLVM backend copies the literal into a String and wraps it (`tests/e2e/llvm/ll_opt_only.vst`). |
+| §9 | `nil` on the left of `==` / `!=`, and `.some` / `.none` sub-patterns in exhaustiveness | weaker | `nil != a` is rejected ("operands of different types: Never? vs Int32?"); `a != nil` works. A match whose arms cover a payload's optional with `.held(.some(let n))` and `.held(.none)` is "not exhaustive: case 'held(_)' is not covered". |
 | §9 | Panic behaviour (`abort` / `hang` / `reset`) set per executable | missing | A hosted panic is hard-wired to `std::abort` (`cpp_emitter.cpp:3648`). No manifest exists. |
 | §17.4 | `do` with several `catch` clauses and pattern catches | missing (partial) | One `catch` only, and it takes a name, not a pattern. A bare `catch {` is rejected. |
 

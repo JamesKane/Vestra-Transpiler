@@ -18,8 +18,9 @@ rm -rf "$work" && mkdir -p "$work" || exit 1
 # statement-form match skips an enum pattern's sub-patterns, and its match
 # binding moves an owned payload out of the scrutinee, and it doesn't declare
 # an or-pattern's names in a leaving match or nested in a payload; a match
-# no arm takes is undefined there.
-skip="tests/e2e/llvm/snap_unit_main.vst tests/e2e/llvm/ll_for_max.vst tests/e2e/llvm/ll_struct_order.vst tests/e2e/llvm/ll_enum_nested.vst tests/e2e/llvm/ll_enum_move.vst tests/e2e/llvm/ll_enum_or_only.vst tests/e2e/llvm/ll_match_nomatch.vst"
+# no arm takes is undefined there; and a string literal as a String? doesn't
+# compile there.
+skip="tests/e2e/llvm/snap_unit_main.vst tests/e2e/llvm/ll_for_max.vst tests/e2e/llvm/ll_struct_order.vst tests/e2e/llvm/ll_enum_nested.vst tests/e2e/llvm/ll_enum_move.vst tests/e2e/llvm/ll_enum_or_only.vst tests/e2e/llvm/ll_match_nomatch.vst tests/e2e/llvm/ll_opt_only.vst"
 accepted=0
 bad=0
 cd "$root" || exit 1

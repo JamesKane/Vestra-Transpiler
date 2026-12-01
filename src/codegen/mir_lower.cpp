@@ -302,6 +302,43 @@ private:
         return Ty::enumeration(i, i < enum_owns_.size() && enum_owns_[i]);
     }
 
+    // §9, §18.2 `T?` is `enum Optional[T] { case none; case some(T) }`, one
+    // Module::enums entry per T (with no declaration), `none` first so an
+    // all-zero value is `.none`. The pointer niche (§9) applies to
+    // pointer-like types, which the backend doesn't lower yet.
+    std::vector<std::optional<Ty>> enum_opt_;  // T, for an Optional's index
+    static bool same_ty(Ty a, Ty b) {
+        a.owns = b.owns;
+        return a == b;
+    }
+    std::optional<Ty> optional_inner(Ty t) const {
+        return t.kind == Ty::Kind::Enum && t.elem < enum_opt_.size() ? enum_opt_[t.elem]
+                                                                     : std::nullopt;
+    }
+    std::optional<Ty> optional_of(Ty inner) {
+        if (inner.is_void() || inner.kind == Ty::Kind::Ptr) {
+            return std::nullopt;
+        }
+        for (std::size_t i = 0; i < enum_opt_.size(); ++i) {
+            if (enum_opt_[i] && same_ty(*enum_opt_[i], inner)) {
+                return enum_ty(static_cast<std::uint32_t>(i));
+            }
+        }
+        const auto index = static_cast<std::uint32_t>(mod_.enums.size());
+        mod_.enums.push_back({"Optional", {{}, {inner}}});
+        enum_decls_.push_back(nullptr);
+        enum_bad_.push_back(false);
+        // Made after ownership is settled (in a signature or a body), it
+        // owns what T owns; before, the fixpoint decides.
+        if (owns_settled_) {
+            enum_owns_.push_back(inner.is_owned());
+        }
+        enum_opt_.resize(index + 1);
+        enum_opt_[index] = inner;
+        return enum_ty(index);
+    }
+    bool owns_settled_ = false;
+
     // The function being lowered.
     mir::Function* fn_ = nullptr;
     BlockId cur_ = 0;
@@ -424,6 +461,7 @@ private:
             }
         }
         std::ranges::for_each(mod_.types, refresh);
+        owns_settled_ = true;
         for (const auto& d : unit_.decls) {
             if (res_.is_gated_out(d.get())) {
                 continue;
@@ -578,7 +616,10 @@ private:
                 }
                 struct_bad_[start] = true;
             } else {
-                unsupported(enum_decls_[start - ns]->range, what);
+                // An Optional's holder is reported for it.
+                if (enum_decls_[start - ns] != nullptr) {
+                    unsupported(enum_decls_[start - ns]->range, what);
+                }
                 enum_bad_[start - ns] = true;
             }
         }
@@ -1124,6 +1165,10 @@ private:
                        ? std::optional<Ty>{struct_ty(it->second)}
                        : std::nullopt;
         }
+        if (t->kind() == sema::TypeKind::Optional) {
+            const auto e = ty_of_type(t->inner());
+            return e ? optional_of(*e) : std::nullopt;
+        }
         if (t->kind() == sema::TypeKind::Enum) {
             const auto* d = t->nominal_decl();
             auto it = d != nullptr && d->kind == ast::NodeKind::Enum && t->parts().empty()
@@ -1138,6 +1183,10 @@ private:
 
     // A signature's written type, with `Vec[T]`.
     std::optional<Ty> ty_of_sig(const ast::Type* t) {
+        if (t != nullptr && t->kind == ast::NodeKind::OptionalType) {
+            const auto e = ty_of_sig(static_cast<const ast::OptionalType&>(*t).inner.get());
+            return e ? optional_of(*e) : std::nullopt;
+        }
         if (t != nullptr && t->kind == ast::NodeKind::NamedType) {
             const auto& n = static_cast<const ast::NamedType&>(*t);
             if (n.path.size() == 1 && n.path[0] == "Vec" && n.type_args.size() == 1) {
@@ -1346,7 +1395,7 @@ private:
             return false;
         }
         if (s && std::ranges::contains(matching_, *s)) {
-            unsupported(r, "changing a value while a `match` arm borrows part of it");
+            unsupported(r, "changing a value while a `match` arm or `if let` borrows part of it");
             return false;
         }
         return true;
@@ -1888,9 +1937,23 @@ private:
     // than lowered to IR whose types disagree. An expression that diverges
     // (its block ended in a `return` or a panic) has no value to check.
     Operand lower_as(const ast::Expr& e, Ty want) {
+        if (const auto inner = optional_inner(want)) {
+            // §9 `nil` is `.none`; a T where a T? is wanted is `.some`.
+            if (strip_parens(e).kind == ast::NodeKind::NilLit) {
+                return Operand::imm_of(0, want);
+            }
+            if (const auto st = sema_ty(e); st && !same_ty(*st, want)) {
+                const Operand v = lower_as(e, *inner);
+                return v.ty.is_void() ? v : some_of(want, v);
+            }
+        }
         if (want.is_owned()) {
             // §18 a string view flowing into a String slot is copied in.
-            if (res_.needs_string_coercion(&e)) {
+            // (also a view sema let through unmarked, as a `.some("x")`
+            // payload of a String?).
+            const auto et = sema_ty(e);
+            if (res_.needs_string_coercion(&e)
+                || (want.kind == Ty::Kind::String && et && et->kind == Ty::Kind::Str)) {
                 const Operand view = lower_expr(e, Ty::str());
                 if (view.ty.kind != Ty::Kind::Str) {
                     return unsupported(e.range, "this string coercion");
@@ -1996,6 +2059,13 @@ private:
             }
             return load_ptr(load(0), *t);
         }
+        case ast::NodeKind::NilLit: {
+            const auto t = hint && optional_inner(*hint) ? hint : sema_ty(e);
+            if (!t || !optional_inner(*t)) {
+                return unsupported(e.range, "this `nil`");
+            }
+            return Operand::imm_of(0, *t);
+        }
         case ast::NodeKind::LeadingDotExpr: {
             const auto t = sema_ty(e);
             if (!t || t->kind != Ty::Kind::Enum) {
@@ -2015,6 +2085,9 @@ private:
             // §6 a field: read through its struct's address (a temporary's,
             // when the struct is a made value).
             const auto& m = static_cast<const ast::MemberExpr&>(e);
+            if (m.is_optional_chain) {
+                return optional_field(m);
+            }
             const auto f = field_of(m);
             const auto t = sema_ty(e);
             if (!f || !t) {
@@ -2106,8 +2179,103 @@ private:
         return lt ? lt : rt;
     }
 
+    // §9 `a ?? b`: a's value if it holds one, else b, which is evaluated
+    // only then. An owned value is copied out of a (which keeps it).
+    Operand coalesce(const ast::BinaryExpr& b) {
+        const auto ot = sema_ty(*b.lhs);
+        const auto inner = ot ? optional_inner(*ot) : std::nullopt;
+        const auto rt = sema_ty(b);
+        if (!inner || !rt || !same_ty(*rt, *inner)) {
+            return unsupported(b.range, "this `??`");
+        }
+        const Operand at = addr_of_value(*b.lhs, *ot);
+        const Slot out = new_slot(*inner);
+        const BlockId some = new_block();
+        const BlockId none = new_block();
+        const BlockId join = new_block();
+        terminate(mir::CondBr{is_some(at, *ot), some, none});
+        switch_to(some);
+        const Operand v = load_ptr(payload_addr(at, *ot, 1, 0), *inner);
+        store(out, inner->is_owned() ? copy_of(v) : v);
+        terminate(mir::Br{join});
+        switch_to(none);
+        const Operand d = lower_as(*b.rhs, *inner);
+        if (!terminated() && !d.ty.is_void()) {
+            store(out, d);
+        }
+        terminate(mir::Br{join});
+        switch_to(join);
+        return load(out);
+    }
+
+    // §9 `a?.f`: `.none` when a holds none, else a's field f (copied out
+    // when it owns memory), as an Optional; a field that is itself
+    // optional isn't wrapped again.
+    Operand optional_field(const ast::MemberExpr& m) {
+        const auto ot = sema_ty(*m.base);
+        const auto inner = ot ? optional_inner(*ot) : std::nullopt;
+        const auto rt = sema_ty(m);
+        const auto* st = res_.type_of(m.base.get());
+        const auto* nd = st != nullptr && st->kind() == sema::TypeKind::Optional && st->inner() != nullptr
+                             ? st->inner()->nominal_decl()
+                             : nullptr;
+        if (!inner || inner->kind != Ty::Kind::Struct || !rt || !optional_inner(*rt) || nd == nullptr
+            || nd->kind != ast::NodeKind::Struct || m.member_splice != nullptr) {
+            return unsupported(m.range, "this optional chain");
+        }
+        const auto& fields = static_cast<const ast::StructDecl&>(*nd).fields;
+        std::optional<std::uint32_t> f;
+        for (std::uint32_t i = 0; i < fields.size(); ++i) {
+            if (fields[i].name == m.member) {
+                f = i;
+            }
+        }
+        if (!f) {
+            return unsupported(m.range, "this optional chain");
+        }
+        const Ty ft = mod_.structs[inner->elem].fields[*f];
+        const bool flat = same_ty(ft, *rt);
+        if (!flat && !same_ty(*optional_inner(*rt), ft)) {
+            return unsupported(m.range, "this optional chain");
+        }
+        const Operand at = addr_of_value(*m.base, *ot);
+        const Slot out = new_slot(*rt);
+        store(out, Operand::imm_of(0, *rt));
+        const BlockId some = new_block();
+        const BlockId join = new_block();
+        terminate(mir::CondBr{is_some(at, *ot), some, join});
+        switch_to(some);
+        const Operand fv = load_ptr(field_addr(payload_addr(at, *ot, 1, 0), {inner->elem, *f}), ft);
+        const Operand own = ft.is_owned() ? copy_of(fv) : fv;
+        store(out, flat ? own : some_of(*rt, own));
+        terminate(mir::Br{join});
+        switch_to(join);
+        return load(out);
+    }
+
+    // §9 `a!`: a's value, or a panic when it holds none. An owned value is
+    // copied out of a (which keeps it).
+    Operand unwrap(const ast::Expr& e) {
+        const auto ot = sema_ty(e);
+        const auto inner = ot ? optional_inner(*ot) : std::nullopt;
+        if (!inner) {
+            return unsupported(e.range, "this force-unwrap");
+        }
+        const Operand at = addr_of_value(e, *ot);
+        const BlockId some = new_block();
+        const BlockId none = new_block();
+        terminate(mir::CondBr{is_some(at, *ot), some, none});
+        switch_to(none);
+        terminate(mir::Panic{message("force-unwrap of nil Optional")});
+        switch_to(some);
+        const Operand v = load_ptr(payload_addr(at, *ot, 1, 0), *inner);
+        return inner->is_owned() ? copy_of(v) : v;
+    }
+
     Operand lower_unary(const ast::UnaryExpr& u, std::optional<Ty> hint) {
         switch (u.op) {
+        case ast::UnaryOp::Unwrap:
+            return unwrap(*u.operand);
         case ast::UnaryOp::Neg: {
             const auto& inner = strip_parens(*u.operand);
             if (inner.kind == ast::NodeKind::IntLit) {
@@ -2155,12 +2323,27 @@ private:
         case Op::And:
         case Op::Or:
             return short_circuit(b);
+        case Op::Coalesce:
+            return coalesce(b);
         case Op::Eq:
         case Op::Ne:
         case Op::Lt:
         case Op::Le:
         case Op::Gt:
         case Op::Ge: {
+            // §9 `x == nil` / `x != nil` test whether x holds a value.
+            const bool lnil = strip_parens(*b.lhs).kind == ast::NodeKind::NilLit;
+            const bool rnil = strip_parens(*b.rhs).kind == ast::NodeKind::NilLit;
+            if ((lnil || rnil) && (b.op == Op::Eq || b.op == Op::Ne)) {
+                const auto& x = lnil ? *b.rhs : *b.lhs;
+                const auto ot = sema_ty(x);
+                if (!ot || !optional_inner(*ot)) {
+                    return unsupported(b.range, "a comparison with `nil` of this type");
+                }
+                const Operand some = is_some(addr_of_value(x, *ot), *ot);
+                return b.op == Op::Ne ? some
+                                      : bin(mir::BinOp::Xor, some, Operand::imm_of(1, Ty::boolean()));
+            }
             const auto t = operand_ty(b);
             if (t && (t->kind == Ty::Kind::Str || t->kind == Ty::Kind::String)
                 && (b.op == Op::Eq || b.op == Op::Ne)) {
@@ -2174,6 +2357,7 @@ private:
                                       : bin(mir::BinOp::Xor, v, Operand::imm_of(1, Ty::boolean()));
             }
             if (t && t->kind == Ty::Kind::Enum && (b.op == Op::Eq || b.op == Op::Ne)
+                && !optional_inner(*t)
                 && std::ranges::all_of(mod_.enums[t->elem].cases,
                                        [](const auto& c) { return c.empty(); })) {
                 // §6 an enum without payloads compares by its case.
@@ -2648,6 +2832,37 @@ private:
                 }
                 return Operand::imm_of(0, *vt);  // empty: no buffer yet
             }
+            // §18.2 `o.take()` moves o's value out, leaving `.none`;
+            // `o.put(v)` stores v into an empty o (panicking when it isn't).
+            if (bt && optional_inner(*bt) && !m.is_optional_chain
+                && ((m.member == "take" && c.args.empty())
+                    || (m.member == "put" && c.args.size() == 1))) {
+                if (!check_not_iterating(*m.base, c.range)) {
+                    return Operand::imm_of(0, Ty::void_());
+                }
+                const Ty inner = *optional_inner(*bt);
+                std::optional<Operand> v;
+                if (m.member == "put") {
+                    v = lower_as(*c.args[0].value, inner);
+                }
+                const auto place = place_addr(*m.base);
+                if (!place) {
+                    return unsupported(m.base->range, "this Optional's place");
+                }
+                if (m.member == "take") {
+                    const Operand out = load_ptr(*place, *bt);
+                    emit(mir::StorePtr{*place, Operand::imm_of(0, *bt)});
+                    return out;
+                }
+                const BlockId full = new_block();
+                const BlockId empty = new_block();
+                terminate(mir::CondBr{is_some(*place, *bt), full, empty});
+                switch_to(full);
+                terminate(mir::Panic{message("put into an Optional that already holds a value")});
+                switch_to(empty);
+                emit(mir::StorePtr{*place, some_of(*bt, *v)});
+                return Operand::imm_of(0, Ty::void_());
+            }
             if (bt && bt->kind == Ty::Kind::Vec && m.member == "push" && c.args.size() == 1) {
                 if (!is_place(*m.base) || m.base->kind == ast::NodeKind::IndexExpr) {
                     return unsupported(m.base->range, "a push to this Vec");
@@ -2757,11 +2972,14 @@ private:
             const auto& arg = *c.args[i].value;
             const bool borrow = pt.is_owned() && i < decl.params.size()
                                 && decl.params[i].mode == ast::ParamMode::Read;
-            // A view lent as a String is made into one first, dropped when
-            // the statement ends.
-            call.args.push_back(!borrow                          ? lower_as(arg, pt)
-                                : res_.needs_string_coercion(&arg) ? materialize(lower_as(arg, pt))
-                                                                   : lower_borrow(arg));
+            // A value converted to the parameter's type (a view lent as a
+            // String, a T as a T?) is made first, dropped when the statement
+            // ends.
+            const auto at = sema_ty(arg);
+            const bool converted = res_.needs_string_coercion(&arg) || !at || !same_ty(*at, pt);
+            call.args.push_back(!borrow     ? lower_as(arg, pt)
+                                : converted ? materialize(lower_as(arg, pt))
+                                            : lower_borrow(arg));
         }
         const Ty result = mod_.functions[index].result;
         if (!result.is_void()) {
@@ -2875,6 +3093,11 @@ private:
     }
 
     std::optional<std::uint32_t> case_index(Ty t, std::string_view name) {
+        if (optional_inner(t)) {
+            return name == "none"   ? std::optional<std::uint32_t>{0}
+                   : name == "some" ? std::optional<std::uint32_t>{1}
+                                    : std::nullopt;
+        }
         const auto& cases = enum_decls_[t.elem]->cases;
         for (std::size_t i = 0; i < cases.size(); ++i) {
             if (cases[i].name == name) {
@@ -2903,6 +3126,22 @@ private:
             emit(mir::StorePtr{payload_addr(Operand::addr_of(s), t, *which, i), v});
         }
         return load(s);
+    }
+
+    // `.some(v)` of the Optional type `opt`.
+    Operand some_of(Ty opt, Operand v) {
+        const Slot s = new_slot(opt);
+        store(s, Operand::imm_of(0, opt));
+        const Temp tag = temp();
+        emit(mir::TagAddr{tag, Operand::addr_of(s), opt.elem});
+        emit(mir::StorePtr{Operand::of(tag, Ty::ptr()), Operand::imm_of(1, Ty::integer(32, true))});
+        emit(mir::StorePtr{payload_addr(Operand::addr_of(s), opt, 1, 0), v});
+        return load(s);
+    }
+
+    // Whether the Optional at `at` holds a value.
+    Operand is_some(Operand at, Ty opt) {
+        return cmp(mir::CmpOp::Eq, tag_of(at, opt), Operand::imm_of(1, Ty::integer(32, true)));
     }
 
     Operand payload_addr(Operand base, Ty t, std::uint32_t which, std::uint32_t field) {
@@ -3098,9 +3337,8 @@ private:
         }
         case ast::NodeKind::EnumPat: {
             const auto& ep = static_cast<const ast::EnumPat&>(p);
-            const auto which = t.kind == Ty::Kind::Enum && !res_.is_optional_pattern(&p)
-                                   ? case_index(t, ep.case_name)
-                                   : std::nullopt;
+            const auto which =
+                t.kind == Ty::Kind::Enum ? case_index(t, ep.case_name) : std::nullopt;
             if (!which) {
                 unsupported(p.range, "this enum pattern");
                 return false;
@@ -3226,9 +3464,8 @@ private:
             return out.emplace(static_cast<const ast::BindPat&>(p).name, std::pair{t, &p}).second;
         case ast::NodeKind::EnumPat: {
             const auto& ep = static_cast<const ast::EnumPat&>(p);
-            const auto which = t.kind == Ty::Kind::Enum && !res_.is_optional_pattern(&p)
-                                   ? case_index(t, ep.case_name)
-                                   : std::nullopt;
+            const auto which =
+                t.kind == Ty::Kind::Enum ? case_index(t, ep.case_name) : std::nullopt;
             if (!which) {
                 return false;
             }
@@ -3310,15 +3547,26 @@ private:
     }
 
     Operand lower_if(const ast::IfExpr& i, std::optional<Ty> hint) {
-        if (!i.let_name.empty() || i.cond == nullptr) {
-            return unsupported(i.range, "an `if let`");
+        // §9 `if let x = opt`: the branch runs when opt holds a value, with
+        // x bound to it (borrowed where it lies, as a `match` binding is).
+        const bool let = !i.let_name.empty();
+        const auto ot = let && i.let_init != nullptr ? sema_ty(*i.let_init) : std::nullopt;
+        const auto inner = ot ? optional_inner(*ot) : std::nullopt;
+        const auto* let_sym = let ? res_.let_symbol(&i) : nullptr;
+        if (let ? (!inner || let_sym == nullptr) : i.cond == nullptr) {
+            return unsupported(i.range, "this `if let`");
         }
         auto t = sema_ty(i);
         const bool value = i.else_branch != nullptr && t && !t->is_void() && hint.has_value();
         if (value && t->kind == Ty::Kind::Int && hint->kind == Ty::Kind::Int) {
             t = hint;
         }
-        const Operand c = lower_as(*i.cond, Ty::boolean());
+        std::optional<Operand> opt_at;
+        if (let) {
+            opt_at = addr_of_value(*i.let_init, *ot);
+        }
+        const Operand c = let ? is_some(*opt_at, *ot) : lower_as(*i.cond, Ty::boolean());
+        const auto root = let && inner->is_owned() ? root_slot(*i.let_init) : std::nullopt;
         const BlockId then_b = new_block();
         const BlockId else_b = i.else_branch != nullptr ? new_block() : 0;
         const BlockId join = new_block();
@@ -3337,7 +3585,19 @@ private:
             }
             terminate(mir::Br{join});
         };
+        if (let) {
+            switch_to(then_b);
+            const Slot x = new_slot(*inner);
+            store(x, load_ptr(payload_addr(*opt_at, *ot, 1, 0), *inner));
+            locals_[let_sym] = x;  // borrowed: not in any scope's drops
+            if (root) {
+                matching_.push_back(*root);
+            }
+        }
         arm(*i.then_branch, then_b);
+        if (root) {
+            matching_.pop_back();
+        }
         if (i.else_branch != nullptr) {
             arm(*i.else_branch, else_b);
         }

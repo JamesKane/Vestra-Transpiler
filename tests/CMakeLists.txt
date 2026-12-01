@@ -5863,7 +5863,11 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
             "ll_vec_agg|debug|t:leaving"
             "ll_vec_agg|release|t:leaving"
             "ll_vec_tree|debug|renamed g inner"
-            "ll_vec_tree|release|renamed g inner")
+            "ll_vec_tree|release|renamed g inner"
+            "ll_opt|debug|held 2"
+            "ll_opt|release|held 2"
+            "ll_opt_panic|debug|vestra panic: force-unwrap of nil Optional"
+            "ll_opt_panic|release|vestra panic: force-unwrap of nil Optional")
         string(REPLACE "|" ";" parts "${spec}")
         list(GET parts 0 prog)
         list(GET parts 1 profile)
@@ -5914,6 +5918,12 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         NAME    e2e_llvm_ll_match_nomatch
         COMMAND sh -c "rm -rf ${e2e_llvm_dir}/match_nomatch && $<TARGET_FILE:vestra> build --backend=llvm ${e2e_llvm_src}/ll_match_nomatch.vst -o ${e2e_llvm_dir}/match_nomatch >/dev/null && ${CMAKE_CXX_COMPILER} -Wno-override-module -x ir ${e2e_llvm_dir}/match_nomatch/ll_match_nomatch.ll -o ${e2e_llvm_dir}/match_nomatch/app && { ${e2e_llvm_dir}/match_nomatch/app >${e2e_llvm_dir}/match_nomatch/out 2>${e2e_llvm_dir}/match_nomatch/err; test $? -ne 0; } && grep -qx '5 6' ${e2e_llvm_dir}/match_nomatch/out && grep -qx 'vestra panic: no match arm matched' ${e2e_llvm_dir}/match_nomatch/err")
 
+    # §9 a string literal as a String? (the C++ backend's output doesn't
+    # compile, so the LLVM build runs alone).
+    add_test(
+        NAME    e2e_llvm_ll_opt_only
+        COMMAND sh -c "rm -rf ${e2e_llvm_dir}/opt_only && $<TARGET_FILE:vestra> build --backend=llvm ${e2e_llvm_src}/ll_opt_only.vst -o ${e2e_llvm_dir}/opt_only >/dev/null && ${CMAKE_CXX_COMPILER} -Wno-override-module -x ir ${e2e_llvm_dir}/opt_only/ll_opt_only.ll -o ${e2e_llvm_dir}/opt_only/app && ${e2e_llvm_dir}/opt_only/app | grep -qx 'plain x arg'")
+
     # §18 args(): run with arguments (RUN_ARGS reaches every build's run).
     foreach(profile debug release)
         add_test(
@@ -5952,11 +5962,12 @@ foreach(spec
         "ll_struct_repr|the attribute @repr on a struct"
         "ll_struct_deinit|a .deinit."
         "ll_vec_elem_iter|changing a Vec while a .for. iterates it"
-        "ll_vec_elem_match|changing a value while a .match. arm borrows part of it"
+        "ll_vec_elem_match|changing a value while a .match. arm or .if let. borrows part of it"
+        "ll_opt_borrow|changing a value while a .match. arm or .if let. borrows part of it"
         "ll_struct_derive|this declaration"
         "ll_struct_dup_method|a second method with the same name"
         "ll_struct_iter|changing a Vec while a .for. iterates it"
-        "ll_enum_borrow|changing a value while a .match. arm borrows part of it"
+        "ll_enum_borrow|changing a value while a .match. arm or .if let. borrows part of it"
         "ll_enum_cycle|a type that holds itself by value"
         "ll_enum_orbind|an or-pattern whose alternatives bind different names or types"
         "ll_enum_or_guard|a guard on an or-pattern nested in a payload that binds a name"

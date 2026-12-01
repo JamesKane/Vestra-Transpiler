@@ -1,0 +1,13 @@
+// §9, §18 a string literal where a `String?` is wanted (pushed, the right side of `??`, an argument) is copied into a String and wrapped (the C++ backend's std::optional<std::string> takes no string_view, so its output doesn't compile; SPEC_GAPS §9): prints "plain x arg". LLVM build only.
+
+func show(_ s: String?) -> String {
+    return s!
+}
+
+func main() using Log, Alloc -> Int32 {
+    var v: Vec[String?] = Vec.new()
+    v.push("plain")
+    let none: String? = nil
+    println("\(v[0]!) \(none ?? "x") \(show("arg"))")
+    return 0
+}

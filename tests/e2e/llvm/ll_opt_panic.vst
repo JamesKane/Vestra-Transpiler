@@ -1,0 +1,14 @@
+// §9 `!` on an Optional that holds none panics ("force-unwrap of nil Optional"); the value before it printed. Both backends.
+
+func half(_ n: Int32) -> Int32? {
+    if n % 2 == 0 {
+        return n / 2
+    }
+    return nil
+}
+
+func main() using Log, Alloc -> Int32 {
+    println("\(half(4)!)")
+    println("\(half(3)!)")
+    return 0
+}

@@ -105,10 +105,14 @@ elements may be structs and enums (sized by LLVM; `v[i]` is a place, so
 `v[i].x = …` and an `inout` method on it work; owned elements dropped and
 copied one by one, a type that holds itself through a Vec too: drop and
 copy glue are per-type functions).
+`T?` is an enum `{ none, some(T) }` per T (`nil` all zero; a T where a T?
+is wanted is wrapped): `??`, `if let` (a borrowed binding), `!`, `== nil`,
+`match` on `.some(p)` / `.none`, `?.` on a field, `take()` and `put(v)`;
+the pointer niche waits for a pointer-like type (`Ptr`, `Box`) to lower.
 An enum's layout is provisional: the tag, then every case's payload side
 by side; a union layout and the `T?` niche wait for a layout calculator.
 Anything else, and any build with imports or `--no-libc`, is reported as
-not lowered yet. Next in 3.2: `T?`,
+not lowered yet. Next in 3.2:
 `throws`; a struct across the C ABI, `@repr`,
 `deinit` and `derive` are reported. Next in 3.1:
 a Vec of Vecs, `for` over an iterator, a

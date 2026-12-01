@@ -1,0 +1,127 @@
+// §9, §18.2 `T?` is `.none` or `.some(T)` (`nil` is `.none`, and a T where a T? is wanted is wrapped): `??` takes the value or evaluates its right side, `if let` binds the value, `!` unwraps it, `== nil` tests it, `match` takes `.some(p)` and `.none`, `?.` reads a field through it, `take()` moves the value out and `put(v)` stores one in. An optional is a local, a parameter, a result, a struct field, a Vec element and a payload, owning memory or not. Both backends; run_diff.sh's checked build catches a leak or a double free.
+
+struct Point {
+    var x: Int32
+    var y: Int32
+}
+
+struct User {
+    var name: String
+    var age: Int32?
+    var home: Point?
+    var buddy: String?
+}
+
+enum Slot {
+    case empty
+    case held(Int32?)
+}
+
+func noisy(_ n: Int32) using Log, Alloc -> Int32 {
+    print("[\(n)]")
+    return n
+}
+
+func half(_ n: Int32) -> Int32? {
+    if n % 2 == 0 {
+        return n / 2
+    }
+    return nil
+}
+
+func greet(_ n: Int32) using Alloc -> String? {
+    if n > 0 {
+        return .some("hi \(n)")
+    }
+    return .none
+}
+
+func describe(_ o: Int32?) -> Int32 {
+    return match o {
+        case .some(0): 100
+        case .some(let v) where v < 0: -v
+        case .some(let v): v
+        case .none: -1
+    }
+}
+
+func user(_ n: Str, _ age: Int32?) using Alloc -> User {
+    return User(name: n, age: age, home: nil, buddy: nil)
+}
+
+func main() using Log, Alloc -> Int32 {
+    // Made, wrapped, coalesced (the right side only when needed).
+    let a = half(8)
+    let b = half(7)
+    println("\(a ?? noisy(1)) \(b ?? noisy(2)) \(a! + 1) \(a == nil) \(b == nil) \(a != nil)")
+    println("\(describe(half(0))) \(describe(half(-6))) \(describe(half(10))) \(describe(nil)) \(describe(5))")
+
+    // `if let`, with and without `else`; an owned value borrowed.
+    if let v = a {
+        println("a \(v)")
+    }
+    if let v = b {
+        println("b \(v)")
+    } else {
+        println("b none")
+    }
+    let g = greet(2)
+    if let s = g {
+        println("\(s) \(s.len())")
+    }
+    if let s = greet(0) {
+        println("unexpected \(s)")
+    } else {
+        println("no greeting")
+    }
+    println("\(greet(3)!) \(g!)")
+
+    // Reassigned (the old value drops), taken and put.
+    var s = greet(5)
+    s = greet(6)
+    s = nil
+    s = .some("again")
+    let t = s.take()
+    println("\(t!) \(s == nil)")
+    s.put("put")
+    println("\(s!)")
+    match s {
+        case .some(let v): { println("holds \(v)") }
+        case .none: { println("empty") }
+    }
+
+    // Fields, and `?.` through an optional struct.
+    var u = user("ann", 30)
+    u.home = Point(x: 3, y: 4)
+    u.buddy = greet(9)
+    let ou: User? = copy u
+    let none: User? = nil
+    println("\(u.age!) \(u.home!.x) \(ou?.home?.y ?? -1) \(none?.home?.y ?? -1) \(ou?.age ?? 0)")
+    println("\(ou?.buddy ?? greet(1)!) \((ou?.name)!) \(none?.name == nil)")
+    u.age = nil
+    println("\(u.age ?? 99)")
+
+    // In a Vec and an enum payload.
+    var v: Vec[String?] = Vec.new()
+    v.push(greet(1))
+    v.push(nil)
+    v.push(greet(8))
+    v[1] = greet(7)
+    let w = copy v
+    v[0] = nil
+    println("\(v[0] == nil) \(w[0]!) \(v[1]!) \(v[2]!)")
+    var count: Int32 = 0
+    for x in w {
+        if let y = x {
+            count += Int32(y.len())
+        }
+    }
+    println("\(count)")
+    let s1 = Slot.held(half(4))
+    match s1 {
+        case .held(.some(let n)): { println("held \(n)") }
+        case .held(.none): { println("held none") }
+        default: { println("empty") }
+    }
+    return 0
+}

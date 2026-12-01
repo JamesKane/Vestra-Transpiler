@@ -1,0 +1,11 @@
+// §9 an `if let` binding reads an owned value where it lies, so changing the optional while the branch runs would leave the binding dangling: reported, not lowered.
+
+func main() using Log, Alloc -> Int32 {
+    var g: String? = nil
+    g.put("hi")
+    if let s = g {
+        g = nil
+        println(s)
+    }
+    return 0
+}
