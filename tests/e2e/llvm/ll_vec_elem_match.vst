@@ -1,0 +1,19 @@
+// §6 a `match` binding borrows from an element of the Vec it matches, so growing that Vec in the arm (which may move its buffer) is reported.
+
+enum Msg {
+    case text(String)
+    case none
+}
+
+func main() using Log, Alloc -> Int32 {
+    var v: Vec[Msg] = Vec.new()
+    v.push(.text("hi"))
+    match v[0] {
+        case .text(let s): {
+            v.push(.none)
+            println(s)
+        }
+        default: { }
+    }
+    return 0
+}

@@ -216,6 +216,12 @@ struct PayloadAddr {
     std::uint32_t which = 0;
     std::uint32_t field = 0;
 };
+// The size in bytes (an i64) of a value of type `ty` as LLVM lays it out,
+// padding included: the stride between Vec elements.
+struct SizeOf {
+    Temp dst = 0;
+    Ty ty;
+};
 struct LoadPtr {
     Temp dst = 0;
     Operand ptr;
@@ -226,7 +232,8 @@ struct StorePtr {
     Operand value;
 };
 using Inst = std::variant<Load, Store, Bin, Overflow, Cmp, Call, Cast, FNeg, Print, PrintInt, StrEq,
-                          RtCall, ElemAddr, FieldAddr, TagAddr, PayloadAddr, LoadPtr, StorePtr>;
+                          RtCall, ElemAddr, FieldAddr, TagAddr, PayloadAddr, SizeOf, LoadPtr,
+                          StorePtr>;
 
 struct Br {
     BlockId target = 0;

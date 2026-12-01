@@ -100,12 +100,17 @@ the next alternative), including payloads that own memory
 (dropped and copied by the case held; a binding borrows the payload, and
 a change to the scrutinee while an arm borrows it is reported); and
 `match` on an integer, a Bool, a Str or a String (literals, ranges, a
-bare name's value, bindings; a value no arm takes panics).
+bare name's value, bindings; a value no arm takes panics). A Vec's
+elements may be structs and enums (sized by LLVM; `v[i]` is a place, so
+`v[i].x = …` and an `inout` method on it work; owned elements dropped and
+copied one by one), except a type that holds itself through a Vec, whose
+inline glue would never end.
 An enum's layout is provisional: the tag, then every case's payload side
 by side; a union layout and the `T?` niche wait for a layout calculator.
 Anything else, and any build with imports or `--no-libc`, is reported as
-not lowered yet. Next in 3.2: a `Vec` of
-structs or enums, `T?`, `throws`; a struct across the C ABI, `@repr`,
+not lowered yet. Next in 3.2: drop and
+copy glue as functions (for a type that holds itself through a Vec),
+`T?`, `throws`; a struct across the C ABI, `@repr`,
 `deinit` and `derive` are reported. Next in 3.1:
 a Vec of Vecs, `for` over an iterator, a
 float splice (printf can't match std::format's shortest form), 128-bit constants past the Int64 range, `for` over a `Vec` or an

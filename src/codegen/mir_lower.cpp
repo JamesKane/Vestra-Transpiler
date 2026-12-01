@@ -379,7 +379,8 @@ private:
                 enum_bad_[enum_index_.at(&ed)] = !lay_out_enum(ed);
             }
         }
-        report_cycles();
+        report_cycles(false);
+        report_cycles(true);
         propagate_bad();
         // Ownership, through structs and enums that hold each other.
         struct_owns_.assign(mod_.structs.size(), false);
@@ -420,6 +421,7 @@ private:
                 std::ranges::for_each(c, refresh);
             }
         }
+        std::ranges::for_each(mod_.types, refresh);
         for (const auto& d : unit_.decls) {
             if (res_.is_gated_out(d.get())) {
                 continue;
@@ -497,6 +499,9 @@ private:
     // A struct or enum with a part that failed fails too.
     void propagate_bad() {
         auto bad_part = [&](Ty t) {
+            if (t.kind == Ty::Kind::Vec) {
+                t = mod_.types[t.elem];  // a Vec of a failed type fails
+            }
             return (t.kind == Ty::Kind::Struct && struct_bad_[t.elem])
                    || (t.kind == Ty::Kind::Enum && enum_bad_[t.elem]);
         };
@@ -520,12 +525,18 @@ private:
     }
 
     // A struct or enum that holds itself by value (directly or through
-    // others) has no size; sema accepts it, so it is reported here.
-    void report_cycles() {
+    // others) has no size; sema accepts it, so it is reported here. One
+    // that holds itself through a Vec (`kids: Vec[Node]`) has a size, but
+    // its drop and copy glue, written out inline, would never end: also
+    // reported (`through_vec`), until glue becomes functions.
+    void report_cycles(bool through_vec) {
         const std::size_t ns = mod_.structs.size();
         const std::size_t n = ns + mod_.enums.size();
         std::vector<std::vector<std::size_t>> edges(n);
         auto add = [&](std::size_t from, Ty t) {
+            if (through_vec && t.kind == Ty::Kind::Vec) {
+                t = mod_.types[t.elem];
+            }
             if (t.kind == Ty::Kind::Struct) {
                 edges[from].push_back(t.elem);
             } else if (t.kind == Ty::Kind::Enum) {
@@ -557,18 +568,21 @@ private:
                     work.insert(work.end(), edges[v].begin(), edges[v].end());
                 }
             }
-            if (!cyclic) {
+            const bool bad = start < ns ? struct_bad_[start] : enum_bad_[start - ns];
+            if (!cyclic || (through_vec && bad)) {
                 continue;
             }
+            const char* what =
+                through_vec ? "a type that holds itself through a Vec" : "a type that holds itself by value";
             if (start < ns) {
                 for (const auto& [d, i] : struct_index_) {
                     if (i == start) {
-                        unsupported(d->range, "a type that holds itself by value");
+                        unsupported(d->range, what);
                     }
                 }
                 struct_bad_[start] = true;
             } else {
-                unsupported(enum_decls_[start - ns]->range, "a type that holds itself by value");
+                unsupported(enum_decls_[start - ns]->range, what);
                 enum_bad_[start - ns] = true;
             }
         }
@@ -887,9 +901,16 @@ private:
             });
             return;
         }
-        const char* fn = t.kind == Ty::Kind::String ? "__vstr_string_drop"
-                         : mod_.types[t.elem].is_owned() ? "__vstr_vec_drop_strings"
-                                                          : "__vstr_vec_drop_plain";
+        if (t.kind == Ty::Kind::Vec && mod_.types[t.elem].is_owned()
+            && mod_.types[t.elem].kind != Ty::Kind::String) {
+            // §6 each element that owns memory (a struct or enum), then
+            // the buffer.
+            const Ty e = mod_.types[t.elem];
+            for_each_elem(load_ptr(at, t), e, [&](Operand el) { drop_at(el, e); });
+        }
+        const char* fn = t.kind == Ty::Kind::String                    ? "__vstr_string_drop"
+                         : mod_.types[t.elem].kind == Ty::Kind::String ? "__vstr_vec_drop_strings"
+                                                                       : "__vstr_vec_drop_plain";
         emit(mir::RtCall{std::nullopt, Ty::void_(), fn, {at}});
     }
 
@@ -925,10 +946,20 @@ private:
             return rt("__vstr_string_copy", v.ty, {v});
         }
         const Ty e = mod_.types[v.ty.elem];
-        if (e.is_owned()) {
+        if (e.kind == Ty::Kind::String) {
             return rt("__vstr_vec_copy_strings", v.ty, {v});
         }
-        return rt("__vstr_vec_copy_plain", v.ty, {v, Operand::imm_of(size_of(e), Ty::integer(64, true))});
+        const Operand bits = rt("__vstr_vec_copy_plain", v.ty, {v, elem_size(e)});
+        if (!e.is_owned()) {
+            return bits;
+        }
+        // §6 the elements' bits, then a copy of each over itself.
+        const Slot s = new_slot(v.ty);
+        store(s, bits);
+        for_each_elem(load(s), e, [&](Operand el) {
+            emit(mir::StorePtr{el, copy_of(load_ptr(el, e))});
+        });
+        return load(s);
     }
 
     // Calls `f(case, payload index, payload type)` for each owned payload
@@ -960,7 +991,40 @@ private:
         switch_to(join);
     }
 
-    // A value's size in memory, as LLVM lays it out (i1 takes a byte).
+    // Calls `f(address)` for each element of the Vec value `vec`, in order.
+    template <typename F>
+    void for_each_elem(Operand vec, Ty e, F f) {
+        const Ty i64 = Ty::integer(64, false);
+        const Operand len = rt("__vstr_vec_len", i64, {vec});
+        const Slot i = new_slot(i64);
+        store(i, Operand::imm_of(0, i64));
+        const BlockId test = new_block();
+        const BlockId body = new_block();
+        const BlockId done = new_block();
+        terminate(mir::Br{test});
+        switch_to(test);
+        terminate(mir::CondBr{cmp(mir::CmpOp::Lt, load(i), len), body, done});
+        switch_to(body);
+        const Temp at = temp();
+        emit(mir::ElemAddr{at, vec, load(i), e});
+        f(Operand::of(at, Ty::ptr()));
+        store(i, bin(mir::BinOp::Add, load(i), Operand::imm_of(1, i64)));
+        terminate(mir::Br{test});
+        switch_to(done);
+    }
+
+    // A Vec element's size: a struct's or enum's as LLVM lays it out.
+    Operand elem_size(Ty e) {
+        if (e.kind == Ty::Kind::Struct || e.kind == Ty::Kind::Enum) {
+            const Temp t = temp();
+            emit(mir::SizeOf{t, e});
+            return Operand::of(t, Ty::integer(64, true));
+        }
+        return Operand::imm_of(size_of(e), Ty::integer(64, true));
+    }
+
+    // A scalar's or view's size in memory, as LLVM lays it out (i1 takes a
+    // byte); a struct's or enum's comes from elem_size.
     static std::int64_t size_of(Ty t) {
         switch (t.kind) {
         case Ty::Kind::Bool:
@@ -979,14 +1043,17 @@ private:
     }
 
     // §18 `Vec[T]`, with T interned in the module's type table. An element
-    // is a scalar, a view or a String; a Vec of Vecs is not lowered yet.
+    // is a scalar, a view, a String, a struct or an enum; a Vec of Vecs is
+    // not lowered yet. A struct or enum interned while types are laid out
+    // may not know its ownership yet (refreshed after), so that is ignored.
     std::optional<Ty> vec_of(Ty elem) {
-        if (elem.is_void() || elem.kind == Ty::Kind::Vec || elem.kind == Ty::Kind::Ptr
-            || elem.kind == Ty::Kind::Struct || elem.kind == Ty::Kind::Enum) {
+        if (elem.is_void() || elem.kind == Ty::Kind::Vec || elem.kind == Ty::Kind::Ptr) {
             return std::nullopt;
         }
         for (std::size_t i = 0; i < mod_.types.size(); ++i) {
-            if (mod_.types[i] == elem) {
+            Ty known = mod_.types[i];
+            known.owns = elem.owns;
+            if (known == elem) {
                 return Ty::vec(static_cast<std::uint32_t>(i));
             }
         }
@@ -1153,7 +1220,28 @@ private:
             const auto base = place_addr(*m.base);
             return base ? std::optional<Operand>{field_addr(*base, *f)} : std::nullopt;
         }
+        if (x.kind == ast::NodeKind::IndexExpr) {
+            // §18 an element of a Vec that is itself a place (bounds-checked).
+            const auto& ix = static_cast<const ast::IndexExpr&>(x);
+            const auto vt = sema_ty(*ix.base);
+            if (!vt || vt->kind != Ty::Kind::Vec || ix.indices.size() != 1) {
+                return std::nullopt;
+            }
+            const auto base = place_addr(*ix.base);
+            return base ? std::optional<Operand>{elem_addr(load_ptr(*base, *vt), *ix.indices[0])}
+                        : std::nullopt;
+        }
         return std::nullopt;
+    }
+
+    // Whether a place goes through a Vec's element (`v[i].x`).
+    static bool through_index(const ast::Expr& e) {
+        const auto& x = strip_parens(e);
+        if (x.kind == ast::NodeKind::IndexExpr) {
+            return true;
+        }
+        return x.kind == ast::NodeKind::MemberExpr
+               && through_index(*static_cast<const ast::MemberExpr&>(x).base);
     }
 
     Operand field_addr(Operand base, std::pair<std::uint32_t, std::uint32_t> f) {
@@ -1193,6 +1281,9 @@ private:
         const auto& x = strip_parens(e);
         if (x.kind == ast::NodeKind::MemberExpr) {
             return root_slot(*static_cast<const ast::MemberExpr&>(x).base);
+        }
+        if (x.kind == ast::NodeKind::IndexExpr) {
+            return root_slot(*static_cast<const ast::IndexExpr&>(x).base);
         }
         if (x.kind == ast::NodeKind::SelfExpr) {
             return has_self_ ? std::optional<Slot>{0} : std::nullopt;
@@ -1425,7 +1516,8 @@ private:
                 unsupported(a.target->range, "an assignment to this place");
                 return;
             }
-            if (t->is_owned() && !check_not_iterating(target, a.range)) {
+            // Through `v[i]`, any write changes what a `for` over `v` reads.
+            if ((t->is_owned() || through_index(target)) && !check_not_iterating(target, a.range)) {
                 return;
             }
             if (a.op == ast::AssignOp::Assign) {
@@ -2524,9 +2616,7 @@ private:
                 if (!place) {
                     return unsupported(m.base->range, "a push to this Vec");
                 }
-                const Operand at = rt("__vstr_vec_push_slot", Ty::ptr(),
-                                      {*place,
-                                       Operand::imm_of(size_of(e), Ty::integer(64, true))});
+                const Operand at = rt("__vstr_vec_push_slot", Ty::ptr(), {*place, elem_size(e)});
                 emit(mir::StorePtr{at, v});
                 return Operand::imm_of(0, Ty::void_());
             }
@@ -2690,7 +2780,8 @@ private:
         switch (decl->recv_mode) {
         case ast::FuncDecl::RecvMode::Inout: {
             // It may replace what a `for` is iterating.
-            if (bt->is_owned() && !check_not_iterating(*m.base, c.range)) {
+            if ((bt->is_owned() || through_index(*m.base))
+                && !check_not_iterating(*m.base, c.range)) {
                 return Operand::imm_of(0, Ty::void_());
             }
             const auto at = place_addr(*m.base);

@@ -1,0 +1,147 @@
+// §18, §6 a Vec's elements may be structs and enums, owning memory or not (an empty struct too): push grows the buffer, `v[i]` reads, writes (dropping the old element) and is a place (`v[i].x = …`, `v[i].tags.push(…)`, an `inout` method), `for` reads each element, a copy copies each element's owned parts, and dropping the Vec drops each element. Both backends; run_diff.sh's checked build catches a leak or a double free.
+
+struct Point {
+    var x: Int32
+    var y: Int64
+
+    inout func shift(by d: Int32) {
+        self.x += d
+    }
+}
+
+struct Empty {}
+
+struct Item {
+    var name: String
+    var tags: Vec[String]
+    var at: Point
+
+    inout func rename(_ n: Str) using Alloc {
+        self.name = n
+    }
+}
+
+enum Dir {
+    case up
+    case down
+}
+
+enum Msg {
+    case text(String)
+    case pair(Int32, Int32)
+    case items(Vec[Item])
+    case none
+}
+
+struct Box {
+    var points: Vec[Point]
+    var msgs: Vec[Msg]
+}
+
+func item(_ n: Str, _ x: Int32) using Alloc -> Item {
+    var tags: Vec[String] = Vec.new()
+    tags.push(copy n)
+    return Item(name: n, tags: tags, at: Point(x: x, y: 0))
+}
+
+func show(_ m: Msg) using Alloc -> String {
+    match m {
+        case .text(let s): { return "t:\(s)" }
+        case .pair(let a, let b): { return "p:\(a + b)" }
+        case .items(let v): { return "i:\(v.len())" }
+        case .none: { return "n" }
+    }
+}
+
+func total(_ v: Vec[Point]) -> Int64 {
+    var sum: Int64 = 0
+    for p in v {
+        sum += Int64(p.x) + p.y
+    }
+    return sum
+}
+
+func first_name(_ v: Vec[Item]) -> String {
+    return v[0].name
+}
+
+func main() using Log, Alloc -> Int32 {
+    // Plain structs, past the first growth.
+    var pts: Vec[Point] = Vec.new()
+    for i in 0..<9 {
+        pts.push(Point(x: Int32(i), y: Int64(i) * 10))
+    }
+    pts[2] = Point(x: 100, y: 1)
+    pts[3].x = 7
+    pts[4].shift(by: 50)
+    pts[5].y += 5
+    println("\(pts.len()) \(total(pts)) \(pts[2].x) \(pts[3].x) \(pts[4].x) \(pts[5].y)")
+
+    // A copy is independent of its source.
+    var more = copy pts
+    more[0].x = -1
+    println("\(pts[0].x) \(more[0].x) \(more.len())")
+
+    // Structs that own memory.
+    var items: Vec[Item] = Vec.new()
+    items.push(item("a", 1))
+    items.push(item("b", 2))
+    items.push(item("c", 3))
+    items.push(item("d", 4))
+    items.push(item("e", 5))
+    items[1] = item("bee", 20)
+    items[2].name = "sea"
+    items[3].tags.push("extra")
+    items[4].rename("eve")
+    items[0].at.shift(by: 9)
+    let copied = copy items
+    items[0].name = "changed"
+    println("\(first_name(items)) \(first_name(copied)) \(items[1].name) \(items[2].name) \(items[3].tags.len()) \(items[4].name) \(items[0].at.x)")
+    var names: String = ""
+    for it in copied {
+        names = "\(names)\(it.name)/\(it.tags.len()) "
+    }
+    println(names)
+    let one = items[2]
+    println("\(one.name) \(items[2].name)")
+
+    // Enums: payload-less, and owning, reassigned across cases.
+    var dirs: Vec[Dir] = Vec.new()
+    dirs.push(.up)
+    dirs.push(.down)
+    dirs[0] = .down
+    println("\(dirs[0] == .down) \(dirs[1] == Dir.up)")
+    var msgs: Vec[Msg] = Vec.new()
+    msgs.push(.text("hi"))
+    msgs.push(.pair(2, 3))
+    msgs.push(.items(copy copied))
+    msgs.push(.none)
+    msgs[1] = .text("swapped")
+    msgs[0] = .pair(4, 4)
+    let ms = copy msgs
+    msgs[2] = .none
+    println("\(show(msgs[0])) \(show(msgs[1])) \(show(msgs[2])) \(show(ms[2])) \(show(ms[3]))")
+    match msgs[1] {
+        case .text(let s): { println("matched \(s)") }
+        default: { }
+    }
+
+    // Empty structs, an empty Vec, and Vecs as a field and a payload.
+    var es: Vec[Empty] = Vec.new()
+    es.push(Empty())
+    es.push(Empty())
+    let none: Vec[Item] = Vec.new()
+    var b = Box(points: copy pts, msgs: copy ms)
+    b.points[0].x = 77
+    b.msgs[0] = .text("boxed")
+    println("\(es.len()) \(none.len()) \(b.points[0].x) \(pts[0].x) \(show(b.msgs[0])) \(b.msgs.len())")
+
+    // An early return drops every owned local.
+    if items.len() == 5 {
+        var last: Vec[Msg] = Vec.new()
+        last.push(.text("leaving"))
+        println(show(last[0]))
+        return 0
+    }
+    return 1
+}

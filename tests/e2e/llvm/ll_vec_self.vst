@@ -1,0 +1,23 @@
+// §6, §18 a type that holds itself through a Vec (a tree's `kids: Vec[Node]`, an enum's payload, or two types through each other) has a size, but the LLVM backend writes drop and copy glue out inline, which would never end: reported until glue becomes functions.
+
+struct Node {
+    var label: Int32
+    var kids: Vec[Node]
+}
+
+enum Tree {
+    case leaf(Int32)
+    case branch(Vec[Tree])
+}
+
+struct Forest {
+    var groves: Vec[Grove]
+}
+
+struct Grove {
+    var forest: Forest
+}
+
+func main() using Alloc -> Int32 {
+    return 0
+}

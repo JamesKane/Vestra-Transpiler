@@ -1,0 +1,21 @@
+// §17.4 a `for` reads each element of the Vec it iterates, so writing through one of its elements (`v[i].x = …`, an `inout` method on `v[i]`) while it runs is reported, as replacing the Vec is.
+
+struct P {
+    var x: Int32
+
+    inout func bump() {
+        self.x += 1
+    }
+}
+
+func main() using Log, Alloc -> Int32 {
+    var v: Vec[P] = Vec.new()
+    v.push(P(x: 1))
+    v.push(P(x: 2))
+    for p in v {
+        v[1].x = 9
+        v[0].bump()
+        println("\(p.x)")
+    }
+    return 0
+}

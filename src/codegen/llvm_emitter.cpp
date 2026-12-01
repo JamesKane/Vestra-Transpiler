@@ -995,6 +995,10 @@ private:
         os_ << std::format("  %t{} = getelementptr inbounds %vstr.e{}, {}, i32 0, i32 {}, i32 {}\n",
                            i.dst, i.enumeration, typed(i.base), i.which + 1, i.field);
     }
+    void print(const mir::Function&, const mir::SizeOf& i) {
+        os_ << std::format("  %t{}.p = getelementptr {}, ptr null, i64 1\n", i.dst, ty_name(i.ty));
+        os_ << std::format("  %t{} = ptrtoint ptr %t{}.p to i64\n", i.dst, i.dst);
+    }
     void print(const mir::Function&, const mir::LoadPtr& i) {
         os_ << std::format("  %t{} = load {}, {}\n", i.dst, ty_name(i.ty), typed(i.ptr));
     }

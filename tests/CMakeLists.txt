@@ -5859,7 +5859,9 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
             "ll_enum_or|debug|got ed"
             "ll_enum_or|release|got ed"
             "ll_match_scalar|debug|two bc"
-            "ll_match_scalar|release|two bc")
+            "ll_match_scalar|release|two bc"
+            "ll_vec_agg|debug|t:leaving"
+            "ll_vec_agg|release|t:leaving")
         string(REPLACE "|" ";" parts "${spec}")
         list(GET parts 0 prog)
         list(GET parts 1 profile)
@@ -5947,7 +5949,9 @@ foreach(spec
         "ll_struct_c_abi|a string, a struct or an enum across the C ABI"
         "ll_struct_repr|the attribute @repr on a struct"
         "ll_struct_deinit|a .deinit."
-        "ll_struct_vec|a binding of type Vec.P."
+        "ll_vec_self|a type that holds itself through a Vec"
+        "ll_vec_elem_iter|changing a Vec while a .for. iterates it"
+        "ll_vec_elem_match|changing a value while a .match. arm borrows part of it"
         "ll_struct_derive|this declaration"
         "ll_struct_dup_method|a second method with the same name"
         "ll_struct_iter|changing a Vec while a .for. iterates it"
