@@ -5837,7 +5837,9 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
             "ll_labels|debug|exit 13"
             "ll_labels|release|exit 13"
             "ll_for|debug|079"
-            "ll_for|release|079")
+            "ll_for|release|079"
+            "ll_strings|debug|vestra panic: check: → negative"
+            "ll_strings|release|vestra panic: check: → negative")
         string(REPLACE "|" ";" parts "${spec}")
         list(GET parts 0 prog)
         list(GET parts 1 profile)
@@ -5868,7 +5870,7 @@ endif()
 # A construct outside the backend's subset is an error, not an approximation:
 # each program must fail the build with its message.
 foreach(spec
-        "ll_unsupported|a binding of type Str"
+        "ll_unsupported|a binding of type .3.Int32"
         "ll_mixed_width|a value of type Int32 where Int64 is expected"
         "ll_attribute|the attribute @section")
     string(REPLACE "|" ";" parts "${spec}")

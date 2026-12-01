@@ -37,6 +37,8 @@ std::string ty_name(Ty t) {
         return std::format("i{}", t.bits);
     case Ty::Kind::Float:
         return t.bits == 32 ? "float" : "double";
+    case Ty::Kind::Str:
+        return "{ ptr, i64 }";
     }
     return "void";
 }
@@ -80,6 +82,9 @@ std::string operand(const Operand& o) {
     }
     if (o.ty.kind == Ty::Kind::Bool) {
         return o.imm != 0 ? "true" : "false";
+    }
+    if (o.ty.kind == Ty::Kind::Str) {
+        return std::format("{{ ptr @.vstr.str.{}, i64 {} }}", o.imm, o.str_len);
     }
     if (o.ty.is_float()) {
         // LLVM spells a float constant exactly as the hex of its double
@@ -205,6 +210,13 @@ public:
                 text.size(),
                 c_string(text));
         }
+        for (std::size_t i = 0; i < m_.strings.size(); ++i) {
+            os_ << std::format(
+                "@.vstr.str.{} = private unnamed_addr constant [{} x i8] c\"{}\"\n",
+                i,
+                m_.strings[i].size(),
+                c_string(m_.strings[i]));
+        }
         for (const auto& f : m_.functions) {
             symbols_.insert(f.symbol);
         }
@@ -224,12 +236,41 @@ public:
                    "  call void @abort()\n"
                    "  unreachable\n"
                    "}\n";
+        }
+        if (uses_panic_str_) {
+            os_ << "\n@.vstr.panic.prefix = private unnamed_addr constant [14 x i8] c\"vestra "
+                   "panic: \"\n"
+                   "@.vstr.nl = private unnamed_addr constant [1 x i8] c\"\\0A\"\n"
+                   "\ndefine internal void @__vstr_panic_str(ptr %msg, i64 %len) noreturn cold "
+                   "noinline {\n"
+                   "entry:\n"
+                   "  %a = call i64 @write(i32 2, ptr @.vstr.panic.prefix, i64 14)\n"
+                   "  %b = call i64 @write(i32 2, ptr %msg, i64 %len)\n"
+                   "  %c = call i64 @write(i32 2, ptr @.vstr.nl, i64 1)\n"
+                   "  call void @abort()\n"
+                   "  unreachable\n"
+                   "}\n";
+        }
+        if (!m_.panic_messages.empty() || uses_panic_str_) {
             if (!symbols_.contains("write")) {
                 os_ << "\ndeclare i64 @write(i32, ptr, i64)\n";
             }
             if (!symbols_.contains("abort")) {
                 os_ << "\ndeclare void @abort() noreturn\n";
             }
+        }
+        // `%.*s` prints exactly the view's bytes (up to a NUL inside it).
+        if (uses_print_[0]) {
+            os_ << "\n@.vstr.fmt.0 = private unnamed_addr constant [5 x i8] c\"%.*s\\00\"\n";
+        }
+        if (uses_print_[1]) {
+            os_ << "\n@.vstr.fmt.1 = private unnamed_addr constant [6 x i8] c\"%.*s\\0A\\00\"\n";
+        }
+        if (uses_printf_ && !symbols_.contains("printf")) {
+            os_ << "\ndeclare i32 @printf(ptr, ...)\n";
+        }
+        if (uses_dprintf_ && !symbols_.contains("dprintf")) {
+            os_ << "\ndeclare i32 @dprintf(i32, ptr, ...)\n";
         }
         for (const auto& name : intrinsics_) {
             os_ << "\n" << name << "\n";
@@ -242,6 +283,11 @@ private:
     std::ostringstream os_;
     std::set<std::string> symbols_;
     std::set<std::string> intrinsics_;  // declarations, printed sorted
+    bool uses_print_[2] = {false, false};  // the `%.*s` and `%.*s\n` formats
+    bool uses_printf_ = false;
+    bool uses_dprintf_ = false;
+    int prints_ = 0;  // names each print's locals
+    bool uses_panic_str_ = false;
 
     std::string panic_text(std::size_t i) const {
         return std::format("vestra panic: {}\n", m_.panic_messages[i]);
@@ -340,6 +386,26 @@ private:
         os_ << ")\n";
     }
 
+    void print(const mir::Function&, const mir::Print& i) {
+        const int n = prints_++;
+        const auto s = operand(i.text);
+        const int fmt = i.newline ? 1 : 0;
+        uses_print_[fmt] = true;
+        os_ << std::format("  %pr{}.p = extractvalue {{ ptr, i64 }} {}, 0\n", n, s);
+        os_ << std::format("  %pr{}.n64 = extractvalue {{ ptr, i64 }} {}, 1\n", n, s);
+        os_ << std::format("  %pr{}.n = trunc i64 %pr{}.n64 to i32\n", n, n);
+        if (i.to_stderr) {
+            uses_dprintf_ = true;
+            os_ << std::format("  %pr{}.r = call i32 (i32, ptr, ...) @dprintf(i32 2, ptr "
+                               "@.vstr.fmt.{}, i32 %pr{}.n, ptr %pr{}.p)\n",
+                               n, fmt, n, n);
+        } else {
+            uses_printf_ = true;
+            os_ << std::format("  %pr{}.r = call i32 (ptr, ...) @printf(ptr @.vstr.fmt.{}, i32 "
+                               "%pr{}.n, ptr %pr{}.p)\n",
+                               n, fmt, n, n);
+        }
+    }
     void print(const mir::Function&, const mir::FNeg& i) {
         os_ << std::format("  %t{} = fneg {}\n", i.dst, typed(i.a));
     }
@@ -392,6 +458,15 @@ private:
         os_ << std::format("  call void @__vstr_panic(ptr @.vstr.panic.{}, i64 {})\n",
                            t.message,
                            panic_text(t.message).size());
+        os_ << "  unreachable\n";
+    }
+    void print_term(const mir::Function&, const mir::PanicStr& t) {
+        uses_panic_str_ = true;
+        const int n = prints_++;
+        const auto s = operand(t.text);
+        os_ << std::format("  %pr{}.p = extractvalue {{ ptr, i64 }} {}, 0\n", n, s);
+        os_ << std::format("  %pr{}.n = extractvalue {{ ptr, i64 }} {}, 1\n", n, s);
+        os_ << std::format("  call void @__vstr_panic_str(ptr %pr{}.p, i64 %pr{}.n)\n", n, n);
         os_ << "  unreachable\n";
     }
     void print_term(const mir::Function&, const mir::Unreachable&) { os_ << "  unreachable\n"; }

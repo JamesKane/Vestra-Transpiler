@@ -1,0 +1,41 @@
+// §17.1 string literals (C++'s escapes plus `\u{HEX}`, as UTF-8) as StrConst / Str views, passed and returned by value, printed with §18 print / println / eprint / eprintln, and §9 `panic(msg)`, in both backends.
+
+const Banner: StrConst = "== strings =="
+
+func pick(_ loud: Bool) -> StrConst {
+    return if loud { "LOUD" } else { "quiet" }
+}
+
+func echo(_ s: Str) -> Str { return s }
+
+func show(_ label: StrConst, _ s: Str) using Log {
+    print(label)
+    print(": ")
+    println(s)
+}
+
+func check(_ n: Int32) -> Int32 {
+    if n < 0 { panic("check: \u{2192} negative") }
+    return n
+}
+
+func main() using Log -> Int32 {
+    println(Banner)
+    show("tab", "a\tb")
+    show("quote", "say \"hi\" \\ bye")
+    show("hex", "\x41\x42\103")
+    show("unicode", "caf\u{E9} \u{1F600} é")
+    show("pick", pick(true))
+    show("pick", pick(false))
+    let e: Str = echo("through")
+    show("echo", e)
+    println("")
+    eprint("warn: ")
+    eprintln("on stderr")
+    println("lines\nsplit")
+    let ok = check(5)
+    if ok == 5 { println("checked") }
+    let bad = check(0 - 1)
+    println("unreachable")
+    return bad
+}

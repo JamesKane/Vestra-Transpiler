@@ -1,6 +1,6 @@
 // The LLVM backend reports a construct it doesn't lower rather than lowering it approximately.
 
 func main() -> Int32 {
-    let s: Str = "text"
+    let v: [3]Int32 = [1, 2, 3]
     return 0
 }

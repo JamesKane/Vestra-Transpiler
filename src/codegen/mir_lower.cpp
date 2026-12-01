@@ -11,6 +11,9 @@
 
 #include "vestra/codegen/llvm_backend.hpp"
 
+#include "vestra/ast/escapes.hpp"
+
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -61,6 +64,9 @@ std::optional<Ty> ty_of_kind(sema::TypeKind k) {
         return Ty::floating(32);
     case K::Float64:
         return Ty::floating(64);
+    case K::Str:
+    case K::StrConst:
+        return Ty::str();
     case K::Bool:
         return Ty::boolean();
     case K::Unit:
@@ -100,6 +106,8 @@ std::optional<Ty> ty_of_ast(const ast::Type* t) {
         {"Unit", K::Unit},
         {"Float32", K::Float32},
         {"Float64", K::Float64},
+        {"Str", K::Str},
+        {"StrConst", K::StrConst},
     };
     for (const auto& [name, kind] : names) {
         if (n.path[0] == name) {
@@ -119,6 +127,8 @@ std::string ty_spelling(Ty t) {
         return std::format("{}Int{}", t.is_signed ? "" : "U", t.bits);
     case Ty::Kind::Float:
         return std::format("Float{}", t.bits);
+    case Ty::Kind::Str:
+        return "Str";
     }
     return "Unit";
 }
@@ -333,6 +343,14 @@ private:
             return;
         }
         fn.result = *r;
+        // A string view has no C ABI form yet.
+        if (find_attr(f, "extern") != nullptr
+            && (fn.result.kind == Ty::Kind::Str
+                || std::ranges::any_of(fn.params,
+                                       [](Ty t) { return t.kind == Ty::Kind::Str; }))) {
+            unsupported(f.range, "a string across the C ABI");
+            return;
+        }
 
         // An attribute the backend doesn't apply would otherwise vanish
         // (`@section`, `@weak`, `@naked`, ...). `@when` was applied by sema.
@@ -768,8 +786,13 @@ private:
         using CK = sema::ComptimeValue::Kind;
         if (fv == nullptr
             || (fv->kind != CK::Int && fv->kind != CK::UInt && fv->kind != CK::Bool
-                && fv->kind != CK::Float)) {
+                && fv->kind != CK::Float && fv->kind != CK::String)) {
             return std::nullopt;
+        }
+        if (fv->kind == CK::String) {
+            const auto t = ty_of_kind(fv->type);
+            return t && t->kind == Ty::Kind::Str ? std::optional<Operand>{string_operand(fv->s)}
+                                                 : std::nullopt;
         }
         auto t = ty_of_kind(fv->type);
         if (fv->kind == CK::Float) {
@@ -824,6 +847,13 @@ private:
             return lower_expr(*static_cast<const ast::ParenExpr&>(e).inner, hint);
         case ast::NodeKind::IntLit:
             return lower_int_lit(static_cast<const ast::IntLit&>(e), hint, false);
+        case ast::NodeKind::StringLit: {
+            const auto bytes = ast::decode_escapes(static_cast<const ast::StringLit&>(e).text);
+            if (!bytes) {
+                return unsupported(e.range, "this string literal's escapes");
+            }
+            return string_operand(*bytes);
+        }
         case ast::NodeKind::FloatLit:
             return lower_float_lit(static_cast<const ast::FloatLit&>(e), hint, false);
         case ast::NodeKind::BoolLit:
@@ -843,6 +873,10 @@ private:
                 if (cd.value != nullptr && ct && !ct->is_void()) {
                     if (auto v = folded(*cd.value, *ct)) {
                         return *v;
+                    }
+                    // A string literal is its own constant.
+                    if (strip_parens(*cd.value).kind == ast::NodeKind::StringLit) {
+                        return lower_expr(*cd.value, ct);
                     }
                 }
             }
@@ -987,7 +1021,7 @@ private:
         case Op::Gt:
         case Op::Ge: {
             const auto t = operand_ty(b);
-            if (!t || t->is_void()) {
+            if (!t || t->is_void() || t->kind == Ty::Kind::Str) {
                 return unsupported(b.range, "a comparison of this type");
             }
             if (t->kind == Ty::Kind::Bool && b.op != Op::Eq && b.op != Op::Ne) {
@@ -1222,8 +1256,64 @@ private:
         return load(out);
     }
 
+    // A string literal's bytes, once per distinct text, in first-use order.
+    Operand string_operand(const std::string& bytes) {
+        std::uint32_t index = 0;
+        while (index < mod_.strings.size() && mod_.strings[index] != bytes) {
+            ++index;
+        }
+        if (index == mod_.strings.size()) {
+            mod_.strings.push_back(bytes);
+        }
+        return Operand::str_of(index, bytes.size());
+    }
+
+    // §18 the builtin `print`, `println`, `eprint` and `eprintln` of one
+    // string view (`println()` alone prints the newline). Nothing when the
+    // callee isn't one of them.
+    std::optional<Operand> lower_print(const ast::CallExpr& c, const ast::Expr& callee) {
+        if (callee.kind != ast::NodeKind::IdentExpr) {
+            return std::nullopt;
+        }
+        const auto& name = static_cast<const ast::IdentExpr&>(callee).name;
+        const auto* sym = res_.symbol_of(&callee);
+        const bool builtin = sym == nullptr || (sym->kind == sema::SymbolKind::Func && sym->decl == nullptr);
+        if (builtin && name == "panic" && c.args.size() == 1 && c.args[0].label.empty()) {
+            // §9 `panic(msg)` ends the path: what follows lowers into a
+            // block nothing reaches.
+            const Operand text = lower_as(*c.args[0].value, Ty::str());
+            ensure_open();
+            terminate(mir::PanicStr{text});
+            return Operand::imm_of(0, Ty::void_());
+        }
+        const bool to_stderr = name == "eprint" || name == "eprintln";
+        const bool newline = name == "println" || name == "eprintln";
+        if (!builtin || (!to_stderr && !newline && name != "print")) {
+            return std::nullopt;
+        }
+        mir::Print p;
+        p.newline = newline;
+        p.to_stderr = to_stderr;
+        if (c.args.empty() && newline) {
+            p.text = string_operand("");
+        } else if (c.args.size() == 1 && c.args[0].label.empty()) {
+            const auto t = sema_ty(*c.args[0].value);
+            if (!t || t->kind != Ty::Kind::Str) {
+                return unsupported(c.args[0].value->range, "printing a value of this type");
+            }
+            p.text = lower_as(*c.args[0].value, Ty::str());
+        } else {
+            return unsupported(c.range, "this call to a print builtin");
+        }
+        emit(p);
+        return Operand::imm_of(0, Ty::void_());
+    }
+
     Operand lower_call(const ast::CallExpr& c) {
         const auto& callee = strip_parens(*c.callee);
+        if (auto p = lower_print(c, callee)) {
+            return *p;
+        }
         // §17 `Int32(x)` converts like the C++ backend's static_cast: it
         // truncates, or extends by the source's sign.
         if (callee.kind == ast::NodeKind::IdentExpr && c.args.size() == 1

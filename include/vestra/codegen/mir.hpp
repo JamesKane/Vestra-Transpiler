@@ -21,9 +21,10 @@ namespace vestra::mir {
 
 // A machine type. `Bool` is one bit; an integer carries its width and
 // whether its comparisons, division and overflow checks are signed; a float
-// is 32 or 64 bits (IEEE binary32 / binary64).
+// is 32 or 64 bits (IEEE binary32 / binary64); a string view (`StrConst`,
+// `Str`) is a pointer and a byte count.
 struct Ty {
-    enum class Kind : std::uint8_t { Void, Bool, Int, Float };
+    enum class Kind : std::uint8_t { Void, Bool, Int, Float, Str };
     Kind kind = Kind::Void;
     std::uint8_t bits = 0;
     bool is_signed = false;
@@ -32,6 +33,7 @@ struct Ty {
     static Ty boolean() { return {Kind::Bool, 1, false}; }
     static Ty integer(std::uint8_t bits, bool is_signed) { return {Kind::Int, bits, is_signed}; }
     static Ty floating(std::uint8_t bits) { return {Kind::Float, bits, true}; }
+    static Ty str() { return {Kind::Str, 0, false}; }
     [[nodiscard]] bool is_float() const { return kind == Kind::Float; }
     [[nodiscard]] bool is_void() const { return kind == Kind::Void; }
     friend bool operator==(const Ty&, const Ty&) = default;
@@ -46,12 +48,16 @@ struct Operand {
     enum class Kind : std::uint8_t { Temp, Imm };
     Kind kind = Kind::Imm;
     Temp temp = 0;
-    std::int64_t imm = 0;  // two's complement in `ty`'s width
+    std::int64_t imm = 0;  // two's complement in `ty`'s width; a Str: Module::strings index
     Ty ty;
     double fimm = 0;  // a float immediate (a Float32 one is exactly a float)
+    std::uint64_t str_len = 0;  // a Str immediate's byte count
 
     static Operand of(Temp t, Ty ty) { return {Kind::Temp, t, 0, ty, 0}; }
     static Operand imm_of(std::int64_t v, Ty ty) { return {Kind::Imm, 0, v, ty, 0}; }
+    static Operand str_of(std::uint32_t index, std::uint64_t len) {
+        return {Kind::Imm, 0, index, Ty::str(), 0, len};
+    }
     static Operand fimm_of(double v, Ty ty) {
         return {
             Kind::Imm, 0, 0, ty, ty.bits == 32 ? static_cast<double>(static_cast<float>(v)) : v};
@@ -127,7 +133,14 @@ struct FNeg {
     Temp dst = 0;
     Operand a;
 };
-using Inst = std::variant<Load, Store, Bin, Overflow, Cmp, Call, Cast, FNeg>;
+// §18 `print` / `println` (stdout, through C's buffered stdio, as the C++
+// backend's std::print is) and `eprint` / `eprintln` (stderr, unbuffered).
+struct Print {
+    Operand text;  // a Str
+    bool newline = false;
+    bool to_stderr = false;
+};
+using Inst = std::variant<Load, Store, Bin, Overflow, Cmp, Call, Cast, FNeg, Print>;
 
 struct Br {
     BlockId target = 0;
@@ -144,8 +157,12 @@ struct Ret {
 struct Panic {
     std::uint32_t message = 0;  // index into Module::panic_messages
 };
+// §9 the builtin `panic(msg)`: "vestra panic: <msg>" on stderr, then abort.
+struct PanicStr {
+    Operand text;  // a Str
+};
 struct Unreachable {};
-using Terminator = std::variant<Br, CondBr, Ret, Panic, Unreachable>;
+using Terminator = std::variant<Br, CondBr, Ret, Panic, PanicStr, Unreachable>;
 
 struct Block {
     std::vector<Inst> insts;
@@ -167,6 +184,7 @@ struct Function {
 struct Module {
     std::vector<Function> functions;
     std::vector<std::string> panic_messages;
+    std::vector<std::string> strings;  // string literals' bytes
 };
 
 }  // namespace vestra::mir
