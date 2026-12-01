@@ -1,0 +1,13 @@
+// §12.3 a `derive` (here Eq, for `==` on a struct) synthesizes code the LLVM backend doesn't generate yet: reported, not compared as an integer or a string.
+
+struct P {
+    var x: Int32
+}
+
+derive(Eq) for P
+
+func main() -> Int32 {
+    let p = P(x: 1)
+    let q = P(x: 1)
+    return if p == q { 0 } else { 1 }
+}

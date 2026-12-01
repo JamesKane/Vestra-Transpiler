@@ -1,0 +1,116 @@
+// §6 a struct is a value with a memberwise initializer: its arguments evaluate in the order written (§19.9); fields of every scalar width and Str read and write, nested fields too; a struct passes, returns and copies by value; a method reads `self` where it is, an `inout` one changes the caller's place, a `sink` one gets its own copy. Both backends.
+
+struct Flags {
+    var lit: Bool
+    var small: Int8
+    var level: UInt16
+}
+
+struct Wide {
+    var big: Int128
+    var tag: UInt8
+    var ratio: Float64
+}
+
+struct Point {
+    var x: Int32
+    var y: Int32
+
+    func sum() -> Int32 {
+        return self.x + self.y
+    }
+
+    func scaled(by k: Int32) -> Point {
+        return Point(x: self.x * k, y: self.y * k)
+    }
+
+    inout func bump() {
+        self.x += 1
+        self.y *= 2
+    }
+
+    inout func reset() {
+        self = Point(x: 0, y: 0)
+    }
+
+    // A method named `main` is not the program's entry.
+    func main() -> Int32 {
+        return self.y
+    }
+
+    sink func moved(dx: Int32) -> Point {
+        var p = self
+        p.x += dx
+        return p
+    }
+}
+
+struct Rect {
+    var origin: Point
+    var size: Point
+    var name: Str
+    var flags: Flags
+
+    func area() -> Int32 {
+        return self.size.x * self.size.y
+    }
+
+    inout func grow() {
+        self.size.bump()
+        self.origin.x -= 1
+    }
+}
+
+func noisy(_ n: Int32) using Log, Alloc -> Int32 {
+    print("[\(n)]")
+    return n
+}
+
+func make(_ a: Int32) -> Point {
+    return Point(x: a, y: a + 1)
+}
+
+func pick(_ c: Bool, _ a: Point, _ b: Point) -> Point {
+    return if c { a } else { b }
+}
+
+func main() using Log, Alloc -> Int32 {
+    // The memberwise initializer, its arguments in written order.
+    let p = Point(x: noisy(1), y: noisy(2))
+    println("\(p.x) \(p.y) \(p.sum())")
+
+    // Copies are independent; a nested field writes through.
+    var r = Rect(origin: p, size: make(3), name: "box",
+                 flags: Flags(lit: true, small: -5, level: 60000))
+    var q = r.origin
+    q.x = 100
+    r.origin.y = 7
+    r.size.x += 2
+    r.flags.small -= 1
+    r.flags.level += 1
+    println("\(q.x) \(r.origin.x) \(r.origin.y) \(r.size.x) \(r.size.y) \(r.name)")
+    println("\(r.flags.lit) \(r.flags.small) \(r.flags.level) \(r.area())")
+
+    // An inout method changes the caller's place, nested too.
+    r.grow()
+    r.origin.bump()
+    println("\(r.origin.x) \(r.origin.y) \(r.size.x) \(r.size.y)")
+    var z = r.size
+    z.reset()
+    println("\(z.x) \(z.y) \(r.size.x)")
+
+    // A method on a made value, and a sink method on a copy.
+    println("\(make(10).scaled(by: 3).sum()) \(make(4).y)")
+    let m = r.origin.moved(dx: 50)
+    println("\(m.x) \(r.origin.x) \(m.main())")
+
+    // Structs through parameters, results and `if`.
+    let w = Wide(big: 9223372036854775807, tag: 255, ratio: 0.5)
+    let chosen = pick(false, p, make(20))
+    println("\(chosen.x) \(w.tag) \(Int64(w.big * 4 / 8)) \(w.ratio > 0.25)")
+
+    // §4 checked arithmetic inside a method still panics.
+    let huge = Point(x: 2147483647, y: 1)
+    println("\(huge.sum())")
+    return 0
+}

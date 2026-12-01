@@ -1,0 +1,12 @@
+// §6 a layout attribute (`@repr(C)`) the backend doesn't apply would silently change the layout: reported.
+
+@repr(C)
+struct Header {
+    var tag: UInt8
+    var len: UInt32
+}
+
+func main() -> Int32 {
+    let h = Header(tag: 1, len: 2)
+    return Int32(h.tag)
+}

@@ -1,0 +1,13 @@
+// §6 a struct with a `deinit` runs it at scope exit; the backend doesn't run one yet, so it is reported rather than skipped.
+
+struct Guard {
+    var id: Int32
+    deinit {
+        let x = self.id
+    }
+}
+
+func main() -> Int32 {
+    let g = Guard(id: 1)
+    return g.id
+}

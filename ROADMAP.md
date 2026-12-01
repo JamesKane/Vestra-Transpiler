@@ -86,8 +86,15 @@ scalars, views and Strings (`Vec.new`, `push`, `len`, bounds-checked
 `v[i]` reads and writes, `for x in v`, copies; a change to a Vec a `for`
 is iterating is reported), `args()` (`main` saves argc / argv when the
 program calls it), `@extern("C")` declarations, and §4 checked arithmetic
-(overflow, division, shifts) in both profiles. Anything else, and any build with
-imports or `--no-libc`, is reported as not lowered yet. Next in 3.1:
+(overflow, division, shifts) in both profiles. From 3.2: structs whose
+fields are scalars, views or other such structs (the memberwise
+initializer, its arguments in written order; field reads, writes and
+compound assignments, nested too; methods, with `self` passed by address:
+read, `inout` and `sink` receivers). Anything else, and any build with
+imports or `--no-libc`, is reported as not lowered yet. Next in 3.2: a
+struct field that owns memory (drop and copy glue), a `Vec` of structs,
+enums and `match`, `T?`, `throws`; a struct across the C ABI, `@repr`,
+`deinit` and `derive` are reported. Next in 3.1:
 a Vec of Vecs, `for` over an iterator, a
 float splice (printf can't match std::format's shortest form), 128-bit constants past the Int64 range, `for` over a `Vec` or an
 iterator, and the hosted runtime's entry (`args()`) and `@panic_handler`.

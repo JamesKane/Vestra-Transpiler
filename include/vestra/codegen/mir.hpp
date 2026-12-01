@@ -27,12 +27,15 @@ struct Ty {
     // String: an owned heap string `{ data, len, cap }` (§18), dropped by
     // the scope that owns it. Ptr: a slot's address, for runtime calls.
     // Vec: an owned `{ data, len, cap }` of elements of type
-    // Module::types[elem] (§18).
-    enum class Kind : std::uint8_t { Void, Bool, Int, Float, Str, String, Ptr, Vec };
+    // Module::types[elem] (§18). Struct: the fields of Module::structs[elem]
+    // in declaration order (§6).
+    enum class Kind : std::uint8_t { Void, Bool, Int, Float, Str, String, Ptr, Vec, Struct };
     Kind kind = Kind::Void;
     std::uint8_t bits = 0;
     bool is_signed = false;
-    std::uint32_t elem = 0;  // a Vec's element type, as a Module::types index
+    // A Vec's element type, as a Module::types index; a Struct's
+    // Module::structs index.
+    std::uint32_t elem = 0;
 
     static Ty void_() { return {}; }
     static Ty boolean() { return {Kind::Bool, 1, false}; }
@@ -42,6 +45,7 @@ struct Ty {
     static Ty string() { return {Kind::String, 0, false}; }
     static Ty ptr() { return {Kind::Ptr, 0, false}; }
     static Ty vec(std::uint32_t elem) { return {Kind::Vec, 0, false, elem}; }
+    static Ty structure(std::uint32_t index) { return {Kind::Struct, 0, false, index}; }
     // Owns heap memory: copied when a place is used by value, dropped at
     // the end of its owner's scope.
     [[nodiscard]] bool is_owned() const { return kind == Kind::String || kind == Kind::Vec; }
@@ -179,6 +183,14 @@ struct ElemAddr {
     Operand index;
     Ty elem;
 };
+// The address of field `field` of the struct Module::structs[structure]
+// that `base` points at.
+struct FieldAddr {
+    Temp dst = 0;
+    Operand base;
+    std::uint32_t structure = 0;
+    std::uint32_t field = 0;
+};
 struct LoadPtr {
     Temp dst = 0;
     Operand ptr;
@@ -189,7 +201,7 @@ struct StorePtr {
     Operand value;
 };
 using Inst = std::variant<Load, Store, Bin, Overflow, Cmp, Call, Cast, FNeg, Print, PrintInt, StrEq,
-                          RtCall, ElemAddr, LoadPtr, StorePtr>;
+                          RtCall, ElemAddr, FieldAddr, LoadPtr, StorePtr>;
 
 struct Br {
     BlockId target = 0;
@@ -230,8 +242,16 @@ struct Function {
     Temp temps = 0;
 };
 
+// A struct's layout: its fields' types in declaration order (§6: the
+// compiler may reorder them; this backend doesn't yet).
+struct StructDef {
+    std::string name;
+    std::vector<Ty> fields;
+};
+
 struct Module {
     std::vector<Function> functions;
+    std::vector<StructDef> structs;
     std::vector<std::string> panic_messages;
     std::vector<std::string> strings;  // string literals' bytes
     std::vector<Ty> types;             // Vec element types (Ty::elem)

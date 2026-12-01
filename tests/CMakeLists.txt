@@ -5847,7 +5847,9 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
             "ll_vec|debug|long true"
             "ll_vec|release|long true"
             "ll_vec_bounds|debug|vestra panic: index out of range"
-            "ll_vec_bounds|release|vestra panic: index out of range")
+            "ll_vec_bounds|release|vestra panic: index out of range"
+            "ll_struct|debug|vestra panic: integer overflow in +"
+            "ll_struct|release|-2147483648")
         string(REPLACE "|" ";" parts "${spec}")
         list(GET parts 0 prog)
         list(GET parts 1 profile)
@@ -5866,6 +5868,12 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
             NAME    e2e_llvm_ll_for_max_${opt}
             COMMAND sh -c "rm -rf ${e2e_llvm_dir}/for_max_${opt} && $<TARGET_FILE:vestra> build --backend=llvm ${e2e_llvm_src}/ll_for_max.vst -o ${e2e_llvm_dir}/for_max_${opt} >/dev/null && ${CMAKE_CXX_COMPILER} -Wno-override-module -${opt} -x ir ${e2e_llvm_dir}/for_max_${opt}/ll_for_max.ll -o ${e2e_llvm_dir}/for_max_${opt}/app && ${e2e_llvm_dir}/for_max_${opt}/app; test $? -eq 16")
     endforeach()
+
+    # §19.9 constructor arguments in written order (the C++ backend
+    # evaluates them in field order, so the LLVM build runs alone).
+    add_test(
+        NAME    e2e_llvm_ll_struct_order
+        COMMAND sh -c "rm -rf ${e2e_llvm_dir}/struct_order && $<TARGET_FILE:vestra> build --backend=llvm ${e2e_llvm_src}/ll_struct_order.vst -o ${e2e_llvm_dir}/struct_order >/dev/null && ${CMAKE_CXX_COMPILER} -Wno-override-module -x ir ${e2e_llvm_dir}/struct_order/ll_struct_order.ll -o ${e2e_llvm_dir}/struct_order/app && ${e2e_llvm_dir}/struct_order/app | grep -qx '12 2 1'")
 
     # §18 args(): run with arguments (RUN_ARGS reaches every build's run).
     foreach(profile debug release)
@@ -5899,7 +5907,13 @@ foreach(spec
         "ll_mixed_width|a value of type Int32 where Int64 is expected"
         "ll_attribute|the attribute @section"
         "ll_vec_iter|changing a Vec while a .for. iterates it"
-        "ll_vec_eq|a comparison of this type")
+        "ll_vec_eq|a comparison of this type"
+        "ll_struct_owned|a struct field of this type"
+        "ll_struct_c_abi|a string or a struct across the C ABI"
+        "ll_struct_repr|the attribute @repr on a struct"
+        "ll_struct_deinit|a .deinit."
+        "ll_struct_vec|a binding of type Vec.P."
+        "ll_struct_derive|this declaration")
     string(REPLACE "|" ";" parts "${spec}")
     list(GET parts 0 prog)
     list(GET parts 1 what)

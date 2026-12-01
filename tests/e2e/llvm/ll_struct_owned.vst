@@ -1,0 +1,11 @@
+// §6 a struct field that owns heap memory (String, Vec) needs drop and copy glue the LLVM backend doesn't emit yet: reported, not lowered without its drop.
+
+struct Named {
+    var name: String
+    var id: Int32
+}
+
+func main() using Alloc -> Int32 {
+    let n = Named(name: "x", id: 1)
+    return n.id
+}

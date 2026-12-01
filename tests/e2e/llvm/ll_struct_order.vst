@@ -1,0 +1,17 @@
+// §19.9 a memberwise initializer's arguments evaluate in the order written, even when the labels aren't in declaration order: this prints "12 2 1". The C++ backend's designated initializer evaluates in field order (SPEC_GAPS §19.9), so this one runs the LLVM build alone.
+
+struct P {
+    var x: Int32
+    var y: Int32
+}
+
+func n(_ v: Int32) using Log, Alloc -> Int32 {
+    print("\(v)")
+    return v
+}
+
+func main() using Log, Alloc -> Int32 {
+    let a = P(y: n(1), x: n(2))
+    println(" \(a.x) \(a.y)")
+    return 0
+}

@@ -1,0 +1,11 @@
+// §18 a Vec of structs isn't lowered yet (its element size and copy need the struct's layout): reported.
+
+struct P {
+    var x: Int32
+}
+
+func main() using Alloc -> Int32 {
+    var v: Vec[P] = Vec.new()
+    v.push(P(x: 1))
+    return v[0].x
+}

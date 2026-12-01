@@ -13,8 +13,9 @@ cxx=${CXX:-/usr/bin/c++}
 work=${1:-$root/build/llvm_accept}
 rm -rf "$work" && mkdir -p "$work" || exit 1
 # Not comparable to the C++ backend: its `func main() -> Unit` is `void
-# main`, and its inclusive range to a type's maximum never ends.
-skip="tests/e2e/llvm/snap_unit_main.vst tests/e2e/llvm/ll_for_max.vst"
+# main`, its inclusive range to a type's maximum never ends, and it
+# evaluates a struct's constructor arguments in field order.
+skip="tests/e2e/llvm/snap_unit_main.vst tests/e2e/llvm/ll_for_max.vst tests/e2e/llvm/ll_struct_order.vst"
 accepted=0
 bad=0
 cd "$root" || exit 1

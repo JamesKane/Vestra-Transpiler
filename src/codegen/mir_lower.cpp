@@ -138,6 +138,8 @@ std::string ty_spelling(Ty t) {
         return "a pointer";
     case Ty::Kind::Vec:
         return "Vec";
+    case Ty::Kind::Struct:
+        return "a struct";
     }
     return "Unit";
 }
@@ -264,11 +266,23 @@ private:
 
     std::unordered_map<const ast::FuncDecl*, std::uint32_t> func_index_;
     std::vector<std::pair<const ast::FuncDecl*, std::uint32_t>> bodies_;
+    // §6 the unit's structs, by declaration and by name (a signature names
+    // a struct by its name), as Module::structs indices; and each method's
+    // owner.
+    std::unordered_map<const ast::StructDecl*, std::uint32_t> struct_index_;
+    std::unordered_map<std::string, std::uint32_t> struct_names_;
+    std::unordered_map<const ast::FuncDecl*, std::uint32_t> method_owner_;
+    // A struct whose layout was reported (it, or a field's struct, uses
+    // something not lowered yet): no type maps to it, so nothing reads
+    // its missing fields.
+    std::vector<bool> struct_bad_;
 
     // The function being lowered.
     mir::Function* fn_ = nullptr;
     BlockId cur_ = 0;
     bool unit_main_ = false;  // `func main()` returning Unit exits with 0
+    // A method's receiver: slot 0 holds the address of `self` (§7).
+    bool has_self_ = false;
     std::unordered_map<const sema::Symbol*, Slot> locals_;
     struct Loop {
         std::string label;
@@ -308,14 +322,49 @@ private:
             }
             return p;
         }();
+        // Every struct is named before any is laid out, so a field or a
+        // signature may name a struct declared later.
+        for (const auto& d : unit_.decls) {
+            if (d->kind == ast::NodeKind::Struct && !res_.is_gated_out(d.get())) {
+                const auto& sd = static_cast<const ast::StructDecl&>(*d);
+                const auto index = static_cast<std::uint32_t>(mod_.structs.size());
+                struct_index_[&sd] = index;
+                struct_names_[sd.name] = index;
+                mod_.structs.push_back({sd.name, {}});
+            }
+        }
+        struct_bad_.assign(mod_.structs.size(), false);
+        for (const auto& d : unit_.decls) {
+            if (d->kind == ast::NodeKind::Struct && !res_.is_gated_out(d.get())) {
+                const auto& sd = static_cast<const ast::StructDecl&>(*d);
+                struct_bad_[struct_index_.at(&sd)] = !lay_out(sd);
+            }
+        }
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (std::size_t i = 0; i < mod_.structs.size(); ++i) {
+                const bool bad = struct_bad_[i] || std::ranges::any_of(mod_.structs[i].fields, [&](Ty t) {
+                    return t.kind == Ty::Kind::Struct && struct_bad_[t.elem];
+                });
+                changed = changed || bad != struct_bad_[i];
+                struct_bad_[i] = bad;
+            }
+        }
         for (const auto& d : unit_.decls) {
             if (res_.is_gated_out(d.get())) {
                 continue;
             }
             switch (d->kind) {
             case ast::NodeKind::Func:
-                declare(static_cast<const ast::FuncDecl&>(*d), prefix);
+                declare(static_cast<const ast::FuncDecl&>(*d), prefix, nullptr);
                 break;
+            case ast::NodeKind::Struct: {
+                const auto& sd = static_cast<const ast::StructDecl&>(*d);
+                for (const auto& m : sd.methods) {
+                    declare(static_cast<const ast::FuncDecl&>(*m), prefix + sd.name + ".", &sd);
+                }
+                break;
+            }
             case ast::NodeKind::Const:
                 // Uses read the folded value; nothing to emit.
                 break;
@@ -326,7 +375,50 @@ private:
         }
     }
 
-    void declare(const ast::FuncDecl& f, const std::string& prefix) {
+    // §6 a struct's fields, in declaration order. What the backend doesn't
+    // lay out yet (a field that owns heap memory, `embed`, `deinit`, a
+    // layout attribute) is reported, never dropped.
+    bool lay_out(const ast::StructDecl& sd) {
+        if (!sd.attributes.empty()) {
+            unsupported(sd.attributes.front().range,
+                        std::format("the attribute @{} on a struct", sd.attributes.front().name));
+            return false;
+        }
+        if (!sd.generics.empty()) {
+            unsupported(sd.range, "a generic struct");
+            return false;
+        }
+        if (sd.is_linear) {
+            unsupported(sd.range, "a linear struct");
+            return false;
+        }
+        if (sd.deinit_body != nullptr) {
+            unsupported(sd.deinit_body->range, "a `deinit`");
+            return false;
+        }
+        auto& fields = mod_.structs[struct_index_.at(&sd)].fields;
+        for (const auto& f : sd.fields) {
+            if (!f.attributes.empty()) {
+                unsupported(f.range, "a field attribute");
+                return false;
+            }
+            if (f.kind == ast::StructDecl::Field::Kind::Embed) {
+                unsupported(f.range, "an `embed` field");
+                return false;
+            }
+            const auto t = ty_of_sig(f.type.get());
+            if (!t || t->is_void() || t->is_owned() || t->kind == Ty::Kind::Ptr) {
+                unsupported(f.range, "a struct field of this type");
+                return false;
+            }
+            fields.push_back(*t);
+        }
+        return true;
+    }
+
+    // `owner` is the struct a method belongs to; its receiver is passed
+    // as the address of `self`.
+    void declare(const ast::FuncDecl& f, const std::string& prefix, const ast::StructDecl* owner) {
         if (!f.generics.empty()) {
             unsupported(f.range, "a generic function");
             return;
@@ -340,6 +432,9 @@ private:
             return;
         }
         mir::Function fn;
+        if (owner != nullptr) {
+            fn.params.push_back(Ty::ptr());
+        }
         for (const auto& p : f.params) {
             if (p.pattern != nullptr) {
                 unsupported(p.range, "a destructuring parameter");
@@ -362,12 +457,14 @@ private:
             return;
         }
         fn.result = *r;
-        // A string view has no C ABI form yet.
-        if (find_attr(f, "extern") != nullptr
-            && (fn.result.kind == Ty::Kind::Str || fn.result.is_owned()
-                || std::ranges::any_of(
-                    fn.params, [](Ty t) { return t.kind == Ty::Kind::Str || t.is_owned(); }))) {
-            unsupported(f.range, "a string across the C ABI");
+        // A string view or a struct has no C ABI form yet (an LLVM
+        // aggregate isn't laid out as C passes one).
+        auto no_c_form = [](Ty t) {
+            return t.kind == Ty::Kind::Str || t.is_owned() || t.kind == Ty::Kind::Struct;
+        };
+        if ((find_attr(f, "extern") != nullptr || find_attr(f, "symbol") != nullptr)
+            && (no_c_form(fn.result) || std::ranges::any_of(fn.params, no_c_form))) {
+            unsupported(f.range, "a string or a struct across the C ABI");
             return;
         }
 
@@ -381,8 +478,8 @@ private:
         }
         const auto* ext = find_attr(f, "extern");
         const std::string symbol = string_arg(find_attr(f, "symbol"));
-        const bool is_main =
-            unit_.module == nullptr && f.name == "main" && f.params.empty() && f.body != nullptr;
+        const bool is_main = owner == nullptr && unit_.module == nullptr && f.name == "main"
+                             && f.params.empty() && f.body != nullptr;
         if (is_main) {
             if (!fn.result.is_void() && fn.result != Ty::integer(32, true)) {
                 unsupported(f.result->range, "a `main` that returns this type");
@@ -391,6 +488,9 @@ private:
             fn.symbol = "main";
             fn.external_def = true;
             fn.result = Ty::integer(32, true);
+        } else if (owner != nullptr && (ext != nullptr || !symbol.empty())) {
+            unsupported(f.range, "an @extern or @symbol method");
+            return;
         } else if (ext != nullptr || !symbol.empty()) {
             if (ext != nullptr && string_arg(ext) != "C") {
                 unsupported(ext->range, "a calling convention other than \"C\"");
@@ -409,6 +509,9 @@ private:
         }
         const auto index = static_cast<std::uint32_t>(mod_.functions.size());
         func_index_[&f] = index;
+        if (owner != nullptr) {
+            method_owner_[&f] = struct_index_.at(owner);
+        }
         if (!fn.is_decl) {
             bodies_.emplace_back(&f, index);
         }
@@ -429,14 +532,16 @@ private:
         for (const auto& p : fn_->params) {
             fn_->slots.push_back(p);
         }
+        has_self_ = method_owner_.contains(&f);
+        const std::size_t first = has_self_ ? 1 : 0;
         const auto params = res_.param_symbols(&f);
-        for (std::size_t i = 0; i < params.size() && i < fn_->params.size(); ++i) {
-            locals_[params[i]] = static_cast<Slot>(i);
+        for (std::size_t i = 0; i < params.size() && first + i < fn_->params.size(); ++i) {
+            locals_[params[i]] = static_cast<Slot>(first + i);
         }
         // A `sink` parameter is the callee's to drop; a `read` one borrows.
-        for (std::size_t i = 0; i < f.params.size() && i < fn_->params.size(); ++i) {
-            if (fn_->params[i].is_owned() && f.params[i].mode == ast::ParamMode::Sink) {
-                scopes_[0].push_back(static_cast<Slot>(i));
+        for (std::size_t i = 0; i < f.params.size() && first + i < fn_->params.size(); ++i) {
+            if (fn_->params[first + i].is_owned() && f.params[i].mode == ast::ParamMode::Sink) {
+                scopes_[0].push_back(static_cast<Slot>(first + i));
             }
         }
         const auto& body = *f.body;
@@ -604,7 +709,8 @@ private:
     // §18 `Vec[T]`, with T interned in the module's type table. An element
     // is a scalar, a view or a String; a Vec of Vecs is not lowered yet.
     std::optional<Ty> vec_of(Ty elem) {
-        if (elem.is_void() || elem.kind == Ty::Kind::Vec || elem.kind == Ty::Kind::Ptr) {
+        if (elem.is_void() || elem.kind == Ty::Kind::Vec || elem.kind == Ty::Kind::Ptr
+            || elem.kind == Ty::Kind::Struct) {
             return std::nullopt;
         }
         for (std::size_t i = 0; i < mod_.types.size(); ++i) {
@@ -624,6 +730,15 @@ private:
             const auto e = ty_of_type(t->inner());
             return e ? vec_of(*e) : std::nullopt;
         }
+        if (t->kind() == sema::TypeKind::Struct) {
+            const auto* d = t->nominal_decl();
+            auto it = d != nullptr && d->kind == ast::NodeKind::Struct && t->parts().empty()
+                          ? struct_index_.find(static_cast<const ast::StructDecl*>(d))
+                          : struct_index_.end();
+            return it != struct_index_.end() && !struct_bad_[it->second]
+                       ? std::optional<Ty>{Ty::structure(it->second)}
+                       : std::nullopt;
+        }
         return ty_of_kind(t->kind());
     }
 
@@ -634,6 +749,16 @@ private:
             if (n.path.size() == 1 && n.path[0] == "Vec" && n.type_args.size() == 1) {
                 const auto e = ty_of_sig(n.type_args[0].get());
                 return e ? vec_of(*e) : std::nullopt;
+            }
+            if (auto it = n.path.size() == 1 && !n.has_generics ? struct_names_.find(n.path[0])
+                                                                : struct_names_.end();
+                it != struct_names_.end()) {
+                // A struct is nameable while it is laid out; one that
+                // failed is not.
+                if (it->second < struct_bad_.size() && struct_bad_[it->second]) {
+                    return std::nullopt;
+                }
+                return Ty::structure(it->second);
             }
         }
         return ty_of_ast(t);
@@ -689,6 +814,73 @@ private:
         const auto* sym = res_.symbol_of(&x);
         auto it = sym != nullptr ? locals_.find(sym) : locals_.end();
         return it != locals_.end() ? std::optional<Slot>{it->second} : std::nullopt;
+    }
+
+    // §6 the struct a field access reads, and the field's index; nothing
+    // for any other member expression.
+    std::optional<std::pair<std::uint32_t, std::uint32_t>> field_of(const ast::MemberExpr& m) {
+        if (m.is_optional_chain || m.member_splice != nullptr) {
+            return std::nullopt;
+        }
+        const auto bt = sema_ty(*m.base);
+        if (!bt || bt->kind != Ty::Kind::Struct) {
+            return std::nullopt;
+        }
+        const auto* d = res_.type_of(m.base.get())->nominal_decl();
+        const auto& fields = static_cast<const ast::StructDecl&>(*d).fields;
+        for (std::size_t i = 0; i < fields.size(); ++i) {
+            if (fields[i].name == m.member) {
+                return std::pair{bt->elem, static_cast<std::uint32_t>(i)};
+            }
+        }
+        return std::nullopt;
+    }
+
+    // The address of a place that can be written: a local, `self`, or a
+    // field of one of those. Nothing for any other expression.
+    std::optional<Operand> place_addr(const ast::Expr& e) {
+        const auto& x = strip_parens(e);
+        if (x.kind == ast::NodeKind::SelfExpr && has_self_) {
+            return load(0);
+        }
+        if (x.kind == ast::NodeKind::IdentExpr) {
+            const auto s = slot_of(x);
+            return s ? std::optional<Operand>{Operand::addr_of(*s)} : std::nullopt;
+        }
+        if (x.kind == ast::NodeKind::MemberExpr) {
+            const auto& m = static_cast<const ast::MemberExpr&>(x);
+            const auto f = field_of(m);
+            if (!f) {
+                return std::nullopt;
+            }
+            const auto base = place_addr(*m.base);
+            return base ? std::optional<Operand>{field_addr(*base, *f)} : std::nullopt;
+        }
+        return std::nullopt;
+    }
+
+    Operand field_addr(Operand base, std::pair<std::uint32_t, std::uint32_t> f) {
+        const Temp t = temp();
+        emit(mir::FieldAddr{t, base, f.first, f.second});
+        return Operand::of(t, Ty::ptr());
+    }
+
+    // The address of a struct value: a place's own, or a temporary's that
+    // holds a made value.
+    Operand addr_of_value(const ast::Expr& e, Ty t) {
+        if (auto p = place_addr(e)) {
+            return *p;
+        }
+        const Operand v = lower_as(e, t);
+        const Slot s = new_slot(t);
+        store(s, v);
+        return Operand::addr_of(s);
+    }
+
+    Operand load_ptr(Operand at, Ty t) {
+        const Temp d = temp();
+        emit(mir::LoadPtr{d, at, t});
+        return Operand::of(d, t);
     }
 
     // §17.4 a Vec a `for` is iterating can't change under it (the C++
@@ -894,7 +1086,36 @@ private:
             target.kind == ast::NodeKind::IdentExpr ? res_.symbol_of(&target) : nullptr;
         auto it = sym != nullptr ? locals_.find(sym) : locals_.end();
         if (it == locals_.end()) {
-            unsupported(a.target->range, "an assignment to this place");
+            // §6 a field of a local or of `self`, or `self` itself: the
+            // value is made first, then stored through the place's address.
+            // A compound assignment reads the place before its operand.
+            const auto t = sema_ty(target);
+            if (!t || t->is_owned() || t->is_void()
+                || (target.kind != ast::NodeKind::MemberExpr
+                    && target.kind != ast::NodeKind::SelfExpr)) {
+                unsupported(a.target->range, "an assignment to this place");
+                return;
+            }
+            if (a.op == ast::AssignOp::Assign) {
+                const Operand v = lower_as(*a.value, *t);
+                const auto at = place_addr(target);
+                if (!at) {
+                    unsupported(a.target->range, "an assignment to this place");
+                    return;
+                }
+                emit(mir::StorePtr{*at, v});
+                return;
+            }
+            const auto at = place_addr(target);
+            if (!at) {
+                unsupported(a.target->range, "an assignment to this place");
+                return;
+            }
+            const Operand cur = load_ptr(*at, *t);
+            const Operand rhs = lower_as(*a.value, *t);
+            if (const auto r = compound(a, cur, rhs)) {
+                emit(mir::StorePtr{*at, *r});
+            }
             return;
         }
         const Slot slot = it->second;
@@ -917,6 +1138,14 @@ private:
         }
         const Operand cur = load(slot);
         const Operand rhs = lower_as(*a.value, t);
+        if (const auto r = compound(a, cur, rhs)) {
+            store(slot, *r);
+        }
+    }
+
+    // The value `cur op= rhs` stores, or nothing (reported).
+    std::optional<Operand> compound(const ast::AssignStmt& a, Operand cur, Operand rhs) {
+        const Ty t = cur.ty;
         if (t.is_float()) {
             static constexpr std::pair<ast::AssignOp, ast::BinaryOp> ops[] = {
                 {ast::AssignOp::AddAssign, ast::BinaryOp::Add},
@@ -927,12 +1156,15 @@ private:
             };
             for (const auto& [aop, bop] : ops) {
                 if (aop == a.op) {
-                    store(slot, bin(*float_op(bop), cur, rhs));
-                    return;
+                    return bin(*float_op(bop), cur, rhs);
                 }
             }
             unsupported(a.range, "this compound assignment on a float");
-            return;
+            return std::nullopt;
+        }
+        if (t.kind != Ty::Kind::Int && t.kind != Ty::Kind::Bool) {
+            unsupported(a.range, "a compound assignment of this type");
+            return std::nullopt;
         }
         Operand r;
         switch (a.op) {
@@ -968,9 +1200,9 @@ private:
             break;
         default:
             unsupported(a.range, "this compound assignment");
-            return;
+            return std::nullopt;
         }
-        store(slot, r);
+        return r;
     }
 
     // §17.4 `for x in lo..<hi` / `for x in lo..hi`: the bounds evaluate once,
@@ -1276,6 +1508,25 @@ private:
             }
             return unsupported(e.range, "a reference to this name");
         }
+        case ast::NodeKind::SelfExpr: {
+            const auto t = sema_ty(e);
+            if (!has_self_ || !t) {
+                return unsupported(e.range, "this use of `self`");
+            }
+            return load_ptr(load(0), *t);
+        }
+        case ast::NodeKind::MemberExpr: {
+            // §6 a field: read through its struct's address (a temporary's,
+            // when the struct is a made value).
+            const auto& m = static_cast<const ast::MemberExpr&>(e);
+            const auto f = field_of(m);
+            const auto t = sema_ty(e);
+            if (!f || !t) {
+                return unsupported(e.range, "this member expression");
+            }
+            const Operand base = addr_of_value(*m.base, Ty::structure(f->first));
+            return load_ptr(field_addr(base, *f), *t);
+        }
         case ast::NodeKind::UnaryExpr:
             return lower_unary(static_cast<const ast::UnaryExpr&>(e), hint);
         case ast::NodeKind::BinaryExpr:
@@ -1426,7 +1677,9 @@ private:
                 return b.op == Op::Eq ? v
                                       : bin(mir::BinOp::Xor, v, Operand::imm_of(1, Ty::boolean()));
             }
-            if (!t || t->is_void() || t->kind == Ty::Kind::Str || t->is_owned()) {
+            if (!t
+                || (t->kind != Ty::Kind::Int && t->kind != Ty::Kind::Float
+                    && t->kind != Ty::Kind::Bool)) {
                 return unsupported(b.range, "a comparison of this type");
             }
             if (t->kind == Ty::Kind::Bool && b.op != Op::Eq && b.op != Op::Ne) {
@@ -1941,6 +2194,14 @@ private:
         }
         const sema::Symbol* sym =
             callee.kind == ast::NodeKind::IdentExpr ? res_.symbol_of(&callee) : nullptr;
+        if (sym != nullptr && sym->kind == sema::SymbolKind::Struct) {
+            return construct(c, *sym);
+        }
+        if (callee.kind == ast::NodeKind::MemberExpr) {
+            if (auto r = method_call(c, static_cast<const ast::MemberExpr&>(callee))) {
+                return *r;
+            }
+        }
         const ast::FuncDecl* decl = sym != nullptr && sym->kind == sema::SymbolKind::Func
                                             && sym->decl != nullptr
                                             && sym->decl->kind == ast::NodeKind::Func
@@ -1950,23 +2211,34 @@ private:
         if (it == func_index_.end() || !c.type_args.empty()) {
             return unsupported(c.range, "a call to this function");
         }
-        const std::uint32_t index = it->second;
+        return call_fn(c, it->second, *decl, std::nullopt);
+    }
+
+    // A call of function `index` (declared by `decl`), its arguments
+    // evaluated left to right after `self`'s address when it is a method.
+    Operand call_fn(const ast::CallExpr& c, std::uint32_t index, const ast::FuncDecl& decl,
+                    std::optional<Operand> self) {
         const auto params = mod_.functions[index].params;
-        if (c.args.size() != params.size()) {
+        const std::size_t first = self ? 1 : 0;
+        if (c.args.size() + first != params.size()) {
             return unsupported(c.range, "a call that leaves out an argument");
         }
         mir::Call call;
         call.callee = index;
+        if (self) {
+            call.args.push_back(*self);
+        }
         for (std::size_t i = 0; i < c.args.size(); ++i) {
             if (c.args[i].is_inout) {
                 return unsupported(c.args[i].value->range, "an inout argument");
             }
             // §5 an owned argument to a `read` parameter is borrowed; to a
             // `sink` one, the callee gets its own (and drops it).
-            const bool borrow = params[i].is_owned() && i < decl->params.size()
-                                && decl->params[i].mode == ast::ParamMode::Read;
+            const Ty pt = params[first + i];
+            const bool borrow = pt.is_owned() && i < decl.params.size()
+                                && decl.params[i].mode == ast::ParamMode::Read;
             call.args.push_back(borrow ? lower_borrow(*c.args[i].value)
-                                       : lower_as(*c.args[i].value, params[i]));
+                                       : lower_as(*c.args[i].value, pt));
         }
         const Ty result = mod_.functions[index].result;
         if (!result.is_void()) {
@@ -1975,6 +2247,76 @@ private:
         const auto dst = call.dst;
         emit(std::move(call));
         return dst ? Operand::of(*dst, result) : Operand::imm_of(0, Ty::void_());
+    }
+
+    // §6 the memberwise initializer: each argument is evaluated in the
+    // order written (§19.9) and stored in the field its label names.
+    Operand construct(const ast::CallExpr& c, const sema::Symbol& sym) {
+        const auto t = sema_ty(c);
+        if (!t || t->kind != Ty::Kind::Struct || sym.decl == nullptr
+            || sym.decl->kind != ast::NodeKind::Struct || !c.type_args.empty()) {
+            return unsupported(c.range, "constructing this type");
+        }
+        const auto& fields = static_cast<const ast::StructDecl&>(*sym.decl).fields;
+        const Slot s = new_slot(*t);
+        for (const auto& a : c.args) {
+            const auto f = std::ranges::find(fields, a.label, &ast::StructDecl::Field::name);
+            if (f == fields.end() || a.is_inout) {
+                return unsupported(a.value->range, "this constructor argument");
+            }
+            const auto i = static_cast<std::uint32_t>(f - fields.begin());
+            const Operand v = lower_as(*a.value, mod_.structs[t->elem].fields[i]);
+            emit(mir::StorePtr{field_addr(Operand::addr_of(s), {t->elem, i}), v});
+        }
+        return load(s);
+    }
+
+    // §7 `x.m(args)` on a struct: `self` is passed by address. An `inout`
+    // method needs a place; a `sink` one gets its own copy; a read one
+    // reads the receiver where it is (a made value from a temporary).
+    // Nothing when `m` isn't one of the struct's methods.
+    std::optional<Operand> method_call(const ast::CallExpr& c, const ast::MemberExpr& m) {
+        if (m.is_optional_chain) {
+            return std::nullopt;
+        }
+        const auto bt = sema_ty(*m.base);
+        if (!bt || bt->kind != Ty::Kind::Struct) {
+            return std::nullopt;
+        }
+        const auto* sd =
+            static_cast<const ast::StructDecl*>(res_.type_of(m.base.get())->nominal_decl());
+        const ast::FuncDecl* decl = nullptr;
+        for (const auto& d : sd->methods) {
+            const auto& f = static_cast<const ast::FuncDecl&>(*d);
+            if (f.name == m.member) {
+                decl = &f;
+            }
+        }
+        auto it = decl != nullptr ? func_index_.find(decl) : func_index_.end();
+        if (it == func_index_.end() || !c.type_args.empty()) {
+            return unsupported(c.range, "a call to this method");
+        }
+        Operand self;
+        switch (decl->recv_mode) {
+        case ast::FuncDecl::RecvMode::Inout: {
+            const auto at = place_addr(*m.base);
+            if (!at) {
+                return unsupported(m.base->range, "an `inout` receiver that isn't a place");
+            }
+            self = *at;
+            break;
+        }
+        case ast::FuncDecl::RecvMode::Sink: {
+            const Slot s = new_slot(*bt);
+            store(s, lower_as(*m.base, *bt));
+            self = Operand::addr_of(s);
+            break;
+        }
+        case ast::FuncDecl::RecvMode::None:
+            self = addr_of_value(*m.base, *bt);
+            break;
+        }
+        return call_fn(c, it->second, *decl, self);
     }
 
     Operand lower_if(const ast::IfExpr& i, std::optional<Ty> hint) {

@@ -1,0 +1,13 @@
+// §14.6 a struct across the C ABI: an LLVM first-class aggregate isn't passed as C passes a struct, so it is reported, not lowered to a mismatched call.
+
+struct Pair {
+    var a: Int32
+    var b: Int32
+}
+
+@extern("C")
+func takes_pair(_ p: Pair) -> Int32
+
+func main() -> Int32 {
+    return 0
+}
