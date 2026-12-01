@@ -1,0 +1,12 @@
+// §6 a match on a float isn't lowered yet (what a literal pattern means for -0.0 or NaN is unsettled): reported.
+
+func name(_ n: Float64) -> Int32 {
+    return match n {
+        case 0.5: 10
+        default: 20
+    }
+}
+
+func main() -> Int32 {
+    return name(0.5)
+}

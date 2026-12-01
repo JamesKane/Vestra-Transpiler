@@ -98,11 +98,13 @@ case, literal, nested and or-patterns, `let` bindings, `where` guards,
 the same names, one slot each, and a false guard on a top-level one tries
 the next alternative), including payloads that own memory
 (dropped and copied by the case held; a binding borrows the payload, and
-a change to the scrutinee while an arm borrows it is reported).
+a change to the scrutinee while an arm borrows it is reported); and
+`match` on an integer, a Bool, a Str or a String (literals, ranges, a
+bare name's value, bindings; a value no arm takes panics).
 An enum's layout is provisional: the tag, then every case's payload side
 by side; a union layout and the `T?` niche wait for a layout calculator.
 Anything else, and any build with imports or `--no-libc`, is reported as
-not lowered yet. Next in 3.2: `match` on integers and strings, a `Vec` of
+not lowered yet. Next in 3.2: a `Vec` of
 structs or enums, `T?`, `throws`; a struct across the C ABI, `@repr`,
 `deinit` and `derive` are reported. Next in 3.1:
 a Vec of Vecs, `for` over an iterator, a

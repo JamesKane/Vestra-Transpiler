@@ -67,7 +67,8 @@ public:
     // §17.7 the user enum type an enum pattern matches against.
     [[nodiscard]] TypePtr pattern_type(const ast::Pattern* p) const;
     // §17.6 the Local Symbol a `let NAME` pattern binds (the LLVM backend
-    // keys an arm's bindings by it).
+    // keys an arm's bindings by it), and the value a bare-name pattern
+    // compares against.
     [[nodiscard]] const Symbol* pattern_symbol(const ast::Pattern* p) const;
     void set_pattern_symbol(const ast::Pattern* p, const Symbol* sym);
     void set_pattern_type(const ast::Pattern* p, TypePtr t);

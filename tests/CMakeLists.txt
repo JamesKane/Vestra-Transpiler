@@ -5857,7 +5857,9 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
             "ll_enum_own|debug|leaving text extra"
             "ll_enum_own|release|leaving text extra"
             "ll_enum_or|debug|got ed"
-            "ll_enum_or|release|got ed")
+            "ll_enum_or|release|got ed"
+            "ll_match_scalar|debug|two bc"
+            "ll_match_scalar|release|two bc")
         string(REPLACE "|" ";" parts "${spec}")
         list(GET parts 0 prog)
         list(GET parts 1 profile)
@@ -5901,6 +5903,12 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     add_test(
         NAME    e2e_llvm_ll_enum_or_only
         COMMAND sh -c "rm -rf ${e2e_llvm_dir}/enum_or_only && $<TARGET_FILE:vestra> build --backend=llvm ${e2e_llvm_src}/ll_enum_or_only.vst -o ${e2e_llvm_dir}/enum_or_only >/dev/null && ${CMAKE_CXX_COMPILER} -Wno-override-module -x ir ${e2e_llvm_dir}/enum_or_only/ll_enum_or_only.ll -o ${e2e_llvm_dir}/enum_or_only/app && ${e2e_llvm_dir}/enum_or_only/app | grep -qx 'cy 7 di - 4 5 -1'")
+
+    # §6 a match no arm takes panics (the C++ backend's is undefined, so
+    # the LLVM build runs alone).
+    add_test(
+        NAME    e2e_llvm_ll_match_nomatch
+        COMMAND sh -c "rm -rf ${e2e_llvm_dir}/match_nomatch && $<TARGET_FILE:vestra> build --backend=llvm ${e2e_llvm_src}/ll_match_nomatch.vst -o ${e2e_llvm_dir}/match_nomatch >/dev/null && ${CMAKE_CXX_COMPILER} -Wno-override-module -x ir ${e2e_llvm_dir}/match_nomatch/ll_match_nomatch.ll -o ${e2e_llvm_dir}/match_nomatch/app && { ${e2e_llvm_dir}/match_nomatch/app >${e2e_llvm_dir}/match_nomatch/out 2>${e2e_llvm_dir}/match_nomatch/err; test $? -ne 0; } && grep -qx '5 6' ${e2e_llvm_dir}/match_nomatch/out && grep -qx 'vestra panic: no match arm matched' ${e2e_llvm_dir}/match_nomatch/err")
 
     # §18 args(): run with arguments (RUN_ARGS reaches every build's run).
     foreach(profile debug release)
@@ -5947,7 +5955,7 @@ foreach(spec
         "ll_enum_cycle|a type that holds itself by value"
         "ll_enum_orbind|an or-pattern whose alternatives bind different names or types"
         "ll_enum_or_guard|a guard on an or-pattern nested in a payload that binds a name"
-        "ll_match_int|a match on a value of this type")
+        "ll_match_float|a match on a value of this type")
     string(REPLACE "|" ";" parts "${spec}")
     list(GET parts 0 prog)
     list(GET parts 1 what)

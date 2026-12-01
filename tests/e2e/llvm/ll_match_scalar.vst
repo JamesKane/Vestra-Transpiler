@@ -1,0 +1,120 @@
+// §6, §17.6 `match` on an integer, a Bool or a string tests its arms in order: a literal (a byte literal too) compares with `==`, `low..high` and `low..<high` hold a value between their bounds as the scrutinee's type orders it (signed or unsigned), a bare name compares against the local, parameter or `const` it names, `let` binds the value (a String's is borrowed), and a guard that fails goes on to the next arm. Strings compare by their bytes. Both backends; run_diff.sh's checked build catches a leak or a double free.
+
+const LIMIT: Int32 = 7
+const GREETING: Str = "hello"
+
+enum Cmd {
+    case go(Int32)
+    case say(Str)
+    case stop
+}
+
+func noisy(_ n: Int32) using Log, Alloc -> Int32 {
+    print("[\(n)]")
+    return n
+}
+
+func kind(_ n: Int32) -> Int32 {
+    return match n {
+        case 0: 10
+        case 8 | 1: 11
+        case 2..<5: 12
+        case 5..6: 13
+        case LIMIT: 14
+        case let x where x > 100: x
+        case 50: 15
+        default: 20
+    }
+}
+
+func wide(_ n: Int64, _ k: Int64) -> Int64 {
+    return match n {
+        case k: 1
+        case 9000000000..9000000005: 2
+        default: 3
+    }
+}
+
+func small(_ n: UInt8) -> Int32 {
+    return match n {
+        case 200..255: 1
+        case 0..<10: 2
+        case b'a': 3
+        case b'0'..b'9': 4
+        default: 5
+    }
+}
+
+func tiny(_ n: Int8) -> Int32 {
+    return match n {
+        case 100..127: 1
+        default: 2
+    }
+}
+
+func flag(_ b: Bool) -> Int32 {
+    return match b {
+        case true: 1
+        case false: 0
+    }
+}
+
+func word(_ s: Str) -> Int32 {
+    return match s {
+        case "": 0
+        case "a": 1
+        case "bc" | "de": 2
+        case GREETING: 3
+        default: 4
+    }
+}
+
+func owned(_ s: String) using Alloc -> String {
+    match s {
+        case "x": { return "ex" }
+        case let t where t.len() > 3: { return "long \(t)" }
+        case "yy": { return "why" }
+        default: { return "other" }
+    }
+}
+
+func make(_ s: Str) using Alloc -> String {
+    var out: String = ""
+    out = s
+    return out
+}
+
+func run(_ c: Cmd, _ limit: Int32) -> Int32 {
+    return match c {
+        case .go(0): 0
+        case .go(LIMIT): 1
+        case .go(1..5): 2
+        case .go(limit): 3
+        case .go(_): 4
+        case .say("hi"): 5
+        case .say(_): 6
+        case .stop: 7
+    }
+}
+
+func main() using Log, Alloc -> Int32 {
+    println("\(kind(0)) \(kind(1)) \(kind(3)) \(kind(5)) \(kind(7)) \(kind(200)) \(kind(50)) \(kind(-4))")
+    println("\(wide(42, 42)) \(wide(9000000003, 1)) \(wide(-1, 1))")
+    println("\(small(255)) \(small(9)) \(small(b'a')) \(small(b'7')) \(small(100))")
+    println("\(tiny(127)) \(tiny(-128)) \(flag(true)) \(flag(false))")
+    println("\(word("")) \(word("a")) \(word("de")) \(word("hello")) \(word("hell"))")
+    println("\(owned(make("x"))) \(owned(make("yy"))) \(owned(make("lengthy"))) \(owned(make("z")))")
+    println("\(run(.go(0), 9)) \(run(.go(7), 9)) \(run(.go(3), 9)) \(run(.go(9), 9)) \(run(.go(8), 9)) \(run(.say("hi"), 0)) \(run(.say("yo"), 0)) \(run(.stop, 0))")
+
+    // The scrutinee is evaluated once; a match as a statement.
+    match noisy(4) {
+        case 4: { println(" four") }
+        default: { println(" not four") }
+    }
+    let s = make("bc")
+    match s {
+        case let v where v.len() == 2: { println("two \(v)") }
+        default: { }
+    }
+    return 0
+}

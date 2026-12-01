@@ -1780,6 +1780,30 @@ private:
                                        ty_spelling(want)));
     }
 
+    // The value of a named local, parameter or `const`.
+    Operand lower_name(const sema::Symbol* sym, diag::SourceRange r) {
+        if (auto it = sym != nullptr ? locals_.find(sym) : locals_.end(); it != locals_.end()) {
+            return load(it->second);
+        }
+        // A `const` lowers to the value the folder computed for its
+        // initializer.
+        if (sym != nullptr && sym->kind == sema::SymbolKind::Const && sym->decl != nullptr
+            && sym->decl->kind == ast::NodeKind::Const) {
+            const auto& cd = static_cast<const ast::ConstDecl&>(*sym->decl);
+            const auto ct = sym->type != nullptr ? ty_of_kind(sym->type->kind()) : std::nullopt;
+            if (cd.value != nullptr && ct && !ct->is_void()) {
+                if (auto v = folded(*cd.value, *ct)) {
+                    return *v;
+                }
+                // A string literal is its own constant.
+                if (strip_parens(*cd.value).kind == ast::NodeKind::StringLit) {
+                    return lower_expr(*cd.value, ct);
+                }
+            }
+        }
+        return unsupported(r, "a reference to this name");
+    }
+
     Operand lower_expr(const ast::Expr& e, std::optional<Ty> hint) {
         // A constant expression lowers to its immediate.
         if (auto v = folded(e, hint)) {
@@ -1825,29 +1849,8 @@ private:
         case ast::NodeKind::BoolLit:
             return Operand::imm_of(static_cast<const ast::BoolLit&>(e).value ? 1 : 0,
                                    Ty::boolean());
-        case ast::NodeKind::IdentExpr: {
-            const auto* sym = res_.symbol_of(&e);
-            if (auto it = sym != nullptr ? locals_.find(sym) : locals_.end(); it != locals_.end()) {
-                return load(it->second);
-            }
-            // A `const` lowers to the value the folder computed for its
-            // initializer.
-            if (sym != nullptr && sym->kind == sema::SymbolKind::Const && sym->decl != nullptr
-                && sym->decl->kind == ast::NodeKind::Const) {
-                const auto& cd = static_cast<const ast::ConstDecl&>(*sym->decl);
-                const auto ct = sym->type != nullptr ? ty_of_kind(sym->type->kind()) : std::nullopt;
-                if (cd.value != nullptr && ct && !ct->is_void()) {
-                    if (auto v = folded(*cd.value, *ct)) {
-                        return *v;
-                    }
-                    // A string literal is its own constant.
-                    if (strip_parens(*cd.value).kind == ast::NodeKind::StringLit) {
-                        return lower_expr(*cd.value, ct);
-                    }
-                }
-            }
-            return unsupported(e.range, "a reference to this name");
-        }
+        case ast::NodeKind::IdentExpr:
+            return lower_name(res_.symbol_of(&e), e.range);
         case ast::NodeKind::SelfExpr: {
             const auto t = sema_ty(e);
             if (!has_self_ || !t) {
@@ -2783,8 +2786,13 @@ private:
     // is exhaustive (a guarded arm doesn't count), so falling past the last
     // arm is unreachable; it panics rather than being undefined.
     Operand lower_match(const ast::MatchExpr& m, std::optional<Ty> hint) {
+        // §6 an enum, or a value compared against literals, ranges and
+        // names: an integer, a Bool or a string.
         const auto st = sema_ty(*m.scrutinee);
-        if (!st || st->kind != Ty::Kind::Enum) {
+        if (!st
+            || (st->kind != Ty::Kind::Enum && st->kind != Ty::Kind::Int
+                && st->kind != Ty::Kind::Bool && st->kind != Ty::Kind::Str
+                && st->kind != Ty::Kind::String)) {
             return unsupported(m.scrutinee->range, "a match on a value of this type");
         }
         auto t = sema_ty(m);
@@ -2815,7 +2823,7 @@ private:
             if (arm.guard != nullptr && arm.pattern != nullptr
                 && (guarded_or != nullptr
                         ? std::ranges::any_of(guarded_or->alternatives,
-                                              [](const auto& a) { return binding_or(*a); })
+                                              [&](const auto& a) { return binding_or(*a); })
                         : binding_or(*arm.pattern))) {
                 unsupported(arm.guard->range, "a guard on an or-pattern nested in a payload that binds a name");
                 if (borrows) {
@@ -2897,11 +2905,57 @@ private:
             return true;
         }
         case ast::NodeKind::LiteralPat: {
+            const auto& lit = *static_cast<const ast::LiteralPat&>(p).literal;
+            if (t.kind == Ty::Kind::Str || t.kind == Ty::Kind::String) {
+                branch_unless(str_eq(view_at(at, t), lower_as(lit, Ty::str())), fail);
+                return true;
+            }
             if (t.kind != Ty::Kind::Int && t.kind != Ty::Kind::Bool) {
                 unsupported(p.range, "a literal pattern of this type");
                 return false;
             }
-            const Operand want = lower_as(*static_cast<const ast::LiteralPat&>(p).literal, t);
+            branch_unless(cmp(mir::CmpOp::Eq, load_ptr(at, t), lower_as(lit, t)), fail);
+            return true;
+        }
+        case ast::NodeKind::RangePat: {
+            // `low..high` holds both bounds, `low..<high` not the high one;
+            // each compares as the scrutinee's type does (signed or not).
+            const auto& rp = static_cast<const ast::RangePat&>(p);
+            if (t.kind != Ty::Kind::Int || rp.low == nullptr || rp.high == nullptr) {
+                unsupported(p.range, "a range pattern of this type");
+                return false;
+            }
+            const Operand v = load_ptr(at, t);
+            branch_unless(cmp(mir::CmpOp::Ge, v, lower_as(*rp.low, t)), fail);
+            branch_unless(cmp(rp.inclusive ? mir::CmpOp::Le : mir::CmpOp::Lt, v, lower_as(*rp.high, t)),
+                          fail);
+            return true;
+        }
+        case ast::NodeKind::IdentPat: {
+            // §17.6 a bare name compares against the value it names.
+            const auto* sym = res_.is_value_pattern(&p) ? res_.pattern_symbol(&p) : nullptr;
+            if (sym == nullptr
+                || (t.kind != Ty::Kind::Int && t.kind != Ty::Kind::Bool && t.kind != Ty::Kind::Str
+                    && t.kind != Ty::Kind::String)) {
+                unsupported(p.range, "this name pattern");
+                return false;
+            }
+            const auto it = locals_.find(sym);
+            const Operand want = it != locals_.end() && t.kind == Ty::Kind::String
+                                     ? view_at(Operand::addr_of(it->second), t)
+                                     : lower_name(sym, p.range);
+            if (t.kind == Ty::Kind::Str || t.kind == Ty::Kind::String) {
+                if (want.ty.kind != Ty::Kind::Str) {
+                    unsupported(p.range, "this name pattern");
+                    return false;
+                }
+                branch_unless(str_eq(view_at(at, t), want), fail);
+                return true;
+            }
+            if (want.ty != t) {
+                unsupported(p.range, "this name pattern");
+                return false;
+            }
             branch_unless(cmp(mir::CmpOp::Eq, load_ptr(at, t), want), fail);
             return true;
         }
@@ -3027,7 +3081,10 @@ private:
         switch (p.kind) {
         case ast::NodeKind::WildcardPat:
         case ast::NodeKind::LiteralPat:
+        case ast::NodeKind::RangePat:
             return true;
+        case ast::NodeKind::IdentPat:
+            return res_.is_value_pattern(&p);
         case ast::NodeKind::BindPat:
             return out.emplace(static_cast<const ast::BindPat&>(p).name, std::pair{t, &p}).second;
         case ast::NodeKind::EnumPat: {
@@ -3060,6 +3117,17 @@ private:
         }
     }
 
+    // A view of the Str or String at `at`.
+    Operand view_at(Operand at, Ty t) {
+        const Operand v = load_ptr(at, t);
+        return t.kind == Ty::Kind::String ? rt("__vstr_string_view", Ty::str(), {v}) : v;
+    }
+    Operand str_eq(Operand a, Operand b) {
+        const Temp eq = temp();
+        emit(mir::StrEq{eq, a, b});
+        return Operand::of(eq, Ty::boolean());
+    }
+
     // Continues in a new block when `cond` holds; branches to `fail` when
     // it doesn't.
     void branch_unless(Operand cond, BlockId fail) {
@@ -3069,35 +3137,36 @@ private:
     }
 
     // Whether `p` holds an or-pattern that binds a name.
-    static bool binding_or(const ast::Pattern& p) {
+    bool binding_or(const ast::Pattern& p) const {
         switch (p.kind) {
         case ast::NodeKind::OrPat:
             return binds(p);
         case ast::NodeKind::EnumPat:
             return std::ranges::any_of(static_cast<const ast::EnumPat&>(p).children,
-                                       [](const auto& c) { return binding_or(*c); });
+                                       [&](const auto& c) { return binding_or(*c); });
         case ast::NodeKind::TuplePat:
             return std::ranges::any_of(static_cast<const ast::TuplePat&>(p).elements,
-                                       [](const auto& c) { return binding_or(*c); });
+                                       [&](const auto& c) { return binding_or(*c); });
         default:
             return false;
         }
     }
 
-    static bool binds(const ast::Pattern& p) {
+    bool binds(const ast::Pattern& p) const {
         switch (p.kind) {
         case ast::NodeKind::BindPat:
-        case ast::NodeKind::IdentPat:
             return true;
+        case ast::NodeKind::IdentPat:
+            return !res_.is_value_pattern(&p);
         case ast::NodeKind::EnumPat:
             return std::ranges::any_of(static_cast<const ast::EnumPat&>(p).children,
-                                       [](const auto& c) { return binds(*c); });
+                                       [&](const auto& c) { return binds(*c); });
         case ast::NodeKind::OrPat:
             return std::ranges::any_of(static_cast<const ast::OrPat&>(p).alternatives,
-                                       [](const auto& c) { return binds(*c); });
+                                       [&](const auto& c) { return binds(*c); });
         case ast::NodeKind::TuplePat:
             return std::ranges::any_of(static_cast<const ast::TuplePat&>(p).elements,
-                                       [](const auto& c) { return binds(*c); });
+                                       [&](const auto& c) { return binds(*c); });
         default:
             return false;
         }

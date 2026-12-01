@@ -1,0 +1,13 @@
+// §6 sema doesn't check that a match on an integer is exhaustive (SPEC_GAPS §6), so a value no arm takes reaches the end of the arms: that panics ("no match arm matched") rather than being undefined, as the C++ backend's std::unreachable is. LLVM build only.
+
+func pick(_ n: Int32) -> Int32 {
+    return match n {
+        case 1: 5
+        case 2..4: 6
+    }
+}
+
+func main() using Log, Alloc -> Int32 {
+    println("\(pick(1)) \(pick(3))")
+    return pick(9)
+}

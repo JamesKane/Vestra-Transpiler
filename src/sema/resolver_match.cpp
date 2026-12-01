@@ -698,6 +698,7 @@ void Resolver::check_bare_name_pattern(const ast::IdentPat& ip, TypePtr scrutine
         return;
     }
     resolution_.mark_value_pattern(&ip);
+    resolution_.set_pattern_symbol(&ip, sym);
     TypePtr vt = sym->type;
     if (vt != nullptr && !vt->is_error() && scrutinee != nullptr && !scrutinee->is_error()
         && !TypeArena::assignable(vt, scrutinee)) {
