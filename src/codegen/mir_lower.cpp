@@ -538,6 +538,9 @@ private:
         case ast::NodeKind::WhileStmt:
             lower_while(static_cast<const ast::WhileStmt&>(s));
             break;
+        case ast::NodeKind::ForStmt:
+            lower_for(static_cast<const ast::ForStmt&>(s));
+            break;
         case ast::NodeKind::BreakStmt:
         case ast::NodeKind::ContinueStmt: {
             const bool is_break = s.kind == ast::NodeKind::BreakStmt;
@@ -660,6 +663,67 @@ private:
             return;
         }
         store(slot, r);
+    }
+
+    // §17.4 `for x in lo..<hi` / `for x in lo..hi`: the bounds evaluate once,
+    // left to right, and `x` is an immutable binding of the range's type.
+    // `continue` goes to the step. An inclusive range tests for its last
+    // value before stepping, so `lo..MAX` ends rather than overflowing.
+    void lower_for(const ast::ForStmt& f) {
+        const auto& iter = strip_parens(*f.iter);
+        const auto* range = iter.kind == ast::NodeKind::BinaryExpr
+                                 ? static_cast<const ast::BinaryExpr*>(&iter)
+                                 : nullptr;
+        if (range == nullptr
+            || (range->op != ast::BinaryOp::Range && range->op != ast::BinaryOp::RangeLt)) {
+            unsupported(f.iter->range, "a `for` over anything but a range");
+            return;
+        }
+        if (f.pattern != nullptr && f.pattern->kind != ast::NodeKind::IdentPat
+            && f.pattern->kind != ast::NodeKind::BindPat
+            && f.pattern->kind != ast::NodeKind::WildcardPat) {
+            unsupported(f.pattern->range, "a destructuring `for` binding");
+            return;
+        }
+        const auto t = sema_ty(*range);
+        if (!t || t->kind != Ty::Kind::Int) {
+            unsupported(f.iter->range, "a range of this type");
+            return;
+        }
+        const bool inclusive = range->op == ast::BinaryOp::Range;
+        const Slot k = new_slot(*t);
+        const Slot end = new_slot(*t);
+        store(k, lower_as(*range->lhs, *t));
+        store(end, lower_as(*range->rhs, *t));
+        if (const auto* sym = res_.binding_symbol(&f); sym != nullptr) {
+            locals_[sym] = k;
+        }
+        const BlockId test = new_block();
+        const BlockId body = new_block();
+        const BlockId step = new_block();
+        const BlockId exit = new_block();
+        ensure_open();
+        terminate(mir::Br{test});
+        switch_to(test);
+        terminate(mir::CondBr{cmp(inclusive ? mir::CmpOp::Le : mir::CmpOp::Lt, load(k), load(end)),
+                              body, exit});
+        switch_to(body);
+        loops_.push_back({f.label, step, exit});
+        lower_body(*f.body);
+        loops_.pop_back();
+        terminate(mir::Br{step});
+        switch_to(step);
+        const Operand cur = load(k);
+        if (inclusive) {
+            // The last value has run: stop before stepping past it.
+            const BlockId next = new_block();
+            terminate(mir::CondBr{cmp(mir::CmpOp::Eq, cur, load(end)), exit, next});
+            switch_to(next);
+        }
+        // k < end here, so the step can't overflow.
+        store(k, bin(mir::BinOp::Add, cur, Operand::imm_of(1, *t)));
+        terminate(mir::Br{inclusive ? body : test});
+        switch_to(exit);
     }
 
     void lower_while(const ast::WhileStmt& w) {

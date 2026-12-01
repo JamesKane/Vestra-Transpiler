@@ -5835,7 +5835,9 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
             "ll_int128|debug|vestra panic: integer overflow in /"
             "ll_int128|release|340282366920938463463374607431768211455"
             "ll_labels|debug|exit 13"
-            "ll_labels|release|exit 13")
+            "ll_labels|release|exit 13"
+            "ll_for|debug|079"
+            "ll_for|release|079")
         string(REPLACE "|" ";" parts "${spec}")
         list(GET parts 0 prog)
         list(GET parts 1 profile)
@@ -5845,6 +5847,14 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
             COMMAND sh ${e2e_llvm_src}/run_diff.sh $<TARGET_FILE:vestra> ${CMAKE_CXX_COMPILER}
                     ${e2e_llvm_src}/${prog}.vst ${e2e_llvm_dir}/${prog}_${profile} ${profile}
                     "${expect}")
+    endforeach()
+
+    # An inclusive range to its type's maximum ends (the C++ backend's loop
+    # doesn't, so this one runs the LLVM build alone): exit status 16.
+    foreach(opt O0 O2)
+        add_test(
+            NAME    e2e_llvm_ll_for_max_${opt}
+            COMMAND sh -c "rm -rf ${e2e_llvm_dir}/for_max_${opt} && $<TARGET_FILE:vestra> build --backend=llvm ${e2e_llvm_src}/ll_for_max.vst -o ${e2e_llvm_dir}/for_max_${opt} >/dev/null && ${CMAKE_CXX_COMPILER} -Wno-override-module -${opt} -x ir ${e2e_llvm_dir}/for_max_${opt}/ll_for_max.ll -o ${e2e_llvm_dir}/for_max_${opt}/app && ${e2e_llvm_dir}/for_max_${opt}/app; test $? -eq 16")
     endforeach()
 
     # IR snapshots for the lowering rules the spec pins.

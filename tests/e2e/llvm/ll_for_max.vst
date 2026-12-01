@@ -1,0 +1,15 @@
+// §17.4 an inclusive range that ends at its type's maximum runs that last value and stops: the LLVM backend tests for it before stepping, so nothing overflows. (The C++ backend's `++x` loop doesn't end here; see SPEC_GAPS.)
+
+@extern("C") func putchar(_ c: Int32) -> Int32
+
+func main() using Extern -> Int32 {
+    let lo: UInt8 = 250
+    let hi: UInt8 = 255
+    var n: Int32 = 0
+    for b in lo..hi { n += 1 }
+    let top: Int8 = 127
+    for c in top..top { n += 10 }
+    putchar(48 + n)
+    putchar(10)
+    return n
+}

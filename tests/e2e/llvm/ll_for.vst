@@ -1,0 +1,65 @@
+// §17.4 `for x in lo..<hi` and `for x in lo..hi` evaluate their bounds once, left to right, and run x over the range; `continue` steps to the next value and labels name the loop, in both backends.
+
+@extern("C") func putchar(_ c: Int32) -> Int32
+
+func digit(_ n: Int32) using Extern { putchar(48 + n % 10) }
+
+// Prints its tag, so the order the bounds evaluate in is visible.
+func tag(_ n: Int32) using Extern -> Int32 {
+    putchar(60)
+    digit(n)
+    putchar(62)
+    return n
+}
+
+func main() using Extern -> Int32 {
+    let zero: Int32 = 0
+    let three: Int32 = 3
+    let four: Int32 = 4
+    let five: Int32 = 5
+    let six: Int32 = 6
+    for i in zero..<five { digit(i) }
+    putchar(32)
+    for i in three..six { digit(i) }
+    putchar(32)
+    for i in four..<four { digit(i) }
+    for i in five..four { digit(i) }
+    putchar(10)
+
+    for i in tag(1)..<tag(4) { digit(i) }
+    putchar(10)
+
+    var sum: Int64 = 0
+    let one: Int64 = 1
+    let hundred: Int64 = 100
+    for v in one..hundred {
+        if v % 7 == 0 { continue }
+        if v > 50 { break }
+        sum += v
+    }
+    digit(Int32(sum / 100))
+    digit(Int32(sum / 10 % 10))
+    digit(Int32(sum % 10))
+    putchar(10)
+
+    var hits: Int32 = 0
+    rows: for r in zero..<six {
+        cols: for c in zero..<six {
+            if c > r { continue rows }
+            if r * c == 12 { break rows }
+            hits += 1
+        }
+    }
+    digit(hits / 10)
+    digit(hits)
+    putchar(10)
+
+    let lo: UInt8 = 250
+    let hi: UInt8 = 254
+    var count: Int32 = 0
+    for b in lo..hi { count += Int32(b) - 249 }
+    digit(count / 10)
+    digit(count)
+    putchar(10)
+    return 0
+}
