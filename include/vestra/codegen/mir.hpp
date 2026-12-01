@@ -140,7 +140,18 @@ struct Print {
     bool newline = false;
     bool to_stderr = false;
 };
-using Inst = std::variant<Load, Store, Bin, Overflow, Cmp, Call, Cast, FNeg, Print>;
+// An integer printed in decimal, as std::format's `{}` prints it; to stdout
+// or stderr like Print.
+struct PrintInt {
+    Operand value;
+    bool to_stderr = false;
+};
+// Whether two string views hold the same bytes.
+struct StrEq {
+    Temp dst = 0;
+    Operand a, b;
+};
+using Inst = std::variant<Load, Store, Bin, Overflow, Cmp, Call, Cast, FNeg, Print, PrintInt, StrEq>;
 
 struct Br {
     BlockId target = 0;

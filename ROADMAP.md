@@ -78,11 +78,12 @@ through the mid-level IR (`include/vestra/codegen/mir.hpp`,
 It covers part of step 3.1: integer (to 128 bits), float and Bool scalars, locals, `if` (also as
 a value), `while` / `repeat`, `for` over a range, `break` / `continue` (labeled too), calls, `const` values,
 numeric conversions (float to integer checked), `StrConst` / `Str` literals and values,
-`print` / `println` / `eprint` / `eprintln` and `panic(msg)`, `@extern("C")` declarations, and §4 checked arithmetic
+`==` on them, `print` / `println` / `eprint` / `eprintln` (of an interpolation
+too, printed piece by piece) and `panic(msg)`, `@extern("C")` declarations, and §4 checked arithmetic
 (overflow, division, shifts) in both profiles. Anything else, and any build with
 imports or `--no-libc`, is reported as not lowered yet. Next in 3.1:
-string interpolation and `String` (they need the allocator), `==` on
-strings, 128-bit constants past the Int64 range, `for` over a `Vec` or an
+an interpolation as a value, and `String` (they need the allocator), a
+float splice (printf can't match std::format's shortest form), 128-bit constants past the Int64 range, `for` over a `Vec` or an
 iterator, and the hosted runtime's entry (`args()`) and `@panic_handler`.
 `print` goes through `printf("%.*s")`, so a NUL inside a string ends its
 output there; the C++ backend prints the whole view. Tests:

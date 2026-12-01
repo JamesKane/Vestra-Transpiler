@@ -5839,7 +5839,9 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
             "ll_for|debug|079"
             "ll_for|release|079"
             "ll_strings|debug|vestra panic: check: → negative"
-            "ll_strings|release|vestra panic: check: → negative")
+            "ll_strings|release|vestra panic: check: → negative"
+            "ll_interp|debug|vestra panic: splice panicked"
+            "ll_interp|release|vestra panic: splice panicked")
         string(REPLACE "|" ";" parts "${spec}")
         list(GET parts 0 prog)
         list(GET parts 1 profile)

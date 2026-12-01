@@ -1021,6 +1021,16 @@ private:
         case Op::Gt:
         case Op::Ge: {
             const auto t = operand_ty(b);
+            if (t && t->kind == Ty::Kind::Str && (b.op == Op::Eq || b.op == Op::Ne)) {
+                // §18 string views compare by their bytes.
+                const Operand l = lower_as(*b.lhs, *t);
+                const Operand r = lower_as(*b.rhs, *t);
+                const Temp eq = temp();
+                emit(mir::StrEq{eq, l, r});
+                const Operand v = Operand::of(eq, Ty::boolean());
+                return b.op == Op::Eq ? v
+                                      : bin(mir::BinOp::Xor, v, Operand::imm_of(1, Ty::boolean()));
+            }
             if (!t || t->is_void() || t->kind == Ty::Kind::Str) {
                 return unsupported(b.range, "a comparison of this type");
             }
@@ -1296,6 +1306,11 @@ private:
         p.to_stderr = to_stderr;
         if (c.args.empty() && newline) {
             p.text = string_operand("");
+        } else if (c.args.size() == 1 && c.args[0].label.empty()
+                   && strip_parens(*c.args[0].value).kind == ast::NodeKind::InterpStringExpr) {
+            print_interp(static_cast<const ast::InterpStringExpr&>(strip_parens(*c.args[0].value)),
+                         newline, to_stderr);
+            return Operand::imm_of(0, Ty::void_());
         } else if (c.args.size() == 1 && c.args[0].label.empty()) {
             const auto t = sema_ty(*c.args[0].value);
             if (!t || t->kind != Ty::Kind::Str) {
@@ -1307,6 +1322,65 @@ private:
         }
         emit(p);
         return Operand::imm_of(0, Ty::void_());
+    }
+
+    // §18 a printed interpolation, piece by piece, with no String built:
+    // every splice is evaluated first, left to right (as std::format's
+    // arguments are, before anything prints), then the pieces print. An
+    // integer prints in decimal, a Bool as `true` / `false`, a string view
+    // as its bytes. A float splice is reported: printf can't reproduce
+    // std::format's shortest round-trip form.
+    void print_interp(const ast::InterpStringExpr& s, bool newline, bool to_stderr) {
+        std::vector<std::optional<Operand>> values;
+        for (const auto& seg : s.segments) {
+            if (seg.expr == nullptr) {
+                values.emplace_back();
+                continue;
+            }
+            const auto t = sema_ty(*seg.expr);
+            const bool ok = t && (t->kind == Ty::Kind::Str || t->kind == Ty::Kind::Bool
+                                  || (t->kind == Ty::Kind::Int && t->bits <= 64));
+            if (!ok) {
+                unsupported(seg.expr->range, "interpolating a value of this type");
+                return;
+            }
+            values.emplace_back(lower_as(*seg.expr, *t));
+        }
+        for (std::size_t i = 0; i < s.segments.size(); ++i) {
+            const auto& seg = s.segments[i];
+            if (seg.expr == nullptr) {
+                const auto bytes = ast::decode_escapes(seg.literal);
+                if (!bytes) {
+                    unsupported(s.range, "this string literal's escapes");
+                    return;
+                }
+                if (!bytes->empty()) {
+                    emit(mir::Print{string_operand(*bytes), false, to_stderr});
+                }
+                continue;
+            }
+            const Operand v = *values[i];
+            if (v.ty.kind == Ty::Kind::Str) {
+                emit(mir::Print{v, false, to_stderr});
+            } else if (v.ty.kind == Ty::Kind::Int) {
+                emit(mir::PrintInt{v, to_stderr});
+            } else {
+                const BlockId yes = new_block();
+                const BlockId no = new_block();
+                const BlockId join = new_block();
+                terminate(mir::CondBr{v, yes, no});
+                switch_to(yes);
+                emit(mir::Print{string_operand("true"), false, to_stderr});
+                terminate(mir::Br{join});
+                switch_to(no);
+                emit(mir::Print{string_operand("false"), false, to_stderr});
+                terminate(mir::Br{join});
+                switch_to(join);
+            }
+        }
+        if (newline) {
+            emit(mir::Print{string_operand(""), true, to_stderr});
+        }
     }
 
     Operand lower_call(const ast::CallExpr& c) {

@@ -266,6 +266,15 @@ public:
         if (uses_print_[1]) {
             os_ << "\n@.vstr.fmt.1 = private unnamed_addr constant [6 x i8] c\"%.*s\\0A\\00\"\n";
         }
+        if (uses_int_fmt_[0]) {
+            os_ << "\n@.vstr.fmt.2 = private unnamed_addr constant [5 x i8] c\"%lld\\00\"\n";
+        }
+        if (uses_int_fmt_[1]) {
+            os_ << "\n@.vstr.fmt.3 = private unnamed_addr constant [5 x i8] c\"%llu\\00\"\n";
+        }
+        if (uses_memcmp_ && !symbols_.contains("memcmp")) {
+            os_ << "\ndeclare i32 @memcmp(ptr, ptr, i64)\n";
+        }
         if (uses_printf_ && !symbols_.contains("printf")) {
             os_ << "\ndeclare i32 @printf(ptr, ...)\n";
         }
@@ -288,6 +297,8 @@ private:
     bool uses_dprintf_ = false;
     int prints_ = 0;  // names each print's locals
     bool uses_panic_str_ = false;
+    bool uses_int_fmt_[2] = {false, false};  // `%lld`, `%llu`
+    bool uses_memcmp_ = false;
 
     std::string panic_text(std::size_t i) const {
         return std::format("vestra panic: {}\n", m_.panic_messages[i]);
@@ -405,6 +416,46 @@ private:
                                "%pr{}.n, ptr %pr{}.p)\n",
                                n, fmt, n, n);
         }
+    }
+    void print(const mir::Function&, const mir::PrintInt& i) {
+        const int n = prints_++;
+        const Ty t = i.value.ty;
+        const int fmt = t.is_signed ? 0 : 1;
+        uses_int_fmt_[fmt] = true;
+        std::string v = operand(i.value);
+        if (t.bits < 64) {
+            os_ << std::format("  %pr{}.w = {} {} to i64\n", n, t.is_signed ? "sext" : "zext",
+                               typed(i.value));
+            v = std::format("%pr{}.w", n);
+        }
+        if (i.to_stderr) {
+            uses_dprintf_ = true;
+            os_ << std::format("  %pr{}.r = call i32 (i32, ptr, ...) @dprintf(i32 2, ptr "
+                               "@.vstr.fmt.{}, i64 {})\n",
+                               n, fmt + 2, v);
+        } else {
+            uses_printf_ = true;
+            os_ << std::format("  %pr{}.r = call i32 (ptr, ...) @printf(ptr @.vstr.fmt.{}, i64 {})\n",
+                               n, fmt + 2, v);
+        }
+    }
+    // Equal lengths and equal bytes. A length mismatch compares 0 bytes, so
+    // memcmp never reads past the shorter view.
+    void print(const mir::Function&, const mir::StrEq& i) {
+        uses_memcmp_ = true;
+        const auto a = operand(i.a);
+        const auto b = operand(i.b);
+        const auto t = i.dst;
+        os_ << std::format("  %t{}.ap = extractvalue {{ ptr, i64 }} {}, 0\n", t, a);
+        os_ << std::format("  %t{}.an = extractvalue {{ ptr, i64 }} {}, 1\n", t, a);
+        os_ << std::format("  %t{}.bp = extractvalue {{ ptr, i64 }} {}, 0\n", t, b);
+        os_ << std::format("  %t{}.bn = extractvalue {{ ptr, i64 }} {}, 1\n", t, b);
+        os_ << std::format("  %t{}.len = icmp eq i64 %t{}.an, %t{}.bn\n", t, t, t);
+        os_ << std::format("  %t{}.n = select i1 %t{}.len, i64 %t{}.an, i64 0\n", t, t, t);
+        os_ << std::format("  %t{}.c = call i32 @memcmp(ptr %t{}.ap, ptr %t{}.bp, i64 %t{}.n)\n", t, t,
+                           t, t);
+        os_ << std::format("  %t{}.z = icmp eq i32 %t{}.c, 0\n", t, t);
+        os_ << std::format("  %t{} = and i1 %t{}.len, %t{}.z\n", t, t, t);
     }
     void print(const mir::Function&, const mir::FNeg& i) {
         os_ << std::format("  %t{} = fneg {}\n", i.dst, typed(i.a));

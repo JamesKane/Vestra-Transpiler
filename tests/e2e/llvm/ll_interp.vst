@@ -1,0 +1,31 @@
+// §18 a printed interpolation formats integers in decimal, Bools as true / false and string views as their bytes, evaluating every splice (left to right) before anything prints; string views compare by their bytes. Both backends.
+
+func noisy(_ n: Int32) using Log, Alloc -> Int32 {
+    print("[eval \(n)]")
+    return n
+}
+
+func boom(_ n: Int32) -> Int32 {
+    if n > 2 { panic("splice panicked") }
+    return n
+}
+
+func same(_ a: StrConst, _ b: StrConst) -> Bool { return a == b }
+
+func main() using Log, Alloc -> Int32 {
+    let i8: Int8 = -128
+    let u8: UInt8 = 255
+    let i16: Int16 = -32768
+    let u32: UInt32 = 4294967295
+    let i64: Int64 = -9223372036854775807 - 1
+    let u64: UInt64 = 18446744073709551615
+    let name: StrConst = "vestra"
+    println("ints: \(i8) \(u8) \(i16) \(u32) \(i64) \(u64)")
+    println("bool: \(i8 < 0) \(u8 == 0), str: '\(name)' {braces} 100% \\n")
+    println("order: \(noisy(1)) + \(noisy(2)) = \(noisy(1) + noisy(2))")
+    eprintln("stderr: \(u8) \(name)")
+    println("eq: \(same("abc", "abc")) \(same("abc", "abd")) \(same("ab", "abc")) \(same("", ""))")
+    if name != "vestr" { println("ne: prefix differs") }
+    println("after: \(boom(1)) \(boom(3))")
+    return 0
+}
