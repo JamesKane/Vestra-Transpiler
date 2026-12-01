@@ -1,11 +1,21 @@
-// §6 an enum payload that owns heap memory (a String) needs drop and copy glue the LLVM backend doesn't emit yet: reported, not lowered without its drop.
+// §6 an enum payload that owns heap memory (a String, or a struct with a String field) needs drop and copy glue the LLVM backend doesn't emit yet: reported, not lowered without its drop.
 
 enum Msg {
     case text(String)
     case quit
 }
 
+struct Tag {
+    var label: String
+}
+
+enum Note {
+    case tagged(Tag)
+    case blank
+}
+
 func main() using Alloc -> Int32 {
     let m = Msg.text("hi")
+    let n = Note.tagged(Tag(label: "x"))
     return 0
 }

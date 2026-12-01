@@ -373,28 +373,7 @@ private:
             }
         }
         report_cycles();
-        // A type with a part that failed fails too.
-        auto bad_part = [&](Ty t) {
-            return (t.kind == Ty::Kind::Struct && struct_bad_[t.elem])
-                   || (t.kind == Ty::Kind::Enum && enum_bad_[t.elem]);
-        };
-        for (bool changed = true; changed;) {
-            changed = false;
-            for (std::size_t i = 0; i < mod_.structs.size(); ++i) {
-                const bool bad =
-                    struct_bad_[i] || std::ranges::any_of(mod_.structs[i].fields, bad_part);
-                changed = changed || bad != struct_bad_[i];
-                struct_bad_[i] = bad;
-            }
-            for (std::size_t i = 0; i < mod_.enums.size(); ++i) {
-                bool bad = enum_bad_[i];
-                for (const auto& c : mod_.enums[i].cases) {
-                    bad = bad || std::ranges::any_of(c, bad_part);
-                }
-                changed = changed || bad != enum_bad_[i];
-                enum_bad_[i] = bad;
-            }
-        }
+        propagate_bad();
         struct_owns_.assign(mod_.structs.size(), false);
         for (bool changed = true; changed;) {
             changed = false;
@@ -415,15 +394,22 @@ private:
                 }
             }
         }
-        for (auto& edef : mod_.enums) {
-            for (auto& c : edef.cases) {
+        // An enum payload that owns memory (a struct with a String field)
+        // needs glue enums don't have yet: reported, with what holds it.
+        for (std::size_t i = 0; i < mod_.enums.size(); ++i) {
+            for (auto& c : mod_.enums[i].cases) {
                 for (auto& t : c) {
                     if (t.kind == Ty::Kind::Struct) {
                         t = struct_ty(t.elem);
                     }
+                    if (t.is_owned() && !enum_bad_[i]) {
+                        unsupported(enum_decls_[i]->range, "an enum payload of this type");
+                        enum_bad_[i] = true;
+                    }
                 }
             }
         }
+        propagate_bad();
         for (const auto& d : unit_.decls) {
             if (res_.is_gated_out(d.get())) {
                 continue;
@@ -497,6 +483,31 @@ private:
             cases.push_back(std::move(payload));
         }
         return true;
+    }
+
+    // A struct or enum with a part that failed fails too.
+    void propagate_bad() {
+        auto bad_part = [&](Ty t) {
+            return (t.kind == Ty::Kind::Struct && struct_bad_[t.elem])
+                   || (t.kind == Ty::Kind::Enum && enum_bad_[t.elem]);
+        };
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (std::size_t i = 0; i < mod_.structs.size(); ++i) {
+                const bool bad =
+                    struct_bad_[i] || std::ranges::any_of(mod_.structs[i].fields, bad_part);
+                changed = changed || bad != struct_bad_[i];
+                struct_bad_[i] = bad;
+            }
+            for (std::size_t i = 0; i < mod_.enums.size(); ++i) {
+                bool bad = enum_bad_[i];
+                for (const auto& c : mod_.enums[i].cases) {
+                    bad = bad || std::ranges::any_of(c, bad_part);
+                }
+                changed = changed || bad != enum_bad_[i];
+                enum_bad_[i] = bad;
+            }
+        }
     }
 
     // A struct or enum that holds itself by value (directly or through
@@ -636,7 +647,7 @@ private:
             return;
         }
         fn.result = *r;
-        // A string view or a struct has no C ABI form yet (an LLVM
+        // A string view, a struct or an enum has no C ABI form yet (an LLVM
         // aggregate isn't laid out as C passes one).
         auto no_c_form = [](Ty t) {
             return t.kind == Ty::Kind::Str || t.is_owned() || t.kind == Ty::Kind::Struct
@@ -644,7 +655,7 @@ private:
         };
         if ((find_attr(f, "extern") != nullptr || find_attr(f, "symbol") != nullptr)
             && (no_c_form(fn.result) || std::ranges::any_of(fn.params, no_c_form))) {
-            unsupported(f.range, "a string or a struct across the C ABI");
+            unsupported(f.range, "a string, a struct or an enum across the C ABI");
             return;
         }
 
@@ -1217,8 +1228,10 @@ private:
         }
         case ast::NodeKind::ExprStmt: {
             // An owned value nothing takes is dropped with the statement.
-            const Operand v = lower_expr(*static_cast<const ast::ExprStmt&>(s).expr, std::nullopt);
-            if (v.ty.is_owned() && !terminated()) {
+            const auto& ex = *static_cast<const ast::ExprStmt&>(s).expr;
+            const Operand v = lower_expr(ex, std::nullopt);
+            // A place read here is still its owner's.
+            if (v.ty.is_owned() && !terminated() && !is_place(ex)) {
                 (void)materialize(v);
             }
             break;
@@ -2410,7 +2423,8 @@ private:
                                     && res_.symbol_of(m.base.get()) == nullptr
                                 ? std::nullopt
                                 : sema_ty(*m.base);
-            if (bt && bt->is_owned() && m.member == "len" && c.args.empty()
+            if (bt && (bt->kind == Ty::Kind::String || bt->kind == Ty::Kind::Vec)
+                && m.member == "len" && c.args.empty()
                 && !m.is_optional_chain) {
                 return rt(bt->kind == Ty::Kind::String ? "__vstr_string_len" : "__vstr_vec_len",
                           Ty::integer(64, true), {lower_borrow(*m.base)});

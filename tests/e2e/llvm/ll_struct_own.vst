@@ -31,6 +31,11 @@ struct Item {
     sink func into_name() -> String {
         return self.name
     }
+
+    // A method named like the String and Vec builtin is the struct's own.
+    func len() -> Int64 {
+        return self.tags.len() + 100
+    }
 }
 
 func make(_ n: Str) using Alloc -> Item {
@@ -66,6 +71,11 @@ func main() using Log, Alloc -> Int32 {
     var tags = copy a.tags
     tags.push("extra")
     println("\(n) \(t.label) \(tags.len()) \(a.tags.len())")
+
+    // A place read as a statement is still its owner's.
+    a.name
+    tags
+    println("\(a.len())")
 
     // Fields of a made struct, read through a temporary.
     println("\(make("tmp").name) \(make("tmp2").first_tag()) \(make("w").tag.weight)")

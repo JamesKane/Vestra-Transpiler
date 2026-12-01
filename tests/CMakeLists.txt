@@ -5919,7 +5919,7 @@ foreach(spec
         "ll_vec_iter|changing a Vec while a .for. iterates it"
         "ll_vec_eq|a comparison of this type"
         "ll_struct_field|a struct field of this type"
-        "ll_struct_c_abi|a string or a struct across the C ABI"
+        "ll_struct_c_abi|a string, a struct or an enum across the C ABI"
         "ll_struct_repr|the attribute @repr on a struct"
         "ll_struct_deinit|a .deinit."
         "ll_struct_vec|a binding of type Vec.P."
