@@ -59,6 +59,14 @@ func first(_ m: Msg) using Alloc -> String {
     }
 }
 
+// A binding of a made scrutinee returned: copied before the temporary drops.
+func grab(_ s: Str) using Alloc -> String {
+    match make(s) {
+        case .text(let t): { return t }
+        default: { return "?" }
+    }
+}
+
 func unwrap(_ w: Wrapped) using Alloc -> String {
     match w {
         case .env(let e): { return "env \(e.id) \(e.msg.describe())" }
@@ -93,6 +101,7 @@ func main() using Log, Alloc -> Int32 {
         case .text(let s): { println("bound \(s)") }
         default: { }
     }
+    println(grab("grabbed"))
 
     // A binding used by value is a copy; the scrutinee keeps its own.
     let kept = match a {

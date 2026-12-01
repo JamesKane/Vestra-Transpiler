@@ -15,7 +15,8 @@ rm -rf "$work" && mkdir -p "$work" || exit 1
 # Not comparable to the C++ backend: its `func main() -> Unit` is `void
 # main`, its inclusive range to a type's maximum never ends, and it
 # evaluates a struct's constructor arguments in field order, and its
-# statement-form match skips an enum pattern's sub-patterns.
+# statement-form match skips an enum pattern's sub-patterns, and its match
+# binding moves an owned payload out of the scrutinee.
 skip="tests/e2e/llvm/snap_unit_main.vst tests/e2e/llvm/ll_for_max.vst tests/e2e/llvm/ll_struct_order.vst tests/e2e/llvm/ll_enum_nested.vst tests/e2e/llvm/ll_enum_move.vst"
 accepted=0
 bad=0
