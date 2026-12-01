@@ -17,11 +17,13 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <deque>
 #include <format>
 #include <limits>
 #include <map>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -254,6 +256,7 @@ public:
         for (const auto& [decl, index] : bodies_) {
             define(*decl, index);
         }
+        define_glue();
         if (failed_) {
             return std::nullopt;
         }
@@ -379,8 +382,7 @@ private:
                 enum_bad_[enum_index_.at(&ed)] = !lay_out_enum(ed);
             }
         }
-        report_cycles(false);
-        report_cycles(true);
+        report_cycles();
         propagate_bad();
         // Ownership, through structs and enums that hold each other.
         struct_owns_.assign(mod_.structs.size(), false);
@@ -526,17 +528,13 @@ private:
 
     // A struct or enum that holds itself by value (directly or through
     // others) has no size; sema accepts it, so it is reported here. One
-    // that holds itself through a Vec (`kids: Vec[Node]`) has a size, but
-    // its drop and copy glue, written out inline, would never end: also
-    // reported (`through_vec`), until glue becomes functions.
-    void report_cycles(bool through_vec) {
+    // that holds itself through a Vec (`kids: Vec[Node]`) is fine: its glue
+    // functions call themselves.
+    void report_cycles() {
         const std::size_t ns = mod_.structs.size();
         const std::size_t n = ns + mod_.enums.size();
         std::vector<std::vector<std::size_t>> edges(n);
         auto add = [&](std::size_t from, Ty t) {
-            if (through_vec && t.kind == Ty::Kind::Vec) {
-                t = mod_.types[t.elem];
-            }
             if (t.kind == Ty::Kind::Struct) {
                 edges[from].push_back(t.elem);
             } else if (t.kind == Ty::Kind::Enum) {
@@ -568,12 +566,10 @@ private:
                     work.insert(work.end(), edges[v].begin(), edges[v].end());
                 }
             }
-            const bool bad = start < ns ? struct_bad_[start] : enum_bad_[start - ns];
-            if (!cyclic || (through_vec && bad)) {
+            if (!cyclic) {
                 continue;
             }
-            const char* what =
-                through_vec ? "a type that holds itself through a Vec" : "a type that holds itself by value";
+            const char* what = "a type that holds itself by value";
             if (start < ns) {
                 for (const auto& [d, i] : struct_index_) {
                     if (i == start) {
@@ -882,23 +878,11 @@ private:
 
     void drop_slot(Slot s) { drop_at(Operand::addr_of(s), fn_->slots[s]); }
 
-    // Drops the owned value at `at` and leaves it empty.
+    // Drops the owned value at `at` and leaves it empty. A struct or enum
+    // drops through its glue function.
     void drop_at(Operand at, Ty t) {
-        if (t.kind == Ty::Kind::Struct) {
-            // §6 field by field, in declaration order.
-            const auto& fields = mod_.structs[t.elem].fields;
-            for (std::uint32_t i = 0; i < fields.size(); ++i) {
-                if (fields[i].is_owned()) {
-                    drop_at(field_addr(at, {t.elem, i}), fields[i]);
-                }
-            }
-            return;
-        }
-        if (t.kind == Ty::Kind::Enum) {
-            // §6 the payload of the case it holds.
-            for_each_owned_case(at, t, [&](std::uint32_t which, std::uint32_t i, Ty pt) {
-                drop_at(payload_addr(at, t, which, i), pt);
-            });
+        if (t.kind == Ty::Kind::Struct || t.kind == Ty::Kind::Enum) {
+            emit(mir::Call{std::nullopt, glue(t, false), {at}});
             return;
         }
         if (t.kind == Ty::Kind::Vec && mod_.types[t.elem].is_owned()
@@ -914,33 +898,15 @@ private:
         emit(mir::RtCall{std::nullopt, Ty::void_(), fn, {at}});
     }
 
-    // A fresh owned copy of the (borrowed) owned value `v`.
+    // A fresh owned copy of the (borrowed) owned value `v`. A struct or
+    // enum copies through its glue function, which reads it in place.
     Operand copy_of(Operand v) {
-        if (v.ty.kind == Ty::Kind::Struct) {
-            // The fields' bits, then a copy of each owned field over them.
+        if (v.ty.kind == Ty::Kind::Struct || v.ty.kind == Ty::Kind::Enum) {
             const Slot s = new_slot(v.ty);
             store(s, v);
-            const auto& fields = mod_.structs[v.ty.elem].fields;
-            for (std::uint32_t i = 0; i < fields.size(); ++i) {
-                if (fields[i].is_owned()) {
-                    const Operand at = field_addr(Operand::addr_of(s), {v.ty.elem, i});
-                    const Operand own = copy_of(load_ptr(at, fields[i]));
-                    emit(mir::StorePtr{at, own});
-                }
-            }
-            return load(s);
-        }
-        if (v.ty.kind == Ty::Kind::Enum) {
-            // The tag and payloads' bits, then a copy of the held case's
-            // owned payloads over them.
-            const Slot s = new_slot(v.ty);
-            store(s, v);
-            const Operand base = Operand::addr_of(s);
-            for_each_owned_case(base, v.ty, [&](std::uint32_t which, std::uint32_t i, Ty pt) {
-                const Operand at = payload_addr(base, v.ty, which, i);
-                emit(mir::StorePtr{at, copy_of(load_ptr(at, pt))});
-            });
-            return load(s);
+            const Temp d = temp();
+            emit(mir::Call{d, glue(v.ty, true), {Operand::addr_of(s)}});
+            return Operand::of(d, v.ty);
         }
         if (v.ty.kind == Ty::Kind::String) {
             return rt("__vstr_string_copy", v.ty, {v});
@@ -989,6 +955,86 @@ private:
         }
         terminate(mir::Br{join});
         switch_to(join);
+    }
+
+    // §6 a struct's or enum's drop and copy glue, as functions so a type
+    // that holds itself through a Vec calls itself rather than unrolling:
+    // `__vstr.drop.sN(ptr)` drops the value there (field by field in
+    // declaration order, or the held case's payload) and
+    // `__vstr.copy.sN(ptr) -> T` returns a copy (the bits, then a copy of
+    // each owned part over them). Made when first used, defined after the
+    // unit's functions; Module::functions gets them at the end.
+    std::map<std::tuple<bool, Ty::Kind, std::uint32_t>, std::uint32_t> glue_index_;
+    std::deque<mir::Function> glue_fns_;
+    std::vector<std::pair<Ty, bool>> glue_todo_;
+    std::uint32_t glue(Ty t, bool copy) {
+        const auto key = std::tuple{copy, t.kind, t.elem};
+        if (const auto it = glue_index_.find(key); it != glue_index_.end()) {
+            return it->second;
+        }
+        const auto index = static_cast<std::uint32_t>(mod_.functions.size() + glue_fns_.size());
+        mir::Function f;
+        f.symbol = std::format("__vstr.{}.{}{}", copy ? "copy" : "drop",
+                               t.kind == Ty::Kind::Struct ? "s" : "e", t.elem);
+        f.params = {Ty::ptr()};
+        f.result = copy ? t : Ty::void_();
+        glue_fns_.push_back(std::move(f));
+        glue_todo_.emplace_back(t, copy);
+        glue_index_.emplace(key, index);
+        return index;
+    }
+
+    void define_glue() {
+        for (std::size_t k = 0; k < glue_todo_.size(); ++k) {
+            const auto [t, copy] = glue_todo_[k];
+            fn_ = &glue_fns_[k];
+            locals_.clear();
+            scopes_.assign(1, {});
+            temp_frames_.assign(1, {});
+            has_self_ = false;
+            cur_ = new_block();
+            fn_->slots.push_back(Ty::ptr());
+            const Operand at = load(0);
+            if (copy) {
+                const Slot s = new_slot(t);
+                store(s, load_ptr(at, t));
+                const Operand base = Operand::addr_of(s);
+                auto copy_over = [&](Operand part, Ty pt) {
+                    emit(mir::StorePtr{part, copy_of(load_ptr(part, pt))});
+                };
+                if (t.kind == Ty::Kind::Struct) {
+                    const auto& fields = mod_.structs[t.elem].fields;
+                    for (std::uint32_t i = 0; i < fields.size(); ++i) {
+                        if (fields[i].is_owned()) {
+                            copy_over(field_addr(base, {t.elem, i}), fields[i]);
+                        }
+                    }
+                } else {
+                    for_each_owned_case(base, t, [&](std::uint32_t which, std::uint32_t i, Ty pt) {
+                        copy_over(payload_addr(base, t, which, i), pt);
+                    });
+                }
+                terminate(mir::Ret{load(s)});
+            } else {
+                if (t.kind == Ty::Kind::Struct) {
+                    const auto& fields = mod_.structs[t.elem].fields;
+                    for (std::uint32_t i = 0; i < fields.size(); ++i) {
+                        if (fields[i].is_owned()) {
+                            drop_at(field_addr(at, {t.elem, i}), fields[i]);
+                        }
+                    }
+                } else {
+                    for_each_owned_case(at, t, [&](std::uint32_t which, std::uint32_t i, Ty pt) {
+                        drop_at(payload_addr(at, t, which, i), pt);
+                    });
+                }
+                terminate(mir::Ret{});
+            }
+            fn_ = nullptr;
+        }
+        for (auto& f : glue_fns_) {
+            mod_.functions.push_back(std::move(f));
+        }
     }
 
     // Calls `f(address)` for each element of the Vec value `vec`, in order.

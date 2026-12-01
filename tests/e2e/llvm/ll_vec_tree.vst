@@ -1,0 +1,79 @@
+// §6, §18 a type may hold itself through a Vec (a tree's `kids: Vec[Node]`, an enum's payload, two types through each other): its drop and copy glue recurse through the elements, so a deep copy is independent of its source and dropping the root frees the whole tree. Both backends; run_diff.sh's checked build catches a leak or a double free.
+
+struct Node {
+    var label: String
+    var kids: Vec[Node]
+}
+
+enum Tree {
+    case leaf(Int32)
+    case branch(String, Vec[Tree])
+}
+
+struct Forest {
+    var groves: Vec[Grove]
+}
+
+struct Grove {
+    var name: String
+    var forest: Forest
+}
+
+func node(_ l: Str) using Alloc -> Node {
+    return Node(label: l, kids: Vec.new())
+}
+
+func count(_ n: Node) -> Int64 {
+    var total: Int64 = 1
+    for k in n.kids {
+        total += count(k)
+    }
+    return total
+}
+
+func sum(_ t: Tree) -> Int32 {
+    match t {
+        case .leaf(let v): { return v }
+        case .branch(_, let kids): {
+            var s: Int32 = 0
+            for k in kids {
+                s += sum(k)
+            }
+            return s
+        }
+    }
+}
+
+func main() using Log, Alloc -> Int32 {
+    var root = node("root")
+    var a = node("a")
+    a.kids.push(node("a1"))
+    a.kids.push(node("a2"))
+    root.kids.push(a)
+    root.kids.push(node("b"))
+    root.kids[1].kids.push(node("b1"))
+    let snapshot = copy root
+    root.kids[0].kids[0].label = "changed"
+    root.kids[0].kids.push(node("a3"))
+    println("\(count(root)) \(count(snapshot)) \(root.kids[0].kids[0].label) \(snapshot.kids[0].kids[0].label)")
+
+    var leaves: Vec[Tree] = Vec.new()
+    leaves.push(.leaf(1))
+    leaves.push(.leaf(2))
+    var inner: Vec[Tree] = Vec.new()
+    inner.push(.leaf(10))
+    inner.push(.branch("deep", copy leaves))
+    leaves.push(.branch("mid", inner))
+    let t = Tree.branch("top", leaves)
+    let t2 = copy t
+    println("\(sum(t)) \(sum(t2))")
+
+    var f = Forest(groves: Vec.new())
+    var g = Grove(name: "g", forest: Forest(groves: Vec.new()))
+    g.forest.groves.push(Grove(name: "inner", forest: Forest(groves: Vec.new())))
+    f.groves.push(g)
+    let f2 = copy f
+    f.groves[0].name = "renamed"
+    println("\(f.groves[0].name) \(f2.groves[0].name) \(f2.groves[0].forest.groves[0].name)")
+    return 0
+}
