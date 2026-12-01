@@ -276,6 +276,12 @@ private:
     // something not lowered yet): no type maps to it, so nothing reads
     // its missing fields.
     std::vector<bool> struct_bad_;
+    // A struct with a field that owns heap memory (directly or through a
+    // struct field) is itself owned: dropped and copied field by field.
+    std::vector<bool> struct_owns_;
+    Ty struct_ty(std::uint32_t i) const {
+        return Ty::structure(i, i < struct_owns_.size() && struct_owns_[i]);
+    }
 
     // The function being lowered.
     mir::Function* fn_ = nullptr;
@@ -350,6 +356,26 @@ private:
                 struct_bad_[i] = bad;
             }
         }
+        struct_owns_.assign(mod_.structs.size(), false);
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (std::size_t i = 0; i < mod_.structs.size(); ++i) {
+                const bool owns = std::ranges::any_of(mod_.structs[i].fields, [&](Ty t) {
+                    return t.kind == Ty::Kind::String || t.kind == Ty::Kind::Vec
+                           || (t.kind == Ty::Kind::Struct && struct_owns_[t.elem]);
+                });
+                changed = changed || owns != struct_owns_[i];
+                struct_owns_[i] = owns;
+            }
+        }
+        // A field laid out before its struct's ownership was known.
+        for (auto& sdef : mod_.structs) {
+            for (auto& t : sdef.fields) {
+                if (t.kind == Ty::Kind::Struct) {
+                    t = struct_ty(t.elem);
+                }
+            }
+        }
         for (const auto& d : unit_.decls) {
             if (res_.is_gated_out(d.get())) {
                 continue;
@@ -420,7 +446,7 @@ private:
                 return false;
             }
             const auto t = ty_of_sig(f.type.get());
-            if (!t || t->is_void() || t->is_owned() || t->kind == Ty::Kind::Ptr) {
+            if (!t || t->is_void() || t->kind == Ty::Kind::Ptr) {
                 unsupported(f.range, "a struct field of this type");
                 return false;
             }
@@ -683,6 +709,16 @@ private:
 
     // Drops the owned value at `at` and leaves it empty.
     void drop_at(Operand at, Ty t) {
+        if (t.kind == Ty::Kind::Struct) {
+            // §6 field by field, in declaration order.
+            const auto& fields = mod_.structs[t.elem].fields;
+            for (std::uint32_t i = 0; i < fields.size(); ++i) {
+                if (fields[i].is_owned()) {
+                    drop_at(field_addr(at, {t.elem, i}), fields[i]);
+                }
+            }
+            return;
+        }
         const char* fn = t.kind == Ty::Kind::String ? "__vstr_string_drop"
                          : mod_.types[t.elem].is_owned() ? "__vstr_vec_drop_strings"
                                                           : "__vstr_vec_drop_plain";
@@ -691,6 +727,20 @@ private:
 
     // A fresh owned copy of the (borrowed) owned value `v`.
     Operand copy_of(Operand v) {
+        if (v.ty.kind == Ty::Kind::Struct) {
+            // The fields' bits, then a copy of each owned field over them.
+            const Slot s = new_slot(v.ty);
+            store(s, v);
+            const auto& fields = mod_.structs[v.ty.elem].fields;
+            for (std::uint32_t i = 0; i < fields.size(); ++i) {
+                if (fields[i].is_owned()) {
+                    const Operand at = field_addr(Operand::addr_of(s), {v.ty.elem, i});
+                    const Operand own = copy_of(load_ptr(at, fields[i]));
+                    emit(mir::StorePtr{at, own});
+                }
+            }
+            return load(s);
+        }
         if (v.ty.kind == Ty::Kind::String) {
             return rt("__vstr_string_copy", v.ty, {v});
         }
@@ -749,7 +799,7 @@ private:
                           ? struct_index_.find(static_cast<const ast::StructDecl*>(d))
                           : struct_index_.end();
             return it != struct_index_.end() && !struct_bad_[it->second]
-                       ? std::optional<Ty>{Ty::structure(it->second)}
+                       ? std::optional<Ty>{struct_ty(it->second)}
                        : std::nullopt;
         }
         return ty_of_kind(t->kind());
@@ -771,7 +821,7 @@ private:
                 if (it->second < struct_bad_.size() && struct_bad_[it->second]) {
                     return std::nullopt;
                 }
-                return Ty::structure(it->second);
+                return struct_ty(it->second);
             }
         }
         return ty_of_ast(t);
@@ -806,6 +856,14 @@ private:
     // copies (or borrows) it.
     bool is_place(const ast::Expr& e) {
         const auto& x = strip_parens(e);
+        // A field is read where it lies (in a temporary, for a made
+        // struct), and `self` is the caller's: both are borrowed.
+        if (x.kind == ast::NodeKind::MemberExpr) {
+            return field_of(static_cast<const ast::MemberExpr&>(x)).has_value();
+        }
+        if (x.kind == ast::NodeKind::SelfExpr) {
+            return has_self_;
+        }
         if (x.kind == ast::NodeKind::IndexExpr) {
             const auto& ix = static_cast<const ast::IndexExpr&>(x);
             const auto bt = sema_ty(*ix.base);
@@ -884,7 +942,10 @@ private:
         if (auto p = place_addr(e)) {
             return *p;
         }
-        const Operand v = lower_as(e, t);
+        // An owned value is borrowed: a made one is a statement temporary
+        // (dropped when the statement ends); this slot only gives it an
+        // address and never drops it.
+        const Operand v = t.is_owned() ? lower_borrow(e) : lower_as(e, t);
         const Slot s = new_slot(t);
         store(s, v);
         return Operand::addr_of(s);
@@ -900,8 +961,20 @@ private:
     // backend's range-for would be undefined; a borrowed element would
     // dangle): such a change is reported.
     std::vector<Slot> iterating_;
+    // The local a place is part of (`self` is slot 0, its address's), or
+    // nothing.
+    std::optional<Slot> root_slot(const ast::Expr& e) {
+        const auto& x = strip_parens(e);
+        if (x.kind == ast::NodeKind::MemberExpr) {
+            return root_slot(*static_cast<const ast::MemberExpr&>(x).base);
+        }
+        if (x.kind == ast::NodeKind::SelfExpr) {
+            return has_self_ ? std::optional<Slot>{0} : std::nullopt;
+        }
+        return slot_of(x);
+    }
     bool check_not_iterating(const ast::Expr& base, diag::SourceRange r) {
-        if (const auto s = slot_of(base); s && std::ranges::contains(iterating_, *s)) {
+        if (const auto s = root_slot(base); s && std::ranges::contains(iterating_, *s)) {
             unsupported(r, "changing a Vec while a `for` iterates it");
             return false;
         }
@@ -1077,9 +1150,11 @@ private:
             // §18 `v[i] = x`: x is made, then the element's old value drops.
             const auto& ix = static_cast<const ast::IndexExpr&>(target);
             const auto vt = sema_ty(*ix.base);
-            const auto slot = slot_of(*ix.base);
-            if (!vt || vt->kind != Ty::Kind::Vec || !slot || ix.indices.size() != 1
-                || a.op != ast::AssignOp::Assign) {
+            const auto& base = strip_parens(*ix.base);
+            if (!vt || vt->kind != Ty::Kind::Vec || ix.indices.size() != 1
+                || a.op != ast::AssignOp::Assign
+                || (base.kind != ast::NodeKind::IdentExpr && base.kind != ast::NodeKind::MemberExpr)
+                || !is_place(base)) {
                 unsupported(a.target->range, "an assignment to this place");
                 return;
             }
@@ -1088,7 +1163,12 @@ private:
             }
             const Ty e = mod_.types[vt->elem];
             const Operand v = lower_as(*a.value, e);
-            const Operand at = elem_addr(load(*slot), *ix.indices[0]);
+            const auto place = place_addr(base);
+            if (!place) {
+                unsupported(a.target->range, "an assignment to this place");
+                return;
+            }
+            const Operand at = elem_addr(load_ptr(*place, *vt), *ix.indices[0]);
             if (e.is_owned()) {
                 drop_at(at, e);
             }
@@ -1103,20 +1183,31 @@ private:
             // value is made first, then stored through the place's address.
             // A compound assignment reads the place before its operand.
             const auto t = sema_ty(target);
-            if (!t || t->is_owned() || t->is_void()
+            if (!t || t->is_void()
                 || (target.kind != ast::NodeKind::MemberExpr
                     && target.kind != ast::NodeKind::SelfExpr)) {
                 unsupported(a.target->range, "an assignment to this place");
                 return;
             }
+            if (t->is_owned() && !check_not_iterating(target, a.range)) {
+                return;
+            }
             if (a.op == ast::AssignOp::Assign) {
+                // The new value is made before the old one drops.
                 const Operand v = lower_as(*a.value, *t);
                 const auto at = place_addr(target);
                 if (!at) {
                     unsupported(a.target->range, "an assignment to this place");
                     return;
                 }
+                if (t->is_owned()) {
+                    drop_at(*at, *t);
+                }
                 emit(mir::StorePtr{*at, v});
+                return;
+            }
+            if (t->is_owned()) {
+                unsupported(a.range, "a compound assignment to an owned value");
                 return;
             }
             const auto at = place_addr(target);
@@ -1301,7 +1392,7 @@ private:
         if (const auto* sym = res_.binding_symbol(&f); sym != nullptr) {
             locals_[sym] = x;  // borrowed: not in any scope's drops
         }
-        const auto it_slot = slot_of(*f.iter);
+        const auto it_slot = root_slot(*f.iter);
         if (it_slot) {
             iterating_.push_back(*it_slot);
         }
@@ -1537,7 +1628,7 @@ private:
             if (!f || !t) {
                 return unsupported(e.range, "this member expression");
             }
-            const Operand base = addr_of_value(*m.base, Ty::structure(f->first));
+            const Operand base = addr_of_value(*m.base, struct_ty(f->first));
             return load_ptr(field_addr(base, *f), *t);
         }
         case ast::NodeKind::UnaryExpr:
@@ -2157,8 +2248,7 @@ private:
                 return Operand::imm_of(0, *vt);  // empty: no buffer yet
             }
             if (bt && bt->kind == Ty::Kind::Vec && m.member == "push" && c.args.size() == 1) {
-                const auto slot = slot_of(*m.base);
-                if (!slot) {
+                if (!is_place(*m.base) || m.base->kind == ast::NodeKind::IndexExpr) {
                     return unsupported(m.base->range, "a push to this Vec");
                 }
                 if (!check_not_iterating(*m.base, c.range)) {
@@ -2167,8 +2257,12 @@ private:
                 // §11 push takes its value by `sink`: made (or copied) first.
                 const Ty e = mod_.types[bt->elem];
                 const Operand v = lower_as(*c.args[0].value, e);
+                const auto place = place_addr(*m.base);
+                if (!place) {
+                    return unsupported(m.base->range, "a push to this Vec");
+                }
                 const Operand at = rt("__vstr_vec_push_slot", Ty::ptr(),
-                                      {Operand::addr_of(*slot),
+                                      {*place,
                                        Operand::imm_of(size_of(e), Ty::integer(64, true))});
                 emit(mir::StorePtr{at, v});
                 return Operand::imm_of(0, Ty::void_());
@@ -2248,10 +2342,14 @@ private:
             // §5 an owned argument to a `read` parameter is borrowed; to a
             // `sink` one, the callee gets its own (and drops it).
             const Ty pt = params[first + i];
+            const auto& arg = *c.args[i].value;
             const bool borrow = pt.is_owned() && i < decl.params.size()
                                 && decl.params[i].mode == ast::ParamMode::Read;
-            call.args.push_back(borrow ? lower_borrow(*c.args[i].value)
-                                       : lower_as(*c.args[i].value, pt));
+            // A view lent as a String is made into one first, dropped when
+            // the statement ends.
+            call.args.push_back(!borrow                          ? lower_as(arg, pt)
+                                : res_.needs_string_coercion(&arg) ? materialize(lower_as(arg, pt))
+                                                                   : lower_borrow(arg));
         }
         const Ty result = mod_.functions[index].result;
         if (!result.is_void()) {
@@ -2313,6 +2411,10 @@ private:
         Operand self;
         switch (decl->recv_mode) {
         case ast::FuncDecl::RecvMode::Inout: {
+            // It may replace what a `for` is iterating.
+            if (bt->is_owned() && !check_not_iterating(*m.base, c.range)) {
+                return Operand::imm_of(0, Ty::void_());
+            }
             const auto at = place_addr(*m.base);
             if (!at) {
                 return unsupported(m.base->range, "an `inout` receiver that isn't a place");
@@ -2321,8 +2423,13 @@ private:
             break;
         }
         case ast::FuncDecl::RecvMode::Sink: {
+            // The callee reads its own copy (as a borrow); the caller
+            // drops it when the statement ends.
             const Slot s = new_slot(*bt);
             store(s, lower_as(*m.base, *bt));
+            if (bt->is_owned()) {
+                temp_frames_.back().push_back(s);
+            }
             self = Operand::addr_of(s);
             break;
         }

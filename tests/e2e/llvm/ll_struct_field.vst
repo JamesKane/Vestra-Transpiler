@@ -1,0 +1,11 @@
+// §6 a struct field of a type the LLVM backend doesn't lower yet (here an optional) is reported, and the struct maps to no type, so nothing reads its missing fields.
+
+struct Slot {
+    var value: Int32?
+    var id: Int32
+}
+
+func main() -> Int32 {
+    let s = Slot(value: nil, id: 1)
+    return s.id
+}

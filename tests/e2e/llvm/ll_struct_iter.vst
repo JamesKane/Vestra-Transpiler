@@ -1,0 +1,19 @@
+// §17.4 a `for` over a struct's Vec field borrows it, so replacing the struct (which drops the Vec) while the loop runs is reported, as changing the Vec itself is.
+
+struct Bag {
+    var items: Vec[Int32]
+}
+
+func main() using Alloc -> Int32 {
+    var items: Vec[Int32] = Vec.new()
+    items.push(1)
+    var b = Bag(items: items)
+    var n: Int32 = 0
+    for x in b.items {
+        n += x
+        var fresh: Vec[Int32] = Vec.new()
+        fresh.push(n)
+        b = Bag(items: fresh)
+    }
+    return n
+}

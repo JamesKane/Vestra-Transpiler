@@ -1,0 +1,95 @@
+// §6 a struct with a String or Vec field (directly or in a nested struct) owns heap memory: it drops field by field when its owner's scope ends, a copy copies each owned field, a field used by value is copied, and assigning a field drops its old value. Both backends; run_diff.sh's checked build catches a leak or a double free.
+
+struct Tag {
+    var label: String
+    var weight: Int32
+}
+
+struct Item {
+    var name: String
+    var tags: Vec[String]
+    var tag: Tag
+    var count: Int32
+
+    func describe() using Alloc -> String {
+        return "\(self.name)#\(self.count)/\(self.tag.label)"
+    }
+
+    func first_tag() -> String {
+        return self.tags[0]
+    }
+
+    inout func rename(to n: String) {
+        self.name = n
+    }
+
+    inout func add(_ t: Str) using Alloc {
+        self.tags.push(t)
+        self.count += 1
+    }
+
+    sink func into_name() -> String {
+        return self.name
+    }
+}
+
+func make(_ n: Str) using Alloc -> Item {
+    var tags: Vec[String] = Vec.new()
+    tags.push("new")
+    return Item(name: n, tags: tags, tag: Tag(label: "plain", weight: 1), count: 0)
+}
+
+func weight(_ i: Item) -> Int32 {
+    return i.tag.weight + i.count
+}
+
+func consume(_ i: sink Item) using Alloc -> String {
+    return "\(i.name):\(i.tags.len())"
+}
+
+func main() using Log, Alloc -> Int32 {
+    var a = make("alpha")
+    a.add("x")
+    a.add("y")
+    println(a.describe())
+
+    // A copy is independent of its source, nested fields too.
+    var b = copy a
+    b.rename(to: "beta")
+    b.tag.label = "fancy"
+    b.tags[0] = "renewed"
+    println("\(a.name) \(a.tag.label) \(a.tags[0]) | \(b.name) \(b.tag.label) \(b.tags[0])")
+
+    // A field copied out; the struct keeps its own.
+    let n = copy a.name
+    let t = copy a.tag
+    var tags = copy a.tags
+    tags.push("extra")
+    println("\(n) \(t.label) \(tags.len()) \(a.tags.len())")
+
+    // Fields of a made struct, read through a temporary.
+    println("\(make("tmp").name) \(make("tmp2").first_tag()) \(make("w").tag.weight)")
+
+    // read and sink parameters; a sink method takes its own copy.
+    println("\(weight(a)) \(consume(b)) \(a.into_name()) \(a.name)")
+
+    // Reassigning a whole struct, and a struct field, drops the old value.
+    a = make("gamma")
+    a.tag = Tag(label: "reset", weight: 9)
+    println("\(a.describe()) \(weight(a))")
+
+    // `for` over a field.
+    var total = 0
+    for s in a.tags {
+        total += s.len()
+    }
+    println("\(total)")
+
+    // An early return drops every owned local.
+    if a.count == 0 {
+        let c = make("leaving")
+        println(c.name)
+        return 0
+    }
+    return 1
+}

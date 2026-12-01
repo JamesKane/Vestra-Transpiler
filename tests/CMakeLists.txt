@@ -5849,7 +5849,9 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
             "ll_vec_bounds|debug|vestra panic: index out of range"
             "ll_vec_bounds|release|vestra panic: index out of range"
             "ll_struct|debug|vestra panic: integer overflow in +"
-            "ll_struct|release|-2147483648")
+            "ll_struct|release|-2147483648"
+            "ll_struct_own|debug|gamma#0/reset 9"
+            "ll_struct_own|release|gamma#0/reset 9")
         string(REPLACE "|" ";" parts "${spec}")
         list(GET parts 0 prog)
         list(GET parts 1 profile)
@@ -5908,13 +5910,14 @@ foreach(spec
         "ll_attribute|the attribute @section"
         "ll_vec_iter|changing a Vec while a .for. iterates it"
         "ll_vec_eq|a comparison of this type"
-        "ll_struct_owned|a struct field of this type"
+        "ll_struct_field|a struct field of this type"
         "ll_struct_c_abi|a string or a struct across the C ABI"
         "ll_struct_repr|the attribute @repr on a struct"
         "ll_struct_deinit|a .deinit."
         "ll_struct_vec|a binding of type Vec.P."
         "ll_struct_derive|this declaration"
-        "ll_struct_dup_method|a second method with the same name")
+        "ll_struct_dup_method|a second method with the same name"
+        "ll_struct_iter|changing a Vec while a .for. iterates it")
     string(REPLACE "|" ";" parts "${spec}")
     list(GET parts 0 prog)
     list(GET parts 1 what)
