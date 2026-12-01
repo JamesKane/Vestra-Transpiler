@@ -1,0 +1,14 @@
+// §4 a zero divisor panics with "division by zero", in every profile.
+
+@extern("C") func putchar(_ c: Int32) -> Int32
+
+func quot(_ a: UInt16, _ b: UInt16) -> UInt16 {
+    return a / b
+}
+
+func main() using Extern -> Int32 {
+    putchar(Int32(quot(130, 2)))
+    putchar(10)
+    putchar(Int32(quot(1, 0)))
+    return 0
+}

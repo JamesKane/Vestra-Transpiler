@@ -1,0 +1,14 @@
+// §4 `MIN / -1` overflows: a panic in debug, MIN under --profile=release.
+
+@extern("C") func putchar(_ c: Int32) -> Int32
+
+func quot(_ a: Int64, _ b: Int64) -> Int64 {
+    return a / b
+}
+
+func main() using Extern -> Int32 {
+    let q = quot(-9223372036854775807 - 1, -1)
+    if q < 0 { putchar(77) } else { putchar(80) }
+    putchar(10)
+    return 0
+}

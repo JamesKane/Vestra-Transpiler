@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026 James Kane
+
+#pragma once
+
+// The mid-level IR between sema and the LLVM backend (ROADMAP, "The next
+// phase: lower to LLVM IR"). Control flow is explicit (basic blocks ending in
+// one terminator), locals live in stack slots rather than SSA values, every
+// value carries its machine type, and evaluation order is the order of the
+// instructions. Every safety check the language requires (overflow, division
+// by zero) is already an explicit branch to a panic block here, so a printer
+// translates instruction by instruction and adds no semantics of its own.
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <variant>
+#include <vector>
+
+namespace vestra::mir {
+
+// A machine type. `Bool` is one bit; an integer carries its width and
+// whether its comparisons, division and overflow checks are signed.
+struct Ty {
+    enum class Kind : std::uint8_t { Void, Bool, Int };
+    Kind kind = Kind::Void;
+    std::uint8_t bits = 0;
+    bool is_signed = false;
+
+    static Ty void_() { return {}; }
+    static Ty boolean() { return {Kind::Bool, 1, false}; }
+    static Ty integer(std::uint8_t bits, bool is_signed) { return {Kind::Int, bits, is_signed}; }
+    [[nodiscard]] bool is_void() const { return kind == Kind::Void; }
+    friend bool operator==(const Ty&, const Ty&) = default;
+};
+
+using Temp = std::uint32_t;  // an SSA temporary, defined once
+using Slot = std::uint32_t;  // a stack slot (a local or a parameter's home)
+using BlockId = std::uint32_t;
+
+// An instruction operand: a temporary or an immediate of type `ty`.
+struct Operand {
+    enum class Kind : std::uint8_t { Temp, Imm };
+    Kind kind = Kind::Imm;
+    Temp temp = 0;
+    std::int64_t imm = 0;  // two's complement in `ty`'s width
+    Ty ty;
+
+    static Operand of(Temp t, Ty ty) { return {Kind::Temp, t, 0, ty}; }
+    static Operand imm_of(std::int64_t v, Ty ty) { return {Kind::Imm, 0, v, ty}; }
+};
+
+enum class BinOp : std::uint8_t { Add, Sub, Mul, SDiv, UDiv, SRem, URem, And, Or, Xor };
+enum class OvOp : std::uint8_t { Add, Sub, Mul };
+enum class CmpOp : std::uint8_t { Eq, Ne, Lt, Le, Gt, Ge };
+
+struct Load {
+    Temp dst = 0;
+    Slot slot = 0;
+};
+struct Store {
+    Slot slot = 0;
+    Operand value;
+};
+// A wrapping operation; overflow is either checked before it or allowed.
+struct Bin {
+    Temp dst = 0;
+    BinOp op = BinOp::Add;
+    Operand a, b;
+};
+// The operation and whether it overflowed `a.ty` (signed or unsigned).
+struct Overflow {
+    Temp value = 0;
+    Temp flag = 0;
+    OvOp op = OvOp::Add;
+    Operand a, b;
+};
+struct Cmp {
+    Temp dst = 0;
+    CmpOp op = CmpOp::Eq;
+    Operand a, b;
+};
+struct Call {
+    std::optional<Temp> dst;   // absent when the callee returns nothing
+    std::uint32_t callee = 0;  // index into Module::functions
+    std::vector<Operand> args;
+};
+// An integer width change: truncation, or extension by the source's sign.
+// The same width is a plain copy (a reinterpretation of the sign).
+struct Cast {
+    Temp dst = 0;
+    Operand a;
+    Ty to;
+};
+using Inst = std::variant<Load, Store, Bin, Overflow, Cmp, Call, Cast>;
+
+struct Br {
+    BlockId target = 0;
+};
+struct CondBr {
+    Operand cond;
+    BlockId if_true = 0;
+    BlockId if_false = 0;
+};
+struct Ret {
+    std::optional<Operand> value;
+};
+// Report `message` through the runtime's panic path; never returns.
+struct Panic {
+    std::uint32_t message = 0;  // index into Module::panic_messages
+};
+struct Unreachable {};
+using Terminator = std::variant<Br, CondBr, Ret, Panic, Unreachable>;
+
+struct Block {
+    std::vector<Inst> insts;
+    std::optional<Terminator> term;
+};
+
+struct Function {
+    std::string symbol;         // the linker name
+    bool external_def = false;  // externally visible (public, main, @symbol)
+    bool is_decl = false;       // a foreign declaration with no body
+    std::vector<Ty> params;
+    Ty result;
+    // Definitions only.
+    std::vector<Ty> slots;      // parameter i's home is slot i
+    std::vector<Block> blocks;  // blocks[0] is the entry
+    Temp temps = 0;
+};
+
+struct Module {
+    std::vector<Function> functions;
+    std::vector<std::string> panic_messages;
+};
+
+}  // namespace vestra::mir

@@ -1,0 +1,13 @@
+// The LLVM backend's IR for §4 checked arithmetic: `+` calls the overflow intrinsic and branches to a panic, `/` tests its divisor and `MIN / -1`, and a conversion truncates or extends by the source's sign.
+
+func step(_ a: Int32, _ b: Int32) -> Int32 {
+    return a + b
+}
+
+func ratio(_ a: Int16, _ b: Int16) -> Int16 {
+    return a / b
+}
+
+func widen(_ a: UInt8, _ b: Int64) -> Int64 {
+    return Int64(a) &+ Int64(Int8(b))
+}

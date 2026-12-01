@@ -5801,3 +5801,53 @@ add_test(
 set_tests_properties(e2e_chunks_demo_run PROPERTIES
     DEPENDS                e2e_chunks_demo_compile
     PASS_REGULAR_EXPRESSION "chunks_demo OK")
+
+# ---------------------------------------------------------------- LLVM backend
+# ROADMAP, "The next phase: lower to LLVM IR". Each program is built by both
+# backends and run; run_diff.sh requires the same stdout, stderr and exit
+# status, with the .ll compiled at -O0 and -O2, and the line given here to
+# appear. Compiling a .ll takes Clang, so the tests need it as the C++
+# compiler.
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    set(e2e_llvm_src ${CMAKE_CURRENT_SOURCE_DIR}/e2e/llvm)
+    set(e2e_llvm_dir ${e2e_workdir}/_llvm)
+    foreach(spec
+            "ll_scalars|debug|1212 347"
+            "ll_scalars|release|1212 347"
+            "ll_overflow|debug|vestra panic: integer overflow in +"
+            "ll_overflow|release|exit 3"
+            "ll_min_div|debug|vestra panic: integer overflow in /"
+            "ll_min_div|release|M"
+            "ll_div_zero|debug|vestra panic: division by zero"
+            "ll_div_zero|release|vestra panic: division by zero")
+        string(REPLACE "|" ";" parts "${spec}")
+        list(GET parts 0 prog)
+        list(GET parts 1 profile)
+        list(GET parts 2 expect)
+        add_test(
+            NAME    e2e_llvm_${prog}_${profile}
+            COMMAND sh ${e2e_llvm_src}/run_diff.sh $<TARGET_FILE:vestra> ${CMAKE_CXX_COMPILER}
+                    ${e2e_llvm_src}/${prog}.vst ${e2e_llvm_dir}/${prog}_${profile} ${profile}
+                    "${expect}")
+    endforeach()
+
+    # IR snapshots for the lowering rules the spec pins.
+    foreach(prog snap_checked)
+        add_test(
+            NAME    e2e_llvm_${prog}
+            COMMAND sh -c "$<TARGET_FILE:vestra> build --backend=llvm --emit-only ${e2e_llvm_src}/${prog}.vst | diff ${e2e_llvm_src}/${prog}.ll -")
+    endforeach()
+endif()
+
+# A construct outside the backend's subset is an error, not an approximation.
+add_test(
+    NAME    e2e_llvm_unsupported
+    COMMAND $<TARGET_FILE:vestra> build --backend=llvm --emit-only
+            ${CMAKE_CURRENT_SOURCE_DIR}/e2e/llvm/ll_unsupported.vst)
+set_tests_properties(e2e_llvm_unsupported PROPERTIES
+    WILL_FAIL               TRUE)
+add_test(
+    NAME    e2e_llvm_unsupported_message
+    COMMAND sh -c "$<TARGET_FILE:vestra> build --backend=llvm --emit-only ${CMAKE_CURRENT_SOURCE_DIR}/e2e/llvm/ll_unsupported.vst 2>&1; true")
+set_tests_properties(e2e_llvm_unsupported_message PROPERTIES
+    PASS_REGULAR_EXPRESSION "the LLVM backend doesn't lower a binding of type Str yet")

@@ -1,0 +1,1036 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Copyright (c) 2026 James Kane
+
+// AST + sema side tables -> mid-level IR. See llvm_backend.hpp.
+//
+// Evaluation order is the order instructions are appended, which is source
+// order, left to right (§19.9). Integer `+ - *` and unary `-` check overflow
+// unless the release profile asks them to wrap, and `/` and `%` check their
+// divisor, each as an explicit branch to a block that panics with the same
+// message the C++ backend's prelude prints.
+
+#include "vestra/codegen/llvm_backend.hpp"
+
+#include <cstdint>
+#include <format>
+#include <limits>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace vestra::codegen {
+
+namespace {
+
+using mir::BlockId;
+using mir::Operand;
+using mir::Slot;
+using mir::Temp;
+using mir::Ty;
+
+std::optional<Ty> ty_of_kind(sema::TypeKind k) {
+    using K = sema::TypeKind;
+    switch (k) {
+    case K::Int8:
+        return Ty::integer(8, true);
+    case K::Int16:
+        return Ty::integer(16, true);
+    case K::Int32:
+        return Ty::integer(32, true);
+    case K::Int64:
+    case K::Int:
+        return Ty::integer(64, true);
+    case K::UInt8:
+        return Ty::integer(8, false);
+    case K::UInt16:
+        return Ty::integer(16, false);
+    case K::UInt32:
+        return Ty::integer(32, false);
+    case K::UInt64:
+    case K::UInt:
+        return Ty::integer(64, false);
+    case K::Bool:
+        return Ty::boolean();
+    case K::Unit:
+        return Ty::void_();
+    default:
+        return std::nullopt;
+    }
+}
+
+// A signature type written in the source. Only the scalar names lower.
+std::optional<Ty> ty_of_ast(const ast::Type* t) {
+    if (t == nullptr) {
+        return Ty::void_();
+    }
+    if (t->kind != ast::NodeKind::NamedType) {
+        return std::nullopt;
+    }
+    const auto& n = static_cast<const ast::NamedType&>(*t);
+    if (n.path.size() != 1 || n.has_generics) {
+        return std::nullopt;
+    }
+    using K = sema::TypeKind;
+    static const std::pair<std::string_view, K> names[] = {
+        {"Int8", K::Int8},
+        {"Int16", K::Int16},
+        {"Int32", K::Int32},
+        {"Int64", K::Int64},
+        {"Int", K::Int},
+        {"UInt8", K::UInt8},
+        {"UInt16", K::UInt16},
+        {"UInt32", K::UInt32},
+        {"UInt64", K::UInt64},
+        {"UInt", K::UInt},
+        {"Bool", K::Bool},
+        {"Unit", K::Unit},
+    };
+    for (const auto& [name, kind] : names) {
+        if (n.path[0] == name) {
+            return ty_of_kind(kind);
+        }
+    }
+    return std::nullopt;
+}
+
+// Truncates `v` to `ty`'s width and sign-extends it back, so an immediate has
+// one spelling per value.
+std::int64_t normalize(std::int64_t v, Ty ty) {
+    if (ty.kind != Ty::Kind::Int || ty.bits >= 64) {
+        return ty.kind == Ty::Kind::Bool ? (v & 1) : v;
+    }
+    const auto u = static_cast<std::uint64_t>(v);
+    const std::uint64_t mask = (std::uint64_t{1} << ty.bits) - 1;
+    const std::uint64_t low = u & mask;
+    const std::uint64_t sign = std::uint64_t{1} << (ty.bits - 1);
+    return static_cast<std::int64_t>((low ^ sign) - sign);
+}
+
+std::int64_t min_of(Ty ty) {
+    return ty.bits >= 64 ? std::numeric_limits<std::int64_t>::min()
+                         : -(std::int64_t{1} << (ty.bits - 1));
+}
+
+// §17.1 an integer literal's value: `_` separates digits; `0x`, `0o`, `0b`
+// pick the base. A value past Int64 keeps its bits (a UInt64 literal).
+std::optional<std::uint64_t> parse_int_literal(std::string_view text) {
+    std::string digits;
+    for (char c : text) {
+        if (c != '_') {
+            digits += c;
+        }
+    }
+    unsigned base = 10;
+    std::string_view body = digits;
+    if (body.size() > 2 && body[0] == '0') {
+        const char p = body[1];
+        if (p == 'x' || p == 'X') {
+            base = 16;
+        } else if (p == 'o' || p == 'O') {
+            base = 8;
+        } else if (p == 'b' || p == 'B') {
+            base = 2;
+        }
+        if (base != 10) {
+            body.remove_prefix(2);
+        }
+    }
+    if (body.empty()) {
+        return std::nullopt;
+    }
+    std::uint64_t v = 0;
+    for (char c : body) {
+        unsigned d = 0;
+        if (c >= '0' && c <= '9') {
+            d = static_cast<unsigned>(c - '0');
+        } else if (c >= 'a' && c <= 'f') {
+            d = static_cast<unsigned>(c - 'a' + 10);
+        } else if (c >= 'A' && c <= 'F') {
+            d = static_cast<unsigned>(c - 'A' + 10);
+        } else {
+            return std::nullopt;
+        }
+        if (d >= base || v > (std::numeric_limits<std::uint64_t>::max() - d) / base) {
+            return std::nullopt;
+        }
+        v = v * base + d;
+    }
+    return v;
+}
+
+const ast::Attribute* find_attr(const ast::FuncDecl& f, std::string_view name) {
+    for (const auto& a : f.attributes) {
+        if (a.name == name) {
+            return &a;
+        }
+    }
+    return nullptr;
+}
+
+std::string string_arg(const ast::Attribute* a) {
+    if (a == nullptr || a->predicate == nullptr || a->predicate->kind != ast::NodeKind::StringLit) {
+        return {};
+    }
+    return static_cast<const ast::StringLit&>(*a->predicate).text;
+}
+
+const ast::Expr& strip_parens(const ast::Expr& e) {
+    const ast::Expr* p = &e;
+    while (p->kind == ast::NodeKind::ParenExpr) {
+        p = static_cast<const ast::ParenExpr*>(p)->inner.get();
+    }
+    return *p;
+}
+
+class Lowerer {
+public:
+    Lowerer(const ast::CompilationUnit& unit,
+            const sema::Resolution& res,
+            diag::DiagnosticReporter& rep,
+            const LlvmOptions& opts)
+        : unit_(unit), res_(res), rep_(rep), opts_(opts) {}
+
+    std::optional<mir::Module> run() {
+        if (!unit_.imports.empty()) {
+            unsupported(unit_.imports.front()->range, "an import");
+        }
+        declare_functions();
+        for (const auto& [decl, index] : bodies_) {
+            define(*decl, index);
+        }
+        if (failed_) {
+            return std::nullopt;
+        }
+        return std::move(mod_);
+    }
+
+private:
+    const ast::CompilationUnit& unit_;
+    const sema::Resolution& res_;
+    diag::DiagnosticReporter& rep_;
+    LlvmOptions opts_;
+    mir::Module mod_;
+    bool failed_ = false;
+
+    std::unordered_map<const ast::FuncDecl*, std::uint32_t> func_index_;
+    std::vector<std::pair<const ast::FuncDecl*, std::uint32_t>> bodies_;
+
+    // The function being lowered.
+    mir::Function* fn_ = nullptr;
+    BlockId cur_ = 0;
+    bool unit_main_ = false;  // `func main()` returning Unit exits with 0
+    std::unordered_map<const sema::Symbol*, Slot> locals_;
+    struct Loop {
+        std::string label;
+        BlockId cont;
+        BlockId exit;
+    };
+    std::vector<Loop> loops_;
+
+    // ---------------------------------------------------------------- errors
+
+    Operand unsupported(diag::SourceRange r, std::string_view what) {
+        rep_.report(
+            diag::Diagnostic::error(std::format("the LLVM backend doesn't lower {} yet", what))
+                .at(r));
+        failed_ = true;
+        return Operand::imm_of(0, Ty::void_());
+    }
+
+    // ----------------------------------------------------------- declarations
+
+    void declare_functions() {
+        const std::string prefix = [&] {
+            std::string p = "vestra.";
+            if (unit_.module != nullptr) {
+                for (const auto& seg : unit_.module->path) {
+                    p += seg + ".";
+                }
+            }
+            return p;
+        }();
+        for (const auto& d : unit_.decls) {
+            if (res_.is_gated_out(d.get())) {
+                continue;
+            }
+            switch (d->kind) {
+            case ast::NodeKind::Func:
+                declare(static_cast<const ast::FuncDecl&>(*d), prefix);
+                break;
+            case ast::NodeKind::Const:
+                // Uses read the folded value; nothing to emit.
+                break;
+            default:
+                unsupported(d->range, "this declaration");
+                break;
+            }
+        }
+    }
+
+    void declare(const ast::FuncDecl& f, const std::string& prefix) {
+        if (!f.generics.empty()) {
+            unsupported(f.range, "a generic function");
+            return;
+        }
+        if (f.is_async) {
+            unsupported(f.range, "an async function");
+            return;
+        }
+        if (f.effects.throws_type != nullptr) {
+            unsupported(f.range, "a throwing function");
+            return;
+        }
+        mir::Function fn;
+        for (const auto& p : f.params) {
+            if (p.pattern != nullptr) {
+                unsupported(p.range, "a destructuring parameter");
+                return;
+            }
+            if (p.mode == ast::ParamMode::Inout) {
+                unsupported(p.range, "an inout parameter");
+                return;
+            }
+            auto t = ty_of_ast(p.type.get());
+            if (!t || t->is_void()) {
+                unsupported(p.range, "a parameter of this type");
+                return;
+            }
+            fn.params.push_back(*t);
+        }
+        auto r = ty_of_ast(f.result.get());
+        if (!r) {
+            unsupported(f.result->range, "a result of this type");
+            return;
+        }
+        fn.result = *r;
+
+        const auto* ext = find_attr(f, "extern");
+        const std::string symbol = string_arg(find_attr(f, "symbol"));
+        const bool is_main =
+            unit_.module == nullptr && f.name == "main" && f.params.empty() && f.body != nullptr;
+        if (is_main) {
+            if (!fn.result.is_void() && fn.result != Ty::integer(32, true)) {
+                unsupported(f.result->range, "a `main` that returns this type");
+                return;
+            }
+            fn.symbol = "main";
+            fn.external_def = true;
+            fn.result = Ty::integer(32, true);
+        } else if (ext != nullptr || !symbol.empty()) {
+            if (ext != nullptr && string_arg(ext) != "C") {
+                unsupported(ext->range, "a calling convention other than \"C\"");
+                return;
+            }
+            fn.symbol = symbol.empty() ? f.name : symbol;
+            fn.external_def = true;
+        } else {
+            fn.symbol = prefix + f.name;
+            fn.external_def = f.visibility == ast::Visibility::Public;
+        }
+        fn.is_decl = f.body == nullptr;
+        if (fn.is_decl && ext == nullptr) {
+            unsupported(f.range, "a function with no body");
+            return;
+        }
+        const auto index = static_cast<std::uint32_t>(mod_.functions.size());
+        func_index_[&f] = index;
+        if (!fn.is_decl) {
+            bodies_.emplace_back(&f, index);
+        }
+        mod_.functions.push_back(std::move(fn));
+    }
+
+    // ------------------------------------------------------------- functions
+
+    void define(const ast::FuncDecl& f, std::uint32_t index) {
+        fn_ = &mod_.functions[index];
+        unit_main_ = fn_->symbol == "main" && f.result == nullptr;
+        locals_.clear();
+        loops_.clear();
+        cur_ = new_block();
+        for (const auto& p : fn_->params) {
+            fn_->slots.push_back(p);
+        }
+        const auto params = res_.param_symbols(&f);
+        for (std::size_t i = 0; i < params.size() && i < fn_->params.size(); ++i) {
+            locals_[params[i]] = static_cast<Slot>(i);
+        }
+        const auto& body = *f.body;
+        Operand v;
+        if (body.kind == ast::NodeKind::BlockExpr) {
+            v = lower_block(static_cast<const ast::BlockExpr&>(body),
+                            fn_->result.is_void() || unit_main_ ? std::nullopt
+                                                                : std::optional<Ty>{fn_->result});
+        } else {
+            v = lower_expr(body, fn_->result);
+        }
+        if (!terminated()) {
+            if (unit_main_) {
+                terminate(mir::Ret{Operand::imm_of(0, Ty::integer(32, true))});
+            } else if (fn_->result.is_void()) {
+                terminate(mir::Ret{});
+            } else if (!v.ty.is_void()) {
+                terminate(mir::Ret{v});
+            } else {
+                terminate(mir::Unreachable{});
+            }
+        }
+        // A block opened after a `return` or a panic has no predecessor.
+        for (auto& b : fn_->blocks) {
+            if (!b.term) {
+                b.term = mir::Unreachable{};
+            }
+        }
+        fn_ = nullptr;
+    }
+
+    // ---------------------------------------------------------------- blocks
+
+    BlockId new_block() {
+        fn_->blocks.emplace_back();
+        return static_cast<BlockId>(fn_->blocks.size() - 1);
+    }
+    [[nodiscard]] bool terminated() const { return fn_->blocks[cur_].term.has_value(); }
+    void terminate(mir::Terminator t) {
+        if (!terminated()) {
+            fn_->blocks[cur_].term = std::move(t);
+        }
+    }
+    void switch_to(BlockId b) { cur_ = b; }
+    // Code after a `return` or a panic still lowers (sema allows it); it
+    // goes into a fresh block nothing branches to.
+    void ensure_open() {
+        if (terminated()) {
+            cur_ = new_block();
+        }
+    }
+    void emit(mir::Inst i) {
+        ensure_open();
+        fn_->blocks[cur_].insts.push_back(std::move(i));
+    }
+    Temp temp() { return fn_->temps++; }
+    Slot new_slot(Ty t) {
+        fn_->slots.push_back(t);
+        return static_cast<Slot>(fn_->slots.size() - 1);
+    }
+    Operand load(Slot s) {
+        const Temp t = temp();
+        emit(mir::Load{t, s});
+        return Operand::of(t, fn_->slots[s]);
+    }
+    void store(Slot s, Operand v) { emit(mir::Store{s, v}); }
+    Operand bin(mir::BinOp op, Operand a, Operand b) {
+        const Temp t = temp();
+        emit(mir::Bin{t, op, a, b});
+        return Operand::of(t, a.ty);
+    }
+    Operand cmp(mir::CmpOp op, Operand a, Operand b) {
+        const Temp t = temp();
+        emit(mir::Cmp{t, op, a, b});
+        return Operand::of(t, Ty::boolean());
+    }
+    std::uint32_t message(std::string_view text) {
+        for (std::size_t i = 0; i < mod_.panic_messages.size(); ++i) {
+            if (mod_.panic_messages[i] == text) {
+                return static_cast<std::uint32_t>(i);
+            }
+        }
+        mod_.panic_messages.emplace_back(text);
+        return static_cast<std::uint32_t>(mod_.panic_messages.size() - 1);
+    }
+    // Branches to a panic with `text` when `cond` holds; continues otherwise.
+    void panic_if(Operand cond, std::string_view text) {
+        const BlockId fail = new_block();
+        const BlockId ok = new_block();
+        terminate(mir::CondBr{cond, fail, ok});
+        fn_->blocks[fail].term = mir::Panic{message(text)};
+        switch_to(ok);
+    }
+
+    // ------------------------------------------------------------ statements
+
+    // Lowers a block; its value is its last statement's when that is an
+    // expression and `want` asks for one.
+    Operand lower_block(const ast::BlockExpr& b, std::optional<Ty> want) {
+        for (std::size_t i = 0; i < b.stmts.size(); ++i) {
+            const auto& s = *b.stmts[i];
+            if (want && i + 1 == b.stmts.size() && s.kind == ast::NodeKind::ExprStmt) {
+                return lower_expr(*static_cast<const ast::ExprStmt&>(s).expr, want);
+            }
+            lower_stmt(s);
+        }
+        return Operand::imm_of(0, Ty::void_());
+    }
+
+    void lower_stmt(const ast::Stmt& s) {
+        if (!s.attributes.empty()) {
+            unsupported(s.range, "a statement attribute");
+            return;
+        }
+        switch (s.kind) {
+        case ast::NodeKind::LetStmt: {
+            const auto& l = static_cast<const ast::LetStmt&>(s);
+            lower_binding(s, l.pattern.get(), l.value.get());
+            break;
+        }
+        case ast::NodeKind::VarStmt: {
+            const auto& v = static_cast<const ast::VarStmt&>(s);
+            lower_binding(s, v.pattern.get(), v.value.get());
+            break;
+        }
+        case ast::NodeKind::ExprStmt:
+            (void)lower_expr(*static_cast<const ast::ExprStmt&>(s).expr, std::nullopt);
+            break;
+        case ast::NodeKind::ReturnStmt: {
+            const auto& r = static_cast<const ast::ReturnStmt&>(s);
+            if (r.value != nullptr) {
+                const Operand v = lower_expr(*r.value, fn_->result);
+                terminate(mir::Ret{v});
+            } else if (unit_main_) {
+                terminate(mir::Ret{Operand::imm_of(0, Ty::integer(32, true))});
+            } else {
+                terminate(mir::Ret{});
+            }
+            break;
+        }
+        case ast::NodeKind::AssignStmt:
+            lower_assign(static_cast<const ast::AssignStmt&>(s));
+            break;
+        case ast::NodeKind::WhileStmt:
+            lower_while(static_cast<const ast::WhileStmt&>(s));
+            break;
+        case ast::NodeKind::BreakStmt:
+        case ast::NodeKind::ContinueStmt: {
+            const bool is_break = s.kind == ast::NodeKind::BreakStmt;
+            const auto& label = is_break ? static_cast<const ast::BreakStmt&>(s).label
+                                         : static_cast<const ast::ContinueStmt&>(s).label;
+            const Loop* target = nullptr;
+            for (auto it = loops_.rbegin(); it != loops_.rend(); ++it) {
+                if (label.empty() || it->label == label) {
+                    target = &*it;
+                    break;
+                }
+            }
+            if (target == nullptr) {
+                unsupported(s.range, "a break or continue outside a loop");
+                break;
+            }
+            ensure_open();
+            terminate(mir::Br{is_break ? target->exit : target->cont});
+            break;
+        }
+        default:
+            unsupported(s.range, "this statement");
+            break;
+        }
+    }
+
+    void lower_binding(const ast::Stmt& s, const ast::Pattern* pat, const ast::Expr* value) {
+        if (pat == nullptr
+            || (pat->kind != ast::NodeKind::BindPat && pat->kind != ast::NodeKind::IdentPat)) {
+            unsupported(s.range, "a destructuring binding");
+            return;
+        }
+        const auto* sym = res_.binding_symbol(&s);
+        if (sym == nullptr || sym->type == nullptr) {
+            unsupported(s.range, "a binding sema didn't type");
+            return;
+        }
+        auto t = ty_of_kind(sym->type->kind());
+        if (!t || t->is_void()) {
+            unsupported(s.range, std::format("a binding of type {}", sym->type->describe()));
+            return;
+        }
+        const Slot slot = new_slot(*t);
+        locals_[sym] = slot;
+        if (value != nullptr) {
+            const Operand v = lower_expr(*value, *t);
+            store(slot, v);
+        }
+    }
+
+    void lower_assign(const ast::AssignStmt& a) {
+        const auto& target = strip_parens(*a.target);
+        const sema::Symbol* sym =
+            target.kind == ast::NodeKind::IdentExpr ? res_.symbol_of(&target) : nullptr;
+        auto it = sym != nullptr ? locals_.find(sym) : locals_.end();
+        if (it == locals_.end()) {
+            unsupported(a.target->range, "an assignment to this place");
+            return;
+        }
+        const Slot slot = it->second;
+        const Ty t = fn_->slots[slot];
+        if (a.op == ast::AssignOp::Assign) {
+            const Operand v = lower_expr(*a.value, t);
+            store(slot, v);
+            return;
+        }
+        const Operand cur = load(slot);
+        const Operand rhs = lower_expr(*a.value, t);
+        Operand r;
+        switch (a.op) {
+        case ast::AssignOp::AddAssign:
+            r = arith(ast::BinaryOp::Add, cur, rhs);
+            break;
+        case ast::AssignOp::SubAssign:
+            r = arith(ast::BinaryOp::Sub, cur, rhs);
+            break;
+        case ast::AssignOp::MulAssign:
+            r = arith(ast::BinaryOp::Mul, cur, rhs);
+            break;
+        case ast::AssignOp::DivAssign:
+            r = divide(cur, rhs, false);
+            break;
+        case ast::AssignOp::ModAssign:
+            r = divide(cur, rhs, true);
+            break;
+        case ast::AssignOp::BitAndAssign:
+            r = bin(mir::BinOp::And, cur, rhs);
+            break;
+        case ast::AssignOp::BitOrAssign:
+            r = bin(mir::BinOp::Or, cur, rhs);
+            break;
+        case ast::AssignOp::BitXorAssign:
+            r = bin(mir::BinOp::Xor, cur, rhs);
+            break;
+        default:
+            unsupported(a.range, "this compound assignment");
+            return;
+        }
+        store(slot, r);
+    }
+
+    void lower_while(const ast::WhileStmt& w) {
+        const BlockId cond = new_block();
+        const BlockId body = new_block();
+        const BlockId exit = new_block();
+        ensure_open();
+        terminate(mir::Br{w.repeat ? body : cond});
+        switch_to(cond);
+        const Operand c = lower_expr(*w.cond, Ty::boolean());
+        terminate(mir::CondBr{c, body, exit});
+        switch_to(body);
+        loops_.push_back({w.label, cond, exit});
+        lower_body(*w.body);
+        loops_.pop_back();
+        terminate(mir::Br{cond});
+        switch_to(exit);
+    }
+
+    void lower_body(const ast::Expr& e) {
+        if (e.kind == ast::NodeKind::BlockExpr) {
+            (void)lower_block(static_cast<const ast::BlockExpr&>(e), std::nullopt);
+        } else {
+            (void)lower_expr(e, std::nullopt);
+        }
+    }
+
+    // ----------------------------------------------------------- expressions
+
+    std::optional<Ty> sema_ty(const ast::Expr& e) {
+        const auto t = res_.type_of(&e);
+        if (t == nullptr) {
+            return std::nullopt;
+        }
+        return ty_of_kind(t->kind());
+    }
+
+    // The immediate the comptime folder computed for `e`, if it folded to a
+    // scalar. An integer takes `hint`'s type when there is one.
+    std::optional<Operand> folded(const ast::Expr& e, std::optional<Ty> hint) {
+        const auto* fv = res_.folded_value(&e);
+        using CK = sema::ComptimeValue::Kind;
+        if (fv == nullptr
+            || (fv->kind != CK::Int && fv->kind != CK::UInt && fv->kind != CK::Bool)) {
+            return std::nullopt;
+        }
+        auto t = ty_of_kind(fv->type);
+        if (t && t->kind == Ty::Kind::Int && hint && hint->kind == Ty::Kind::Int) {
+            t = hint;
+        }
+        if (!t || t->is_void()) {
+            return std::nullopt;
+        }
+        const std::int64_t raw = fv->kind == CK::Int    ? fv->i
+                                 : fv->kind == CK::UInt ? static_cast<std::int64_t>(fv->u)
+                                                        : (fv->b ? 1 : 0);
+        return Operand::imm_of(normalize(raw, *t), *t);
+    }
+
+    Operand lower_expr(const ast::Expr& e, std::optional<Ty> hint) {
+        // A constant expression lowers to its immediate.
+        if (auto v = folded(e, hint)) {
+            return *v;
+        }
+        switch (e.kind) {
+        case ast::NodeKind::ParenExpr:
+            return lower_expr(*static_cast<const ast::ParenExpr&>(e).inner, hint);
+        case ast::NodeKind::IntLit:
+            return lower_int_lit(static_cast<const ast::IntLit&>(e), hint, false);
+        case ast::NodeKind::BoolLit:
+            return Operand::imm_of(static_cast<const ast::BoolLit&>(e).value ? 1 : 0,
+                                   Ty::boolean());
+        case ast::NodeKind::IdentExpr: {
+            const auto* sym = res_.symbol_of(&e);
+            if (auto it = sym != nullptr ? locals_.find(sym) : locals_.end(); it != locals_.end()) {
+                return load(it->second);
+            }
+            // A `const` lowers to the value the folder computed for its
+            // initializer.
+            if (sym != nullptr && sym->kind == sema::SymbolKind::Const && sym->decl != nullptr
+                && sym->decl->kind == ast::NodeKind::Const) {
+                const auto& cd = static_cast<const ast::ConstDecl&>(*sym->decl);
+                const auto ct = sym->type != nullptr ? ty_of_kind(sym->type->kind()) : std::nullopt;
+                if (cd.value != nullptr && ct && !ct->is_void()) {
+                    if (auto v = folded(*cd.value, *ct)) {
+                        return *v;
+                    }
+                }
+            }
+            return unsupported(e.range, "a reference to this name");
+        }
+        case ast::NodeKind::UnaryExpr:
+            return lower_unary(static_cast<const ast::UnaryExpr&>(e), hint);
+        case ast::NodeKind::BinaryExpr:
+            return lower_binary(static_cast<const ast::BinaryExpr&>(e), hint);
+        case ast::NodeKind::CallExpr:
+            return lower_call(static_cast<const ast::CallExpr&>(e));
+        case ast::NodeKind::IfExpr:
+            return lower_if(static_cast<const ast::IfExpr&>(e), hint);
+        case ast::NodeKind::BlockExpr: {
+            const auto t = sema_ty(e);
+            const bool value = hint && t && !t->is_void();
+            return lower_block(static_cast<const ast::BlockExpr&>(e), value ? hint : std::nullopt);
+        }
+        default:
+            return unsupported(e.range, "this expression");
+        }
+    }
+
+    Operand lower_int_lit(const ast::IntLit& lit, std::optional<Ty> hint, bool negate) {
+        std::optional<Ty> t = hint && hint->kind == Ty::Kind::Int ? hint : sema_ty(lit);
+        if (!t || t->kind != Ty::Kind::Int) {
+            return unsupported(lit.range, "an integer literal of this type");
+        }
+        const auto v = lit.byte_char ? parse_int_literal(lit.text) : parse_int_literal(lit.text);
+        if (!v) {
+            return unsupported(lit.range, "this integer literal");
+        }
+        auto raw = static_cast<std::int64_t>(*v);
+        if (negate) {
+            raw = static_cast<std::int64_t>(std::uint64_t{0} - *v);
+        }
+        return Operand::imm_of(normalize(raw, *t), *t);
+    }
+
+    // The type both operands of a comparison share: a literal takes the
+    // other side's.
+    std::optional<Ty> operand_ty(const ast::BinaryExpr& b) {
+        const auto& l = strip_parens(*b.lhs);
+        const bool lhs_lit = l.kind == ast::NodeKind::IntLit || res_.folded_value(&l) != nullptr;
+        const auto lt = sema_ty(l);
+        const auto rt = sema_ty(*b.rhs);
+        if (lhs_lit && rt) {
+            return rt;
+        }
+        return lt ? lt : rt;
+    }
+
+    Operand lower_unary(const ast::UnaryExpr& u, std::optional<Ty> hint) {
+        switch (u.op) {
+        case ast::UnaryOp::Neg: {
+            const auto& inner = strip_parens(*u.operand);
+            if (inner.kind == ast::NodeKind::IntLit) {
+                const auto t = hint && hint->kind == Ty::Kind::Int ? hint : sema_ty(u);
+                return lower_int_lit(static_cast<const ast::IntLit&>(inner), t, true);
+            }
+            const auto t = sema_ty(u);
+            if (!t || t->kind != Ty::Kind::Int) {
+                return unsupported(u.range, "a negation of this type");
+            }
+            const Operand x = lower_expr(*u.operand, t);
+            return arith(ast::BinaryOp::Sub, Operand::imm_of(0, *t), x);
+        }
+        case ast::UnaryOp::Not: {
+            const Operand x = lower_expr(*u.operand, Ty::boolean());
+            return bin(mir::BinOp::Xor, x, Operand::imm_of(1, Ty::boolean()));
+        }
+        case ast::UnaryOp::BitNot: {
+            const auto t = sema_ty(u);
+            if (!t || t->kind != Ty::Kind::Int) {
+                return unsupported(u.range, "a bitwise not of this type");
+            }
+            const Operand x = lower_expr(*u.operand, t);
+            return bin(mir::BinOp::Xor, x, Operand::imm_of(-1, *t));
+        }
+        default:
+            return unsupported(u.range, "this unary operator");
+        }
+    }
+
+    Operand lower_binary(const ast::BinaryExpr& b, std::optional<Ty> hint) {
+        using Op = ast::BinaryOp;
+        switch (b.op) {
+        case Op::And:
+        case Op::Or:
+            return short_circuit(b);
+        case Op::Eq:
+        case Op::Ne:
+        case Op::Lt:
+        case Op::Le:
+        case Op::Gt:
+        case Op::Ge: {
+            const auto t = operand_ty(b);
+            if (!t || t->is_void()) {
+                return unsupported(b.range, "a comparison of this type");
+            }
+            if (t->kind == Ty::Kind::Bool && b.op != Op::Eq && b.op != Op::Ne) {
+                return unsupported(b.range, "an ordering comparison of Bool");
+            }
+            const Operand l = lower_expr(*b.lhs, t);
+            const Operand r = lower_expr(*b.rhs, t);
+            static constexpr mir::CmpOp ops[] = {mir::CmpOp::Eq,
+                                                 mir::CmpOp::Ne,
+                                                 mir::CmpOp::Lt,
+                                                 mir::CmpOp::Le,
+                                                 mir::CmpOp::Gt,
+                                                 mir::CmpOp::Ge};
+            return cmp(ops[static_cast<int>(b.op) - static_cast<int>(Op::Eq)], l, r);
+        }
+        default:
+            break;
+        }
+        auto t = sema_ty(b);
+        if (t && t->kind == Ty::Kind::Int && hint && hint->kind == Ty::Kind::Int
+            && strip_parens(*b.lhs).kind == ast::NodeKind::IntLit
+            && strip_parens(*b.rhs).kind == ast::NodeKind::IntLit) {
+            t = hint;
+        }
+        if (!t || t->kind != Ty::Kind::Int) {
+            return unsupported(b.range, "this operator on this type");
+        }
+        switch (b.op) {
+        case Op::Add:
+        case Op::Sub:
+        case Op::Mul:
+        case Op::Div:
+        case Op::Mod:
+        case Op::WrappingAdd:
+        case Op::WrappingSub:
+        case Op::WrappingMul:
+        case Op::BitAnd:
+        case Op::BitOr:
+        case Op::BitXor:
+            break;
+        default:
+            return unsupported(b.range, "this binary operator");
+        }
+        const Operand l = lower_expr(*b.lhs, t);
+        const Operand r = lower_expr(*b.rhs, t);
+        switch (b.op) {
+        case Op::Add:
+        case Op::Sub:
+        case Op::Mul:
+            return arith(b.op, l, r);
+        case Op::Div:
+            return divide(l, r, false);
+        case Op::Mod:
+            return divide(l, r, true);
+        case Op::WrappingAdd:
+            return bin(mir::BinOp::Add, l, r);
+        case Op::WrappingSub:
+            return bin(mir::BinOp::Sub, l, r);
+        case Op::WrappingMul:
+            return bin(mir::BinOp::Mul, l, r);
+        case Op::BitAnd:
+            return bin(mir::BinOp::And, l, r);
+        case Op::BitOr:
+            return bin(mir::BinOp::Or, l, r);
+        default:
+            return bin(mir::BinOp::Xor, l, r);
+        }
+    }
+
+    // §4 `+ - *` panic on overflow, or wrap under the release profile.
+    Operand arith(ast::BinaryOp op, Operand a, Operand b) {
+        const auto [bop, oop, text] =
+            op == ast::BinaryOp::Add
+                ? std::tuple{mir::BinOp::Add, mir::OvOp::Add, "integer overflow in +"}
+            : op == ast::BinaryOp::Sub
+                ? std::tuple{mir::BinOp::Sub, mir::OvOp::Sub, "integer overflow in -"}
+                : std::tuple{mir::BinOp::Mul, mir::OvOp::Mul, "integer overflow in *"};
+        if (opts_.release) {
+            return bin(bop, a, b);
+        }
+        const Temp v = temp();
+        const Temp flag = temp();
+        emit(mir::Overflow{v, flag, oop, a, b});
+        panic_if(Operand::of(flag, Ty::boolean()), text);
+        return Operand::of(v, a.ty);
+    }
+
+    // §4 `/` and `%`: a zero divisor panics; `MIN / -1` overflows (a panic,
+    // or MIN under release) and `MIN % -1` is 0, as in the C++ prelude's
+    // idiv / irem. A literal divisor drops the checks it can't fail.
+    Operand divide(Operand a, Operand b, bool rem) {
+        const Ty t = a.ty;
+        const bool imm = b.kind == Operand::Kind::Imm;
+        if (!imm || b.imm == 0) {
+            panic_if(cmp(mir::CmpOp::Eq, b, Operand::imm_of(0, t)),
+                     rem ? "remainder by zero" : "division by zero");
+        }
+        const mir::BinOp op = rem ? (t.is_signed ? mir::BinOp::SRem : mir::BinOp::URem)
+                                  : (t.is_signed ? mir::BinOp::SDiv : mir::BinOp::UDiv);
+        if (!t.is_signed || (imm && b.imm != -1)) {
+            return bin(op, a, b);
+        }
+        const Slot out = new_slot(t);
+        const BlockId minus_one = new_block();
+        const BlockId plain = new_block();
+        const BlockId join = new_block();
+        terminate(mir::CondBr{cmp(mir::CmpOp::Eq, b, Operand::imm_of(-1, t)), minus_one, plain});
+        switch_to(minus_one);
+        if (rem) {
+            store(out, Operand::imm_of(0, t));
+        } else {
+            if (!opts_.release) {
+                panic_if(cmp(mir::CmpOp::Eq, a, Operand::imm_of(min_of(t), t)),
+                         "integer overflow in /");
+            }
+            store(out, bin(mir::BinOp::Sub, Operand::imm_of(0, t), a));
+        }
+        terminate(mir::Br{join});
+        switch_to(plain);
+        store(out, bin(op, a, b));
+        terminate(mir::Br{join});
+        switch_to(join);
+        return load(out);
+    }
+
+    Operand short_circuit(const ast::BinaryExpr& b) {
+        const bool is_and = b.op == ast::BinaryOp::And;
+        const Slot out = new_slot(Ty::boolean());
+        const Operand l = lower_expr(*b.lhs, Ty::boolean());
+        store(out, l);
+        const BlockId rhs = new_block();
+        const BlockId join = new_block();
+        terminate(is_and ? mir::CondBr{l, rhs, join} : mir::CondBr{l, join, rhs});
+        switch_to(rhs);
+        const Operand r = lower_expr(*b.rhs, Ty::boolean());
+        store(out, r);
+        terminate(mir::Br{join});
+        switch_to(join);
+        return load(out);
+    }
+
+    Operand lower_call(const ast::CallExpr& c) {
+        const auto& callee = strip_parens(*c.callee);
+        // §17 `Int32(x)` converts like the C++ backend's static_cast: it
+        // truncates, or extends by the source's sign.
+        if (callee.kind == ast::NodeKind::IdentExpr && c.args.size() == 1
+            && res_.symbol_of(&callee) == nullptr) {
+            const auto kind = sema::TypeArena::primitive_kind_by_name(
+                static_cast<const ast::IdentExpr&>(callee).name);
+            if (const auto to = ty_of_kind(kind); to && to->kind == Ty::Kind::Int) {
+                const auto& arg = *c.args[0].value;
+                const auto from = sema_ty(arg);
+                if (!from || from->kind != Ty::Kind::Int) {
+                    return unsupported(c.range, "a conversion from this type");
+                }
+                const Operand a = lower_expr(arg, from);
+                if (a.kind == Operand::Kind::Imm) {
+                    // Extend by the source's sign, then wrap to the target.
+                    std::int64_t v = a.imm;
+                    if (!from->is_signed && from->bits < 64) {
+                        v = static_cast<std::int64_t>(static_cast<std::uint64_t>(v)
+                                                      & ((std::uint64_t{1} << from->bits) - 1));
+                    }
+                    return Operand::imm_of(normalize(v, *to), *to);
+                }
+                const Temp t = temp();
+                emit(mir::Cast{t, a, *to});
+                return Operand::of(t, *to);
+            }
+        }
+        const sema::Symbol* sym =
+            callee.kind == ast::NodeKind::IdentExpr ? res_.symbol_of(&callee) : nullptr;
+        const ast::FuncDecl* decl = sym != nullptr && sym->kind == sema::SymbolKind::Func
+                                            && sym->decl != nullptr
+                                            && sym->decl->kind == ast::NodeKind::Func
+                                        ? static_cast<const ast::FuncDecl*>(sym->decl)
+                                        : nullptr;
+        auto it = decl != nullptr ? func_index_.find(decl) : func_index_.end();
+        if (it == func_index_.end() || !c.type_args.empty()) {
+            return unsupported(c.range, "a call to this function");
+        }
+        const std::uint32_t index = it->second;
+        const auto params = mod_.functions[index].params;
+        if (c.args.size() != params.size()) {
+            return unsupported(c.range, "a call that leaves out an argument");
+        }
+        mir::Call call;
+        call.callee = index;
+        for (std::size_t i = 0; i < c.args.size(); ++i) {
+            if (c.args[i].is_inout) {
+                return unsupported(c.args[i].value->range, "an inout argument");
+            }
+            call.args.push_back(lower_expr(*c.args[i].value, params[i]));
+        }
+        const Ty result = mod_.functions[index].result;
+        if (!result.is_void()) {
+            call.dst = temp();
+        }
+        const auto dst = call.dst;
+        emit(std::move(call));
+        return dst ? Operand::of(*dst, result) : Operand::imm_of(0, Ty::void_());
+    }
+
+    Operand lower_if(const ast::IfExpr& i, std::optional<Ty> hint) {
+        if (!i.let_name.empty() || i.cond == nullptr) {
+            return unsupported(i.range, "an `if let`");
+        }
+        auto t = sema_ty(i);
+        const bool value = i.else_branch != nullptr && t && !t->is_void() && hint.has_value();
+        if (value && t->kind == Ty::Kind::Int && hint->kind == Ty::Kind::Int) {
+            t = hint;
+        }
+        const Operand c = lower_expr(*i.cond, Ty::boolean());
+        const BlockId then_b = new_block();
+        const BlockId else_b = i.else_branch != nullptr ? new_block() : 0;
+        const BlockId join = new_block();
+        const std::optional<Slot> out = value ? std::optional<Slot>{new_slot(*t)} : std::nullopt;
+        terminate(mir::CondBr{c, then_b, i.else_branch != nullptr ? else_b : join});
+        auto arm = [&](const ast::Expr& body, BlockId b) {
+            switch_to(b);
+            Operand v;
+            if (body.kind == ast::NodeKind::BlockExpr) {
+                v = lower_block(static_cast<const ast::BlockExpr&>(body), out ? t : std::nullopt);
+            } else {
+                v = lower_expr(body, out ? t : std::nullopt);
+            }
+            if (out && !terminated() && !v.ty.is_void()) {
+                store(*out, v);
+            }
+            terminate(mir::Br{join});
+        };
+        arm(*i.then_branch, then_b);
+        if (i.else_branch != nullptr) {
+            arm(*i.else_branch, else_b);
+        }
+        switch_to(join);
+        return out ? load(*out) : Operand::imm_of(0, Ty::void_());
+    }
+};
+
+}  // namespace
+
+std::optional<mir::Module> lower_to_mir(const ast::CompilationUnit& unit,
+                                        const sema::Resolution& resolution,
+                                        diag::DiagnosticReporter& rep,
+                                        const LlvmOptions& opts) {
+    return Lowerer(unit, resolution, rep, opts).run();
+}
+
+}  // namespace vestra::codegen

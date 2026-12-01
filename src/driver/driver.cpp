@@ -5,6 +5,7 @@
 
 #include "vestra/ast/printer.hpp"
 #include "vestra/codegen/cpp_emitter.hpp"
+#include "vestra/codegen/llvm_backend.hpp"
 #include "vestra/diag/diagnostic.hpp"
 #include "vestra/diag/source_manager.hpp"
 #include "vestra/lex/lexer.hpp"
@@ -45,6 +46,7 @@ Subcommands:
   build <file.vst> [-o DIR] [-I DIR ...] [--emit-only] [--dump-ast]
                    [--dump-tokens] [--skip-check] [--no-libc]
                    [--target=ARCH] [--target-features=LIST] [--profile=NAME]
+                   [--backend=cpp|llvm]
         Parse, semantically check, then transpile a Vestra source file to
         C++ (.hpp + .cpp) under DIR. §5: `import a.b.c` is followed to
         <entry-dir>/a/b/c.vst, and every transitively-imported module is
@@ -69,6 +71,10 @@ Subcommands:
         host's), cfg.has("f") is true for each --target-features entry,
         and cfg.profile is --profile (default debug). Under
         --profile=release, integer `+ - *` wrap instead of trapping (§4).
+        --backend=llvm writes textual LLVM IR (<stem>.ll) instead of C++.
+        It lowers a subset of the language (integer and Bool scalars,
+        functions, `@extern("C")`, `if`, `while`) and reports anything
+        else as an error; it needs a hosted build with no imports.
   check <file.vst> [-I DIR ...] [--target=ARCH] [--target-features=LIST] [--no-libc]
                    [--profile=NAME]
         Parse and run name resolution + type checking; print any diagnostics.
@@ -166,6 +172,8 @@ int run(std::span<const std::string_view> argv, std::ostream& out, std::ostream&
                 split_features(a, opts.target_features);
             } else if (a.starts_with("--profile=")) {
                 opts.profile = std::string{a.substr(std::string_view{"--profile="}.size())};
+            } else if (a.starts_with("--backend=")) {
+                opts.backend = std::string{a.substr(std::string_view{"--backend="}.size())};
             } else if (!a.empty() && a[0] != '-') {
                 opts.input = std::string{a};
             } else {
@@ -657,6 +665,10 @@ int run_build(const BuildOptions& opts, std::ostream& out, std::ostream& err) {
     if (graph.entry < 0) {
         return 1;
     }
+    if (opts.backend != "cpp" && opts.backend != "llvm") {
+        err << "vestra: unknown backend '" << opts.backend << "' (expected cpp or llvm)\n";
+        return 2;
+    }
     auto& units = graph.units;
     auto& files = graph.files;
     auto& deps = graph.deps;
@@ -738,6 +750,34 @@ int run_build(const BuildOptions& opts, std::ostream& out, std::ostream& err) {
             }
         }
 
+        if (opts.backend == "llvm") {
+            if (opts.skip_check) {
+                err << "vestra: --backend=llvm needs sema; drop --skip-check\n";
+                return 2;
+            }
+            if (opts.no_libc) {
+                err << "vestra: --backend=llvm doesn't build freestanding yet\n";
+                return 2;
+            }
+            auto mod = codegen::lower_to_mir(unit, resolver.resolution(), rep,
+                                             codegen::LlvmOptions{opts.profile == "release"});
+            if (!mod) {
+                rep.render_to(err);
+                return 1;
+            }
+            const auto ll = codegen::print_llvm(*mod);
+            const auto& basename = relpaths[i];
+            if (opts.emit_only) {
+                out << "// === " << basename << ".ll ===\n" << ll;
+            } else {
+                auto lpath = opts.out_dir / (basename + ".ll");
+                fs::create_directories(lpath.parent_path());
+                std::ofstream l(lpath);
+                l << ll;
+                out << "wrote " << lpath << "\n";
+            }
+            continue;
+        }
         codegen::CppEmitter emitter(rep, opts.skip_check ? nullptr : &resolver.resolution());
         emitter.set_no_libc(opts.no_libc);
         emitter.set_release(opts.profile == "release");

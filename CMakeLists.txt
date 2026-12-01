@@ -80,6 +80,8 @@ set(vestra_sources
     src/codegen/cpp_emitter_stmts.cpp
     src/codegen/cpp_emitter_errors.cpp
     src/codegen/cpp_emitter_prelude.cpp
+    src/codegen/mir_lower.cpp
+    src/codegen/llvm_emitter.cpp
     src/driver/driver.cpp)
 
 add_library(vestra_core STATIC ${vestra_sources})

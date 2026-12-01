@@ -1,0 +1,16 @@
+// §4 integer `+` panics on overflow in debug and wraps under --profile=release; the LLVM backend matches the C++ backend in both.
+
+@extern("C") func putchar(_ c: Int32) -> Int32
+
+func bump(_ v: Int8) -> Int8 {
+    return v + 100
+}
+
+func main() using Extern -> Int32 {
+    putchar(65)
+    putchar(10)
+    let b = bump(28)
+    putchar(Int32(b) + 193)
+    putchar(10)
+    return 3
+}

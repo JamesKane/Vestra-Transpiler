@@ -1,0 +1,147 @@
+// The LLVM backend (ROADMAP, "The next phase") must agree with the C++ backend on output and exit status: scalars, control flow, calls, §4 arithmetic and §19.9 left-to-right evaluation.
+
+@extern("C") func putchar(_ c: Int32) -> Int32
+
+const Base: Int32 = 10
+
+func digit(_ n: Int32) using Extern {
+    putchar(48 + n)
+}
+
+// Prints a non-negative Int64 in decimal.
+func show(_ v: Int64) using Extern {
+    if v >= 10 {
+        show(v / 10)
+    }
+    digit(Int32(v % 10))
+}
+
+func showSigned(_ v: Int64) using Extern {
+    if v < 0 {
+        putchar(45)
+        show(0 - v)
+    } else {
+        show(v)
+    }
+}
+
+func line() using Extern {
+    putchar(10)
+}
+
+func fib(_ n: Int32) -> Int32 {
+    if n < 2 { return n }
+    return fib(n - 1) + fib(n - 2)
+}
+
+func max(_ a: Int64, _ b: Int64) -> Int64 {
+    return if a > b { a } else { b }
+}
+
+// Each call prints its tag, so the order arguments evaluate in is visible.
+func tag(_ n: Int32) using Extern -> Int32 {
+    digit(n)
+    return n
+}
+
+func pair(_ a: Int32, _ b: Int32) -> Int32 {
+    return a * Base + b
+}
+
+func isEven(_ n: UInt32) -> Bool {
+    return n % 2 == 0
+}
+
+func noisyTrue(_ n: Int32) using Extern -> Bool {
+    digit(n)
+    return true
+}
+
+func noisyFalse(_ n: Int32) using Extern -> Bool {
+    digit(n)
+    return false
+}
+
+func main() using Extern -> Int32 {
+    // Recursion and a while loop.
+    var i: Int32 = 0
+    while i < 10 {
+        digit(fib(i) % Base)
+        i += 1
+    }
+    line()
+
+    // break and continue.
+    var k: Int64 = 0
+    var sum: Int64 = 0
+    while true {
+        k += 1
+        if k > 20 { break }
+        if k % 3 == 0 { continue }
+        sum += k
+    }
+    show(sum)
+    line()
+
+    // repeat-while runs its body first.
+    var r: Int32 = 5
+    repeat {
+        digit(r)
+        r -= 1
+    } while r > 7
+    line()
+
+    // Signed division and remainder truncate toward zero.
+    showSigned(Int64(-7) / 2)
+    putchar(32)
+    showSigned(Int64(-7) % 2)
+    putchar(32)
+    let m: Int32 = -2147483648
+    let neg1: Int32 = -1
+    showSigned(Int64(m % neg1))
+    line()
+
+    // Unsigned comparison and division.
+    let big: UInt32 = 4000000000
+    let small: UInt32 = 3
+    if big > small { digit(1) } else { digit(0) }
+    show(Int64(big / small))
+    line()
+
+    // Wrapping arithmetic and bitwise operators.
+    let w: UInt8 = 250
+    show(Int64(w &+ 10))
+    putchar(32)
+    let x: Int16 = 0x0F0F
+    show(Int64(x & 0x00FF))
+    putchar(32)
+    show(Int64(x | 0x7000))
+    putchar(32)
+    show(Int64(x ^ 0x0F00))
+    putchar(32)
+    showSigned(Int64(~x))
+    line()
+
+    // Bool operators short-circuit, left to right.
+    if noisyFalse(1) && noisyTrue(2) { digit(9) }
+    if noisyTrue(3) || noisyFalse(4) { digit(5) }
+    if !isEven(7) { digit(6) }
+    line()
+
+    // Arguments and operands evaluate left to right.
+    show(Int64(pair(tag(1), tag(2))))
+    putchar(32)
+    show(Int64(tag(3) + tag(4)))
+    line()
+
+    // if as a value, and compound assignment.
+    var acc: Int64 = max(3, 8)
+    acc *= 5
+    acc -= 1
+    acc /= 3
+    acc %= 7
+    acc |= 16
+    show(acc)
+    line()
+    return 0
+}

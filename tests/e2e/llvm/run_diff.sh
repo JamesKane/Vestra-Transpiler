@@ -1,0 +1,37 @@
+#!/bin/sh
+# The LLVM backend's behavioural differential (ROADMAP, "Testing once
+# byte-identity no longer applies"): build SRC with both backends, run both,
+# and require the same stdout, stderr and exit status. The C++ backend is the
+# reference. The .ll is compiled at -O0 and -O2, so IR that leans on
+# undefined behaviour shows up as a difference.
+#
+# EXPECT, when given, is a line the run must print (to stdout or stderr), so
+# a program that is meant to panic can't pass by exiting cleanly in both.
+#
+# usage: run_diff.sh VESTRA CXX SRC WORKDIR PROFILE [EXPECT]
+set -u
+vestra=$1 cxx=$2 src=$3 dir=$4 profile=$5 expect=${6:-}
+stem=$(basename "$src" .vst)
+rm -rf "$dir" && mkdir -p "$dir/cpp" "$dir/ll" || exit 1
+"$vestra" build --profile="$profile" "$src" -o "$dir/cpp" >/dev/null || exit 1
+"$cxx" -std=c++26 -O0 -w -I"$dir/cpp" "$dir/cpp/$stem.cpp" -o "$dir/cpp/app" || exit 1
+"$vestra" build --backend=llvm --profile="$profile" "$src" -o "$dir/ll" >/dev/null || exit 1
+# A subshell, so the shell's own "Abort trap" notice stays out of the log.
+( "$dir/cpp/app" >"$dir/cpp.out" 2>"$dir/cpp.err" ) 2>/dev/null
+echo "exit $?" >>"$dir/cpp.out"
+for opt in O0 O2; do
+    "$cxx" -Wno-override-module -$opt -x ir "$dir/ll/$stem.ll" -o "$dir/ll/app_$opt" || exit 1
+    ( "$dir/ll/app_$opt" >"$dir/ll_$opt.out" 2>"$dir/ll_$opt.err" ) 2>/dev/null
+    echo "exit $?" >>"$dir/ll_$opt.out"
+    for k in out err; do
+        if ! diff "$dir/cpp.$k" "$dir/ll_$opt.$k"; then
+            echo "run_diff: the -$opt LLVM build's $k differs from the C++ build's"
+            exit 1
+        fi
+    done
+done
+cat "$dir/cpp.out" "$dir/cpp.err"
+if [ -n "$expect" ] && ! cat "$dir/cpp.out" "$dir/cpp.err" | grep -qxF -- "$expect"; then
+    echo "run_diff: expected the line '$expect'"
+    exit 1
+fi
