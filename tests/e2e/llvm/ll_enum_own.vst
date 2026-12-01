@@ -1,0 +1,133 @@
+// §6 an enum payload may own heap memory (a String, a Vec, a struct or enum holding one): the enum is dropped by the case it holds when its owner's scope ends or it is reassigned, a copy copies that case's payload, and a `match` binding reads the payload where it lies (using it by value copies it). Both backends; run_diff.sh's checked build catches a leak or a double free.
+
+struct Tag {
+    var label: String
+    var weight: Int32
+}
+
+enum Msg {
+    case text(String)
+    case tagged(Tag, Int32)
+    case list(Vec[String])
+    case none
+
+    func describe() using Alloc -> String {
+        match self {
+            case .text(let s): { return "text \(s)" }
+            case .tagged(let t, let n): { return "tagged \(t.label)/\(t.weight)/\(n)" }
+            case .list(let v): { return "list \(v.len())" }
+            case .none: { return "none" }
+        }
+    }
+
+    sink func into_text() using Alloc -> String {
+        match self {
+            case .text(let s): { return s }
+            default: { return "?" }
+        }
+    }
+}
+
+struct Envelope {
+    var msg: Msg
+    var id: Int32
+}
+
+enum Wrapped {
+    case env(Envelope)
+    case raw(Msg, String)
+    case nothing
+}
+
+func make(_ s: Str) using Alloc -> Msg {
+    return .text(s)
+}
+
+func listed(_ a: Str, _ b: Str) using Alloc -> Msg {
+    var v: Vec[String] = Vec.new()
+    v.push(a)
+    v.push(b)
+    return .list(v)
+}
+
+func first(_ m: Msg) using Alloc -> String {
+    match m {
+        case .text(let s) where s.len() > 3: { return s }
+        case .text(_): { return "short" }
+        case .list(let v) where v.len() > 0: { return v[0] }
+        default: { return "-" }
+    }
+}
+
+func unwrap(_ w: Wrapped) using Alloc -> String {
+    match w {
+        case .env(let e): { return "env \(e.id) \(e.msg.describe())" }
+        case .raw(let m, let note): { return "raw \(m.describe()) \(note)" }
+        case .nothing: { return "nothing" }
+    }
+}
+
+func main() using Log, Alloc -> Int32 {
+    // Reassignment across cases drops the case the old value held.
+    var a = make("hello")
+    println(a.describe())
+    a = .tagged(Tag(label: "red", weight: 3), 7)
+    println(a.describe())
+    a = listed("x", "yz")
+    println(a.describe())
+    a = .none
+    println(a.describe())
+    a = .text("again")
+
+    // A copy is independent of its source.
+    var b = copy a
+    b = .text("changed")
+    println("\(a.describe()) | \(b.describe())")
+    let c = copy b
+    println(c.describe())
+
+    // A made scrutinee; a failed guard after an owned binding.
+    println("\(first(make("abcdef"))) \(first(make("ab"))) \(first(listed("p", "q"))) \(first(.none))")
+    match make("statement") {
+        case .text(let s) where s.len() > 100: { println("long") }
+        case .text(let s): { println("bound \(s)") }
+        default: { }
+    }
+
+    // A binding used by value is a copy; the scrutinee keeps its own.
+    let kept = match a {
+        case .text(let s): s
+        default: copy c.describe()
+    }
+    println("\(kept) \(a.describe())")
+
+    // A sink method consumes a copy.
+    println("\(a.into_text()) \(a.describe())")
+
+    // An enum in a struct in an enum, and a String beside an enum.
+    var w = Wrapped.env(Envelope(msg: listed("deep", "er"), id: 4))
+    println(unwrap(w))
+    w = .raw(.tagged(Tag(label: "blue", weight: 1), 2), "note")
+    println(unwrap(w))
+    let w2 = copy w
+    w = .nothing
+    println("\(unwrap(w)) \(unwrap(w2))")
+
+    // A struct field holding an enum, reassigned.
+    var e = Envelope(msg: .none, id: 1)
+    e.msg = make("field")
+    e.msg = listed("a", "b")
+    println(e.msg.describe())
+
+    // A return from inside an arm drops every owned local.
+    let last = make("leaving")
+    match last {
+        case .text(let s): {
+            let extra = make("extra")
+            println("\(s) \(extra.describe())")
+            return 0
+        }
+        default: { }
+    }
+    return 1
+}

@@ -16,7 +16,7 @@ rm -rf "$work" && mkdir -p "$work" || exit 1
 # main`, its inclusive range to a type's maximum never ends, and it
 # evaluates a struct's constructor arguments in field order, and its
 # statement-form match skips an enum pattern's sub-patterns.
-skip="tests/e2e/llvm/snap_unit_main.vst tests/e2e/llvm/ll_for_max.vst tests/e2e/llvm/ll_struct_order.vst tests/e2e/llvm/ll_enum_nested.vst"
+skip="tests/e2e/llvm/snap_unit_main.vst tests/e2e/llvm/ll_for_max.vst tests/e2e/llvm/ll_struct_order.vst tests/e2e/llvm/ll_enum_nested.vst tests/e2e/llvm/ll_enum_move.vst"
 accepted=0
 bad=0
 cd "$root" || exit 1

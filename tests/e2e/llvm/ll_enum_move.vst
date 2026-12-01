@@ -1,0 +1,23 @@
+// §6, §19.2 a `match` binding of an owned payload borrows it, and passing it to a `sink` parameter passes a copy, so the scrutinee keeps its payload (the C++ backend moves it out; SPEC_GAPS §6): prints "2 yo". LLVM build only.
+
+enum Msg {
+    case text(String)
+    case none
+}
+
+func take(_ s: sink String) -> Int64 {
+    return s.len()
+}
+
+func main() using Log, Alloc -> Int32 {
+    var b = Msg.text("yo")
+    match b {
+        case .text(let s): { print("\(take(s)) ") }
+        default: { }
+    }
+    match b {
+        case .text(let s): { println(s) }
+        default: { println("none") }
+    }
+    return 0
+}

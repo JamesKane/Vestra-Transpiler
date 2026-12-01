@@ -37,7 +37,7 @@ struct Ty {
     // A Vec's element type, as a Module::types index; a Struct's
     // Module::structs index; an Enum's Module::enums index.
     std::uint32_t elem = 0;
-    bool owns = false;  // a Struct with a field that owns heap memory
+    bool owns = false;  // a Struct or Enum with a part that owns heap memory
 
     static Ty void_() { return {}; }
     static Ty boolean() { return {Kind::Bool, 1, false}; }
@@ -50,11 +50,14 @@ struct Ty {
     static Ty structure(std::uint32_t index, bool owns) {
         return {Kind::Struct, 0, false, index, owns};
     }
-    static Ty enumeration(std::uint32_t index) { return {Kind::Enum, 0, false, index}; }
+    static Ty enumeration(std::uint32_t index, bool owns) {
+        return {Kind::Enum, 0, false, index, owns};
+    }
     // Owns heap memory: copied when a place is used by value, dropped at
     // the end of its owner's scope.
     [[nodiscard]] bool is_owned() const {
-        return kind == Kind::String || kind == Kind::Vec || (kind == Kind::Struct && owns);
+        return kind == Kind::String || kind == Kind::Vec
+               || ((kind == Kind::Struct || kind == Kind::Enum) && owns);
     }
     [[nodiscard]] bool is_float() const { return kind == Kind::Float; }
     [[nodiscard]] bool is_void() const { return kind == Kind::Void; }

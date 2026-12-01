@@ -5853,7 +5853,9 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
             "ll_struct_own|debug|gamma#0/reset 9"
             "ll_struct_own|release|gamma#0/reset 9"
             "ll_enum|debug|110 0"
-            "ll_enum|release|110 0")
+            "ll_enum|release|110 0"
+            "ll_enum_own|debug|leaving text extra"
+            "ll_enum_own|release|leaving text extra")
         string(REPLACE "|" ";" parts "${spec}")
         list(GET parts 0 prog)
         list(GET parts 1 profile)
@@ -5884,6 +5886,12 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     add_test(
         NAME    e2e_llvm_ll_enum_nested
         COMMAND sh -c "rm -rf ${e2e_llvm_dir}/enum_nested && $<TARGET_FILE:vestra> build --backend=llvm ${e2e_llvm_src}/ll_enum_nested.vst -o ${e2e_llvm_dir}/enum_nested >/dev/null && ${CMAKE_CXX_COMPILER} -Wno-override-module -x ir ${e2e_llvm_dir}/enum_nested/ll_enum_nested.ll -o ${e2e_llvm_dir}/enum_nested/app && ${e2e_llvm_dir}/enum_nested/app | grep -qx 'circle other'")
+
+    # §6 a sink use of a match binding passes a copy (the C++ backend
+    # moves the payload out of the scrutinee, so the LLVM build runs alone).
+    add_test(
+        NAME    e2e_llvm_ll_enum_move
+        COMMAND sh -c "rm -rf ${e2e_llvm_dir}/enum_move && $<TARGET_FILE:vestra> build --backend=llvm ${e2e_llvm_src}/ll_enum_move.vst -o ${e2e_llvm_dir}/enum_move >/dev/null && ${CMAKE_CXX_COMPILER} -Wno-override-module -x ir ${e2e_llvm_dir}/enum_move/ll_enum_move.ll -o ${e2e_llvm_dir}/enum_move/app && ${e2e_llvm_dir}/enum_move/app | grep -qx '2 yo'")
 
     # §18 args(): run with arguments (RUN_ARGS reaches every build's run).
     foreach(profile debug release)
@@ -5926,7 +5934,7 @@ foreach(spec
         "ll_struct_derive|this declaration"
         "ll_struct_dup_method|a second method with the same name"
         "ll_struct_iter|changing a Vec while a .for. iterates it"
-        "ll_enum_owned|an enum payload of this type"
+        "ll_enum_borrow|changing a value while a .match. arm borrows part of it"
         "ll_enum_cycle|a type that holds itself by value"
         "ll_enum_orbind|an or-pattern that binds a name"
         "ll_match_int|a match on a value of this type")

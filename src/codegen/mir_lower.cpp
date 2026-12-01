@@ -291,6 +291,12 @@ private:
     Ty struct_ty(std::uint32_t i) const {
         return Ty::structure(i, i < struct_owns_.size() && struct_owns_[i]);
     }
+    // Likewise an enum with a payload that owns heap memory: its drop and
+    // copy glue branch on the tag.
+    std::vector<bool> enum_owns_;
+    Ty enum_ty(std::uint32_t i) const {
+        return Ty::enumeration(i, i < enum_owns_.size() && enum_owns_[i]);
+    }
 
     // The function being lowered.
     mir::Function* fn_ = nullptr;
@@ -374,42 +380,45 @@ private:
         }
         report_cycles();
         propagate_bad();
+        // Ownership, through structs and enums that hold each other.
         struct_owns_.assign(mod_.structs.size(), false);
+        enum_owns_.assign(mod_.enums.size(), false);
+        auto owned_part = [&](Ty t) {
+            return t.kind == Ty::Kind::String || t.kind == Ty::Kind::Vec
+                   || (t.kind == Ty::Kind::Struct && struct_owns_[t.elem])
+                   || (t.kind == Ty::Kind::Enum && enum_owns_[t.elem]);
+        };
         for (bool changed = true; changed;) {
             changed = false;
             for (std::size_t i = 0; i < mod_.structs.size(); ++i) {
-                const bool owns = std::ranges::any_of(mod_.structs[i].fields, [&](Ty t) {
-                    return t.kind == Ty::Kind::String || t.kind == Ty::Kind::Vec
-                           || (t.kind == Ty::Kind::Struct && struct_owns_[t.elem]);
-                });
+                const bool owns = std::ranges::any_of(mod_.structs[i].fields, owned_part);
                 changed = changed || owns != struct_owns_[i];
                 struct_owns_[i] = owns;
             }
+            for (std::size_t i = 0; i < mod_.enums.size(); ++i) {
+                const bool owns = std::ranges::any_of(mod_.enums[i].cases, [&](const auto& c) {
+                    return std::ranges::any_of(c, owned_part);
+                });
+                changed = changed || owns != enum_owns_[i];
+                enum_owns_[i] = owns;
+            }
         }
-        // A field laid out before its struct's ownership was known.
+        // A part laid out before its type's ownership was known.
+        auto refresh = [&](Ty& t) {
+            if (t.kind == Ty::Kind::Struct) {
+                t = struct_ty(t.elem);
+            } else if (t.kind == Ty::Kind::Enum) {
+                t = enum_ty(t.elem);
+            }
+        };
         for (auto& sdef : mod_.structs) {
-            for (auto& t : sdef.fields) {
-                if (t.kind == Ty::Kind::Struct) {
-                    t = struct_ty(t.elem);
-                }
+            std::ranges::for_each(sdef.fields, refresh);
+        }
+        for (auto& edef : mod_.enums) {
+            for (auto& c : edef.cases) {
+                std::ranges::for_each(c, refresh);
             }
         }
-        // An enum payload that owns memory (a struct with a String field)
-        // needs glue enums don't have yet: reported, with what holds it.
-        for (std::size_t i = 0; i < mod_.enums.size(); ++i) {
-            for (auto& c : mod_.enums[i].cases) {
-                for (auto& t : c) {
-                    if (t.kind == Ty::Kind::Struct) {
-                        t = struct_ty(t.elem);
-                    }
-                    if (t.is_owned() && !enum_bad_[i]) {
-                        unsupported(enum_decls_[i]->range, "an enum payload of this type");
-                        enum_bad_[i] = true;
-                    }
-                }
-            }
-        }
-        propagate_bad();
         for (const auto& d : unit_.decls) {
             if (res_.is_gated_out(d.get())) {
                 continue;
@@ -457,8 +466,7 @@ private:
         }
     }
 
-    // §6 an enum's cases and their payloads. A payload that owns memory
-    // needs drop and copy glue the backend doesn't emit yet: reported.
+    // §6 an enum's cases and their payloads.
     bool lay_out_enum(const ast::EnumDecl& ed) {
         if (!ed.attributes.empty()) {
             unsupported(ed.attributes.front().range,
@@ -474,7 +482,7 @@ private:
             std::vector<Ty> payload;
             for (const auto& [label, type] : c.payload) {
                 const auto t = ty_of_sig(type.get());
-                if (!t || t->is_void() || t->kind == Ty::Kind::Ptr || t->is_owned()) {
+                if (!t || t->is_void() || t->kind == Ty::Kind::Ptr) {
                     unsupported(c.range, "an enum payload of this type");
                     return false;
                 }
@@ -871,6 +879,13 @@ private:
             }
             return;
         }
+        if (t.kind == Ty::Kind::Enum) {
+            // §6 the payload of the case it holds.
+            for_each_owned_case(at, t, [&](std::uint32_t which, std::uint32_t i, Ty pt) {
+                drop_at(payload_addr(at, t, which, i), pt);
+            });
+            return;
+        }
         const char* fn = t.kind == Ty::Kind::String ? "__vstr_string_drop"
                          : mod_.types[t.elem].is_owned() ? "__vstr_vec_drop_strings"
                                                           : "__vstr_vec_drop_plain";
@@ -893,6 +908,18 @@ private:
             }
             return load(s);
         }
+        if (v.ty.kind == Ty::Kind::Enum) {
+            // The tag and payloads' bits, then a copy of the held case's
+            // owned payloads over them.
+            const Slot s = new_slot(v.ty);
+            store(s, v);
+            const Operand base = Operand::addr_of(s);
+            for_each_owned_case(base, v.ty, [&](std::uint32_t which, std::uint32_t i, Ty pt) {
+                const Operand at = payload_addr(base, v.ty, which, i);
+                emit(mir::StorePtr{at, copy_of(load_ptr(at, pt))});
+            });
+            return load(s);
+        }
         if (v.ty.kind == Ty::Kind::String) {
             return rt("__vstr_string_copy", v.ty, {v});
         }
@@ -901,6 +928,35 @@ private:
             return rt("__vstr_vec_copy_strings", v.ty, {v});
         }
         return rt("__vstr_vec_copy_plain", v.ty, {v, Operand::imm_of(size_of(e), Ty::integer(64, true))});
+    }
+
+    // Calls `f(case, payload index, payload type)` for each owned payload
+    // of the case the enum at `at` holds: a test of the tag per case with
+    // one, all rejoining after.
+    template <typename F>
+    void for_each_owned_case(Operand at, Ty t, F f) {
+        const auto& cases = mod_.enums[t.elem].cases;
+        const Operand tag = tag_of(at, t);
+        const BlockId join = new_block();
+        for (std::uint32_t c = 0; c < cases.size(); ++c) {
+            if (!std::ranges::any_of(cases[c], &Ty::is_owned)) {
+                continue;
+            }
+            const BlockId held = new_block();
+            const BlockId next = new_block();
+            terminate(mir::CondBr{cmp(mir::CmpOp::Eq, tag, Operand::imm_of(c, Ty::integer(32, true))),
+                                  held, next});
+            switch_to(held);
+            for (std::uint32_t i = 0; i < cases[c].size(); ++i) {
+                if (cases[c][i].is_owned()) {
+                    f(c, i, cases[c][i]);
+                }
+            }
+            terminate(mir::Br{join});
+            switch_to(next);
+        }
+        terminate(mir::Br{join});
+        switch_to(join);
     }
 
     // A value's size in memory, as LLVM lays it out (i1 takes a byte).
@@ -960,7 +1016,7 @@ private:
                           ? enum_index_.find(static_cast<const ast::EnumDecl*>(d))
                           : enum_index_.end();
             return it != enum_index_.end() && !enum_bad_[it->second]
-                       ? std::optional<Ty>{Ty::enumeration(it->second)}
+                       ? std::optional<Ty>{enum_ty(it->second)}
                        : std::nullopt;
         }
         return ty_of_kind(t->kind());
@@ -990,7 +1046,7 @@ private:
                 if (it->second < enum_bad_.size() && enum_bad_[it->second]) {
                     return std::nullopt;
                 }
-                return Ty::enumeration(it->second);
+                return enum_ty(it->second);
             }
         }
         return ty_of_ast(t);
@@ -1142,9 +1198,17 @@ private:
         }
         return slot_of(x);
     }
+    // Likewise a value a `match` arm's binding borrows part of (the C++
+    // backend's reference would dangle).
+    std::vector<Slot> matching_;
     bool check_not_iterating(const ast::Expr& base, diag::SourceRange r) {
-        if (const auto s = root_slot(base); s && std::ranges::contains(iterating_, *s)) {
+        const auto s = root_slot(base);
+        if (s && std::ranges::contains(iterating_, *s)) {
             unsupported(r, "changing a Vec while a `for` iterates it");
+            return false;
+        }
+        if (s && std::ranges::contains(matching_, *s)) {
+            unsupported(r, "changing a value while a `match` arm borrows part of it");
             return false;
         }
         return true;
@@ -2728,13 +2792,22 @@ private:
             t = hint;
         }
         const Operand at = addr_of_value(*m.scrutinee, *st);
+        // An arm that binds part of an owned scrutinee borrows it.
+        const auto root = st->is_owned() ? root_slot(*m.scrutinee) : std::nullopt;
         const std::optional<Slot> out = value ? std::optional<Slot>{new_slot(*t)} : std::nullopt;
         const BlockId join = new_block();
         bool reached = false;  // whether any arm's body falls through to `join`
         for (const auto& arm : m.arms) {
             const BlockId next = new_block();
+            const bool borrows = root && arm.pattern != nullptr && binds(*arm.pattern);
+            if (borrows) {
+                matching_.push_back(*root);
+            }
             if (!arm.is_default && arm.pattern != nullptr
                 && !test_pattern(*arm.pattern, at, *st, next)) {
+                if (borrows) {
+                    matching_.pop_back();
+                }
                 return Operand::imm_of(0, Ty::void_());
             }
             if (arm.guard != nullptr) {
@@ -2753,6 +2826,9 @@ private:
             if (out && !terminated() && !v.ty.is_void()) {
                 store(*out, v);
             }
+            if (borrows) {
+                matching_.pop_back();
+            }
             reached = reached || !terminated();
             terminate(mir::Br{join});
             switch_to(next);
@@ -2768,16 +2844,17 @@ private:
 
     // Tests pattern `p` against the value of type `t` at `at`: on a
     // mismatch it branches to `fail`, and otherwise continues (in a new
-    // block) with the pattern's bindings made. A binding holds a copy of
-    // the part it names (payloads own nothing yet). False when the pattern
-    // isn't lowered (reported).
+    // block) with the pattern's bindings made. A binding holds the bits of
+    // the part it names: an owned part is borrowed (not dropped; a use by
+    // value copies it, as for any place). False when the pattern isn't
+    // lowered (reported).
     bool test_pattern(const ast::Pattern& p, Operand at, Ty t, BlockId fail) {
         switch (p.kind) {
         case ast::NodeKind::WildcardPat:
             return true;
         case ast::NodeKind::BindPat: {
             const auto* sym = res_.pattern_symbol(&p);
-            if (sym == nullptr || t.is_owned()) {
+            if (sym == nullptr) {
                 unsupported(p.range, "this binding pattern");
                 return false;
             }
