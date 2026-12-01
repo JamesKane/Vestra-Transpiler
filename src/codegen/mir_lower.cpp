@@ -95,6 +95,18 @@ std::optional<Ty> ty_of_ast(const ast::Type* t) {
     return std::nullopt;
 }
 
+std::string ty_spelling(Ty t) {
+    switch (t.kind) {
+    case Ty::Kind::Void:
+        return "Unit";
+    case Ty::Kind::Bool:
+        return "Bool";
+    case Ty::Kind::Int:
+        return std::format("{}Int{}", t.is_signed ? "" : "U", t.bits);
+    }
+    return "Unit";
+}
+
 // Truncates `v` to `ty`'s width and sign-extends it back, so an immediate has
 // one spelling per value.
 std::int64_t normalize(std::int64_t v, Ty ty) {
@@ -306,6 +318,14 @@ private:
         }
         fn.result = *r;
 
+        // An attribute the backend doesn't apply would otherwise vanish
+        // (`@section`, `@weak`, `@naked`, ...). `@when` was applied by sema.
+        for (const auto& a : f.attributes) {
+            if (a.name != "extern" && a.name != "symbol" && a.name != "when") {
+                unsupported(a.range, std::format("the attribute @{}", a.name));
+                return;
+            }
+        }
         const auto* ext = find_attr(f, "extern");
         const std::string symbol = string_arg(find_attr(f, "symbol"));
         const bool is_main =
@@ -346,7 +366,8 @@ private:
 
     void define(const ast::FuncDecl& f, std::uint32_t index) {
         fn_ = &mod_.functions[index];
-        unit_main_ = fn_->symbol == "main" && f.result == nullptr;
+        const auto written = ty_of_ast(f.result.get());
+        unit_main_ = fn_->symbol == "main" && written && written->is_void();
         locals_.clear();
         loops_.clear();
         cur_ = new_block();
@@ -364,7 +385,7 @@ private:
                             fn_->result.is_void() || unit_main_ ? std::nullopt
                                                                 : std::optional<Ty>{fn_->result});
         } else {
-            v = lower_expr(body, fn_->result);
+            v = lower_as(body, fn_->result);
         }
         if (!terminated()) {
             if (unit_main_) {
@@ -457,7 +478,7 @@ private:
         for (std::size_t i = 0; i < b.stmts.size(); ++i) {
             const auto& s = *b.stmts[i];
             if (want && i + 1 == b.stmts.size() && s.kind == ast::NodeKind::ExprStmt) {
-                return lower_expr(*static_cast<const ast::ExprStmt&>(s).expr, want);
+                return lower_as(*static_cast<const ast::ExprStmt&>(s).expr, *want);
             }
             lower_stmt(s);
         }
@@ -486,7 +507,7 @@ private:
         case ast::NodeKind::ReturnStmt: {
             const auto& r = static_cast<const ast::ReturnStmt&>(s);
             if (r.value != nullptr) {
-                const Operand v = lower_expr(*r.value, fn_->result);
+                const Operand v = lower_as(*r.value, fn_->result);
                 terminate(mir::Ret{v});
             } else if (unit_main_) {
                 terminate(mir::Ret{Operand::imm_of(0, Ty::integer(32, true))});
@@ -546,7 +567,7 @@ private:
         const Slot slot = new_slot(*t);
         locals_[sym] = slot;
         if (value != nullptr) {
-            const Operand v = lower_expr(*value, *t);
+            const Operand v = lower_as(*value, *t);
             store(slot, v);
         }
     }
@@ -563,12 +584,12 @@ private:
         const Slot slot = it->second;
         const Ty t = fn_->slots[slot];
         if (a.op == ast::AssignOp::Assign) {
-            const Operand v = lower_expr(*a.value, t);
+            const Operand v = lower_as(*a.value, t);
             store(slot, v);
             return;
         }
         const Operand cur = load(slot);
-        const Operand rhs = lower_expr(*a.value, t);
+        const Operand rhs = lower_as(*a.value, t);
         Operand r;
         switch (a.op) {
         case ast::AssignOp::AddAssign:
@@ -609,7 +630,7 @@ private:
         ensure_open();
         terminate(mir::Br{w.repeat ? body : cond});
         switch_to(cond);
-        const Operand c = lower_expr(*w.cond, Ty::boolean());
+        const Operand c = lower_as(*w.cond, Ty::boolean());
         terminate(mir::CondBr{c, body, exit});
         switch_to(body);
         loops_.push_back({w.label, cond, exit});
@@ -657,6 +678,22 @@ private:
                                  : fv->kind == CK::UInt ? static_cast<std::int64_t>(fv->u)
                                                         : (fv->b ? 1 : 0);
         return Operand::imm_of(normalize(raw, *t), *t);
+    }
+
+    // Lowers `e` where a value of type `want` is required. Sema can accept a
+    // program whose types the backend can't pin (an unannotated `var i = 0`
+    // is an Int, yet compares against an Int32); that is reported rather
+    // than lowered to IR whose types disagree. An expression that diverges
+    // (its block ended in a `return` or a panic) has no value to check.
+    Operand lower_as(const ast::Expr& e, Ty want) {
+        Operand v = lower_expr(e, want);
+        if (v.ty == want || failed_ || (v.ty.is_void() && terminated())) {
+            return v;
+        }
+        return unsupported(e.range,
+                           std::format("a value of type {} where {} is expected",
+                                       ty_spelling(v.ty),
+                                       ty_spelling(want)));
     }
 
     Operand lower_expr(const ast::Expr& e, std::optional<Ty> hint) {
@@ -750,11 +787,11 @@ private:
             if (!t || t->kind != Ty::Kind::Int) {
                 return unsupported(u.range, "a negation of this type");
             }
-            const Operand x = lower_expr(*u.operand, t);
+            const Operand x = lower_as(*u.operand, *t);
             return arith(ast::BinaryOp::Sub, Operand::imm_of(0, *t), x);
         }
         case ast::UnaryOp::Not: {
-            const Operand x = lower_expr(*u.operand, Ty::boolean());
+            const Operand x = lower_as(*u.operand, Ty::boolean());
             return bin(mir::BinOp::Xor, x, Operand::imm_of(1, Ty::boolean()));
         }
         case ast::UnaryOp::BitNot: {
@@ -762,7 +799,7 @@ private:
             if (!t || t->kind != Ty::Kind::Int) {
                 return unsupported(u.range, "a bitwise not of this type");
             }
-            const Operand x = lower_expr(*u.operand, t);
+            const Operand x = lower_as(*u.operand, *t);
             return bin(mir::BinOp::Xor, x, Operand::imm_of(-1, *t));
         }
         default:
@@ -789,8 +826,8 @@ private:
             if (t->kind == Ty::Kind::Bool && b.op != Op::Eq && b.op != Op::Ne) {
                 return unsupported(b.range, "an ordering comparison of Bool");
             }
-            const Operand l = lower_expr(*b.lhs, t);
-            const Operand r = lower_expr(*b.rhs, t);
+            const Operand l = lower_as(*b.lhs, *t);
+            const Operand r = lower_as(*b.rhs, *t);
             static constexpr mir::CmpOp ops[] = {mir::CmpOp::Eq,
                                                  mir::CmpOp::Ne,
                                                  mir::CmpOp::Lt,
@@ -827,8 +864,8 @@ private:
         default:
             return unsupported(b.range, "this binary operator");
         }
-        const Operand l = lower_expr(*b.lhs, t);
-        const Operand r = lower_expr(*b.rhs, t);
+        const Operand l = lower_as(*b.lhs, *t);
+        const Operand r = lower_as(*b.rhs, *t);
         switch (b.op) {
         case Op::Add:
         case Op::Sub:
@@ -912,13 +949,13 @@ private:
     Operand short_circuit(const ast::BinaryExpr& b) {
         const bool is_and = b.op == ast::BinaryOp::And;
         const Slot out = new_slot(Ty::boolean());
-        const Operand l = lower_expr(*b.lhs, Ty::boolean());
+        const Operand l = lower_as(*b.lhs, Ty::boolean());
         store(out, l);
         const BlockId rhs = new_block();
         const BlockId join = new_block();
         terminate(is_and ? mir::CondBr{l, rhs, join} : mir::CondBr{l, join, rhs});
         switch_to(rhs);
-        const Operand r = lower_expr(*b.rhs, Ty::boolean());
+        const Operand r = lower_as(*b.rhs, Ty::boolean());
         store(out, r);
         terminate(mir::Br{join});
         switch_to(join);
@@ -976,7 +1013,7 @@ private:
             if (c.args[i].is_inout) {
                 return unsupported(c.args[i].value->range, "an inout argument");
             }
-            call.args.push_back(lower_expr(*c.args[i].value, params[i]));
+            call.args.push_back(lower_as(*c.args[i].value, params[i]));
         }
         const Ty result = mod_.functions[index].result;
         if (!result.is_void()) {
@@ -996,7 +1033,7 @@ private:
         if (value && t->kind == Ty::Kind::Int && hint->kind == Ty::Kind::Int) {
             t = hint;
         }
-        const Operand c = lower_expr(*i.cond, Ty::boolean());
+        const Operand c = lower_as(*i.cond, Ty::boolean());
         const BlockId then_b = new_block();
         const BlockId else_b = i.else_branch != nullptr ? new_block() : 0;
         const BlockId join = new_block();
@@ -1008,7 +1045,7 @@ private:
             if (body.kind == ast::NodeKind::BlockExpr) {
                 v = lower_block(static_cast<const ast::BlockExpr&>(body), out ? t : std::nullopt);
             } else {
-                v = lower_expr(body, out ? t : std::nullopt);
+                v = out ? lower_as(body, *t) : lower_expr(body, std::nullopt);
             }
             if (out && !terminated() && !v.ty.is_void()) {
                 store(*out, v);

@@ -1,0 +1,9 @@
+// An unannotated `var i = 0` is an Int, which sema lets meet an Int32; the LLVM backend reports the mix rather than emit IR whose types disagree.
+
+func count(_ n: Int32) -> Int32 {
+    var i = 0
+    while i < n {
+        i += 1
+    }
+    return 0
+}

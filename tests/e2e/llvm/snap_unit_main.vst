@@ -1,0 +1,4 @@
+// A `main` declared to return Unit exits with status 0 under the LLVM backend, whether it says `-> Unit` or nothing.
+
+func main() -> Unit {
+}
