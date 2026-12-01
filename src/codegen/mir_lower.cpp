@@ -1683,6 +1683,13 @@ private:
         const auto& name = static_cast<const ast::IdentExpr&>(callee).name;
         const auto* sym = res_.symbol_of(&callee);
         const bool builtin = sym == nullptr || (sym->kind == sema::SymbolKind::Func && sym->decl == nullptr);
+        if (builtin && name == "args" && c.args.empty()) {
+            const auto t = sema_ty(c);
+            if (!t || t->kind != Ty::Kind::Vec) {
+                return unsupported(c.range, "this `args()`");
+            }
+            return rt("__vstr_args", *t, {});
+        }
         if (builtin && name == "panic" && c.args.size() == 1 && c.args[0].label.empty()) {
             // §9 `panic(msg)` ends the path: what follows lowers into a
             // block nothing reaches.
@@ -1869,6 +1876,10 @@ private:
                 && !m.is_optional_chain) {
                 return rt(bt->kind == Ty::Kind::String ? "__vstr_string_len" : "__vstr_vec_len",
                           Ty::integer(64, true), {lower_borrow(*m.base)});
+            }
+            if (bt && bt->kind == Ty::Kind::Str && m.member == "len" && c.args.empty()
+                && !m.is_optional_chain) {
+                return rt("__vstr_view_len", Ty::integer(64, true), {lower_as(*m.base, Ty::str())});
             }
             if (!bt && m.member == "new" && c.args.empty()
                 && m.base->kind == ast::NodeKind::IdentExpr

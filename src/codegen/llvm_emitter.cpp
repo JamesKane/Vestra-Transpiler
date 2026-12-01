@@ -397,6 +397,12 @@ const std::vector<RuntimeFn>& runtime_fns() {
          "  store i64 %len1, ptr %lenp\n"
          "  ret ptr %p\n"
          "}\n"},
+        {"__vstr_view_len", {},
+         "define internal i64 @__vstr_view_len({ ptr, i64 } %v) {\n"
+         "entry:\n"
+         "  %n = extractvalue { ptr, i64 } %v, 1\n"
+         "  ret i64 %n\n"
+         "}\n"},
         {"__vstr_vec_len", {},
          "define internal i64 @__vstr_vec_len({ ptr, i64, i64 } %v) {\n"
          "entry:\n"
@@ -485,6 +491,45 @@ const std::vector<RuntimeFn>& runtime_fns() {
          "  %r = insertvalue { ptr, i64, i64 } %b, i64 %n, 2\n"
          "  ret { ptr, i64, i64 } %r\n"
          "}\n"},
+        // §18 `args()`: the command-line arguments `main` saved, argv[0]
+        // (the program name) first, as views in a new Vec each call.
+        {"__vstr_args", {"__vstr_alloc", "strlen"},
+         "@__vstr_argc = internal global i32 0\n"
+         "@__vstr_argv = internal global ptr null\n"
+         "\n"
+         "define internal { ptr, i64, i64 } @__vstr_args() {\n"
+         "entry:\n"
+         "  %argc = load i32, ptr @__vstr_argc\n"
+         "  %argv = load ptr, ptr @__vstr_argv\n"
+         "  %n = sext i32 %argc to i64\n"
+         "  %empty = icmp sle i64 %n, 0\n"
+         "  br i1 %empty, label %none, label %some\n"
+         "none:\n"
+         "  ret { ptr, i64, i64 } zeroinitializer\n"
+         "some:\n"
+         "  %bytes = mul i64 %n, 16\n"
+         "  %d = call ptr @__vstr_alloc(i64 %bytes)\n"
+         "  br label %test\n"
+         "test:\n"
+         "  %i = phi i64 [ 0, %some ], [ %i1, %body ]\n"
+         "  %more = icmp slt i64 %i, %n\n"
+         "  br i1 %more, label %body, label %done\n"
+         "body:\n"
+         "  %ap = getelementptr ptr, ptr %argv, i64 %i\n"
+         "  %a = load ptr, ptr %ap\n"
+         "  %len = call i64 @strlen(ptr %a)\n"
+         "  %v0 = insertvalue { ptr, i64 } poison, ptr %a, 0\n"
+         "  %v1 = insertvalue { ptr, i64 } %v0, i64 %len, 1\n"
+         "  %dp = getelementptr { ptr, i64 }, ptr %d, i64 %i\n"
+         "  store { ptr, i64 } %v1, ptr %dp\n"
+         "  %i1 = add i64 %i, 1\n"
+         "  br label %test\n"
+         "done:\n"
+         "  %r0 = insertvalue { ptr, i64, i64 } poison, ptr %d, 0\n"
+         "  %r1 = insertvalue { ptr, i64, i64 } %r0, i64 %n, 1\n"
+         "  %r2 = insertvalue { ptr, i64, i64 } %r1, i64 %n, 2\n"
+         "  ret { ptr, i64, i64 } %r2\n"
+         "}\n"},
     };
     return fns;
 }
@@ -496,6 +541,7 @@ std::string_view runtime_decl(std::string_view name) {
     if (name == "free") { return "declare void @free(ptr)"; }
     if (name == "abort") { return "declare void @abort() noreturn"; }
     if (name == "snprintf") { return "declare i32 @snprintf(ptr, i64, ptr, ...)"; }
+    if (name == "strlen") { return "declare i64 @strlen(ptr)"; }
     if (name == "llvm.memcpy") {
         return "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1 immarg)";
     }
@@ -525,6 +571,14 @@ public:
         }
         for (const auto& f : m_.functions) {
             symbols_.insert(f.symbol);
+            // §18 a program that calls `args()` has `main` save argc / argv.
+            for (const auto& b : f.blocks) {
+                for (const auto& inst : b.insts) {
+                    if (const auto* c = std::get_if<mir::RtCall>(&inst); c != nullptr && c->fn == "__vstr_args") {
+                        saves_args_ = true;
+                    }
+                }
+            }
         }
         for (const auto& f : m_.functions) {
             os_ << "\n";
@@ -606,6 +660,7 @@ private:
     bool uses_panic_str_ = false;
     bool uses_int_fmt_[2] = {false, false};  // `%lld`, `%llu`
     bool uses_memcmp_ = false;
+    bool saves_args_ = false;  // `main` takes argc / argv for args()
     std::set<std::string> runtime_used_;  // runtime helpers called
 
     // The runtime helpers used, with what they use, then the libc and LLVM
@@ -726,8 +781,14 @@ private:
     }
 
     void define(const mir::Function& f) {
-        os_ << "define " << (f.external_def ? "" : "internal ") << signature(f, true)
+        const bool entry_args = saves_args_ && f.symbol == "main" && f.params.empty();
+        std::string sig = signature(f, true);
+        if (entry_args) {
+            sig.replace(sig.size() - 2, 2, "(i32 %argc, ptr %argv)");
+        }
+        os_ << "define " << (f.external_def ? "" : "internal ") << sig
             << (m_.checked ? " sanitize_address" : "") << " {\n";
+
         for (std::size_t b = 0; b < f.blocks.size(); ++b) {
             os_ << "bb" << b << ":\n";
             if (b == 0) {
@@ -741,6 +802,10 @@ private:
                         os_ << std::format("  store {} zeroinitializer, ptr %s{}\n",
                                            ty_name(f.slots[s]), s);
                     }
+                }
+                if (entry_args) {
+                    os_ << "  store i32 %argc, ptr @__vstr_argc\n"
+                           "  store ptr %argv, ptr @__vstr_argv\n";
                 }
                 for (std::size_t p = 0; p < f.params.size(); ++p) {
                     os_ << std::format("  store {} %p{}, ptr %s{}\n", ty_name(f.params[p]), p, p);

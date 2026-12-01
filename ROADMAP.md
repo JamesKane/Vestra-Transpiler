@@ -84,10 +84,11 @@ literal, an interpolation, `copy` or a call; `len()`, `==`; `read` and
 `sink` arguments; dropped on every exit from its scope), `Vec[T]` of
 scalars, views and Strings (`Vec.new`, `push`, `len`, bounds-checked
 `v[i]` reads and writes, `for x in v`, copies; a change to a Vec a `for`
-is iterating is reported), `@extern("C")` declarations, and §4 checked arithmetic
+is iterating is reported), `args()` (`main` saves argc / argv when the
+program calls it), `@extern("C")` declarations, and §4 checked arithmetic
 (overflow, division, shifts) in both profiles. Anything else, and any build with
 imports or `--no-libc`, is reported as not lowered yet. Next in 3.1:
-`args()`, a Vec of Vecs, `for` over an iterator, a
+a Vec of Vecs, `for` over an iterator, a
 float splice (printf can't match std::format's shortest form), 128-bit constants past the Int64 range, `for` over a `Vec` or an
 iterator, and the hosted runtime's entry (`args()`) and `@panic_handler`.
 `print` goes through `printf("%.*s")`, so a NUL inside a string ends its

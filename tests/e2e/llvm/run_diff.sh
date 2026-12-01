@@ -8,6 +8,9 @@
 # EXPECT, when given, is a line the run must print (to stdout or stderr), so
 # a program that is meant to panic can't pass by exiting cleanly in both.
 #
+# RUN_ARGS, when set in the environment, is passed to every run (argv[0]
+# differs between the builds, so a test shouldn't print it).
+#
 # usage: run_diff.sh VESTRA CXX SRC WORKDIR PROFILE [EXPECT]
 set -u
 vestra=$1 cxx=$2 src=$3 dir=$4 profile=$5 expect=${6:-}
@@ -17,7 +20,7 @@ rm -rf "$dir" && mkdir -p "$dir/cpp" "$dir/ll" "$dir/llc" || exit 1
 "$cxx" -std=c++26 -O0 -w -I"$dir/cpp" "$dir/cpp/$stem.cpp" -o "$dir/cpp/app" || exit 1
 "$vestra" build --backend=llvm --profile="$profile" "$src" -o "$dir/ll" >/dev/null || exit 1
 # A subshell, so the shell's own "Abort trap" notice stays out of the log.
-( "$dir/cpp/app" >"$dir/cpp.out" 2>"$dir/cpp.err" ) 2>/dev/null
+( "$dir/cpp/app" ${RUN_ARGS:-} >"$dir/cpp.out" 2>"$dir/cpp.err" ) 2>/dev/null
 echo "exit $?" >>"$dir/cpp.out"
 # A third build is checked: ASan on every function (a double free or a
 # use after free aborts with a report) and the runtime's leak count (a
@@ -30,7 +33,7 @@ for opt in O0 O2 asan; do
     else
         "$cxx" -Wno-override-module -$opt -x ir "$dir/ll/$stem.ll" -o "$dir/ll/app_$opt" || exit 1
     fi
-    ( ASAN_OPTIONS=detect_leaks=0 "$dir/ll/app_$opt" >"$dir/ll_$opt.out" 2>"$dir/ll_$opt.err" ) 2>/dev/null
+    ( ASAN_OPTIONS=detect_leaks=0 "$dir/ll/app_$opt" ${RUN_ARGS:-} >"$dir/ll_$opt.out" 2>"$dir/ll_$opt.err" ) 2>/dev/null
     echo "exit $?" >>"$dir/ll_$opt.out"
     for k in out err; do
         if ! diff "$dir/cpp.$k" "$dir/ll_$opt.$k"; then

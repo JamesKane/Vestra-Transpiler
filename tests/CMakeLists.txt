@@ -5867,6 +5867,17 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
             COMMAND sh -c "rm -rf ${e2e_llvm_dir}/for_max_${opt} && $<TARGET_FILE:vestra> build --backend=llvm ${e2e_llvm_src}/ll_for_max.vst -o ${e2e_llvm_dir}/for_max_${opt} >/dev/null && ${CMAKE_CXX_COMPILER} -Wno-override-module -${opt} -x ir ${e2e_llvm_dir}/for_max_${opt}/ll_for_max.ll -o ${e2e_llvm_dir}/for_max_${opt}/app && ${e2e_llvm_dir}/for_max_${opt}/app; test $? -eq 16")
     endforeach()
 
+    # §18 args(): run with arguments (RUN_ARGS reaches every build's run).
+    foreach(profile debug release)
+        add_test(
+            NAME    e2e_llvm_ll_args_${profile}
+            COMMAND sh ${e2e_llvm_src}/run_diff.sh $<TARGET_FILE:vestra> ${CMAKE_CXX_COMPILER}
+                    ${e2e_llvm_src}/ll_args.vst ${e2e_llvm_dir}/ll_args_${profile} ${profile}
+                    "arg 2: 'two-words' (9)")
+        set_tests_properties(e2e_llvm_ll_args_${profile} PROPERTIES
+            ENVIRONMENT "RUN_ARGS=one two-words three")
+    endforeach()
+
     # The memory check itself: the checked build of a program with every
     # String drop deleted must report the leak (exit 99).
     add_test(

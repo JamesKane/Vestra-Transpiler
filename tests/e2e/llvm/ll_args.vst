@@ -1,0 +1,20 @@
+// §18 `args()` is the command-line arguments, argv[0] (the program name) first, as a Vec[Str] of views made new on each call. Both backends, run with arguments (the program name differs between the builds, so it isn't printed).
+
+func describe(_ a: Vec[Str]) using Log, Alloc {
+    println("count \(a.len())")
+    var i: Int = 1
+    while i < a.len() {
+        println("arg \(i): '\(a[i])' (\(a[i].len()))")
+        i += 1
+    }
+}
+
+func main() using Log, Alloc -> Int32 {
+    let a = args()
+    describe(a)
+    describe(args())
+    var total: Int = 0
+    for s in args() { total += 1 }
+    println("again \(total)")
+    return 0
+}
