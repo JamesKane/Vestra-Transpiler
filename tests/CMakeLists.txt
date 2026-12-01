@@ -5913,7 +5913,8 @@ foreach(spec
         "ll_struct_repr|the attribute @repr on a struct"
         "ll_struct_deinit|a .deinit."
         "ll_struct_vec|a binding of type Vec.P."
-        "ll_struct_derive|this declaration")
+        "ll_struct_derive|this declaration"
+        "ll_struct_dup_method|a second method with the same name")
     string(REPLACE "|" ";" parts "${spec}")
     list(GET parts 0 prog)
     list(GET parts 1 what)

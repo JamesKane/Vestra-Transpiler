@@ -359,9 +359,22 @@ private:
                 declare(static_cast<const ast::FuncDecl&>(*d), prefix, nullptr);
                 break;
             case ast::NodeKind::Struct: {
+                // Sema resolves a call to the first method of its name and
+                // accepts a second one (SPEC_GAPS §6), which would be a
+                // second definition of the same symbol: it is reported.
                 const auto& sd = static_cast<const ast::StructDecl&>(*d);
+                std::vector<std::string_view> names;
                 for (const auto& m : sd.methods) {
-                    declare(static_cast<const ast::FuncDecl&>(*m), prefix + sd.name + ".", &sd);
+                    const auto& f = static_cast<const ast::FuncDecl&>(*m);
+                    if (res_.is_gated_out(m.get())) {
+                        continue;
+                    }
+                    if (std::ranges::contains(names, std::string_view{f.name})) {
+                        unsupported(f.range, "a second method with the same name");
+                        continue;
+                    }
+                    names.emplace_back(f.name);
+                    declare(f, prefix + sd.name + ".", &sd);
                 }
                 break;
             }
@@ -2288,8 +2301,9 @@ private:
         const ast::FuncDecl* decl = nullptr;
         for (const auto& d : sd->methods) {
             const auto& f = static_cast<const ast::FuncDecl&>(*d);
-            if (f.name == m.member) {
+            if (f.name == m.member && func_index_.contains(&f)) {
                 decl = &f;
+                break;
             }
         }
         auto it = decl != nullptr ? func_index_.find(decl) : func_index_.end();

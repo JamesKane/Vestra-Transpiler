@@ -1,0 +1,16 @@
+// §6 sema accepts two methods of one struct with the same name (SPEC_GAPS §6; `@when` isn't applied to methods either): the LLVM backend reports the second rather than emitting a symbol twice.
+
+struct P {
+    var x: Int32
+    func f() -> Int32 {
+        return 1
+    }
+    func f() -> Int32 {
+        return 2
+    }
+}
+
+func main() -> Int32 {
+    let p = P(x: 0)
+    return p.f()
+}

@@ -1,10 +1,13 @@
-// §6 a struct is a value with a memberwise initializer: its arguments evaluate in the order written (§19.9); fields of every scalar width and Str read and write, nested fields too; a struct passes, returns and copies by value; a method reads `self` where it is, an `inout` one changes the caller's place, a `sink` one gets its own copy. Both backends.
+// §6 a struct (an empty one too) is a value with a memberwise initializer: its arguments evaluate in the order written (§19.9); fields of every scalar width and Str read and write, nested fields too; a struct passes, returns and copies by value; a method reads `self` where it is, an `inout` one changes the caller's place, a `sink` one gets its own copy. Both backends.
 
 struct Flags {
     var lit: Bool
     var small: Int8
     var level: UInt16
 }
+
+// An empty struct still takes a byte.
+struct Marker {}
 
 struct Wide {
     var big: Int128
@@ -50,6 +53,7 @@ struct Rect {
     var size: Point
     var name: Str
     var flags: Flags
+    var mark: Marker
 
     func area() -> Int32 {
         return self.size.x * self.size.y
@@ -81,7 +85,7 @@ func main() using Log, Alloc -> Int32 {
 
     // Copies are independent; a nested field writes through.
     var r = Rect(origin: p, size: make(3), name: "box",
-                 flags: Flags(lit: true, small: -5, level: 60000))
+                 flags: Flags(lit: true, small: -5, level: 60000), mark: Marker())
     var q = r.origin
     q.x = 100
     r.origin.y = 7

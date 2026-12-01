@@ -562,6 +562,11 @@ public:
             for (const auto& t : m_.structs[i].fields) {
                 fields += (fields.empty() ? "" : ", ") + ty_name(t);
             }
+            // An empty struct takes a byte, as in C (ASan can't
+            // instrument a zero-sized slot); no field names it.
+            if (fields.empty()) {
+                fields = "i8";
+            }
             os_ << std::format("%vstr.s{} = type {{ {} }}  ; {}\n", i, fields,
                                m_.structs[i].name);
         }
