@@ -69,8 +69,13 @@ void emit_prelude_never(std::ostream& hdr) {
     hdr << "template <> struct wrap_fp<double> { static constexpr bool v = true; };\n";
     hdr << "template <> struct wrap_fp<long double> { static constexpr bool v = true; };\n";
     hdr << "template <class T> struct wrap_uw { using type = unsigned; };\n";
-    hdr << "template <class T> requires(sizeof(T) > sizeof(unsigned)) struct wrap_uw<T> {\n";
+    hdr << "template <class T> requires(sizeof(T) > sizeof(unsigned) && sizeof(T) <= 8) "
+           "struct wrap_uw<T> {\n";
     hdr << "    using type = unsigned long long;\n";
+    hdr << "};\n";
+    // §4 Int128 / UInt128 wrap in their own width.
+    hdr << "template <class T> requires(sizeof(T) > 8) struct wrap_uw<T> {\n";
+    hdr << "    using type = __uint128_t;\n";
     hdr << "};\n";
     hdr << "template <class T, class V> constexpr T wrap_in(V x) { return static_cast<T>(x); }\n";
     hdr << "template <class T> constexpr T wrap_in(wlit x) {\n";
@@ -303,6 +308,8 @@ template <> struct div_int<long> { static constexpr bool v = true; };
 template <> struct div_int<unsigned long> { static constexpr bool v = true; };
 template <> struct div_int<long long> { static constexpr bool v = true; };
 template <> struct div_int<unsigned long long> { static constexpr bool v = true; };
+template <> struct div_int<__int128_t> { static constexpr bool v = true; };
+template <> struct div_int<__uint128_t> { static constexpr bool v = true; };
 // The Vestra type of a division or shift: both operands share it, except
 // that a literal operand arrives as a C++ int, so when exactly one side is
 // an int the type is the other side's. (C++ promotes an Int8 or Int16 to

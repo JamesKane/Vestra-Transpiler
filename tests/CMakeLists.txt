@@ -5825,7 +5825,9 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
             "ll_shift|debug|vestra panic: shift amount out of range"
             "ll_shift|release|2"
             "ll_float|debug|vestra panic: a checked conversion's value doesn't fit the target type"
-            "ll_float|release|vestra panic: a checked conversion's value doesn't fit the target type")
+            "ll_float|release|vestra panic: a checked conversion's value doesn't fit the target type"
+            "ll_int128|debug|vestra panic: integer overflow in /"
+            "ll_int128|release|340282366920938463463374607431768211455")
         string(REPLACE "|" ";" parts "${spec}")
         list(GET parts 0 prog)
         list(GET parts 1 profile)

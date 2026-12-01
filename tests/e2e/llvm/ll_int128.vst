@@ -1,0 +1,64 @@
+// §4 Int128 and UInt128 check overflow in their own width (a panic in debug, a wrap under --profile=release), and shift, divide and convert as the narrower integers do.
+
+@extern("C") func putchar(_ c: Int32) -> Int32
+
+// Prints a non-negative UInt128 in decimal, 64 bits at a time being too few.
+func show(_ v: UInt128) using Extern {
+    if v >= 10 { show(v / 10) }
+    putchar(48 + Int32(v % 10))
+}
+
+func showS(_ v: Int128) using Extern {
+    if v < 0 {
+        putchar(45)
+        show(UInt128(0 - v))
+    } else {
+        show(UInt128(v))
+    }
+}
+
+func sp() using Extern { putchar(32) }
+
+func mul(_ a: Int128, _ b: Int128) -> Int128 { return a * b }
+func sub(_ a: UInt128, _ b: UInt128) -> UInt128 { return a - b }
+func quot(_ a: Int128, _ b: Int128) -> Int128 { return a / b }
+func shl(_ a: UInt128, _ n: UInt128) -> UInt128 { return a << n }
+func shr(_ a: Int128, _ n: Int128) -> Int128 { return a >> n }
+func minI() -> Int128 { return shr(0 - 1, 0) << 127 }
+func toF(_ a: Int128) -> Float64 { return Float64(a) }
+func fromF(_ x: Float64) -> Int128 { return Int128(x) }
+
+func main() using Extern -> Int32 {
+    let k: Int128 = 9223372036854775807
+    let sq = mul(k, k)
+    showS(sq)
+    putchar(10)
+    showS(quot(sq, k))
+    sp()
+    showS(quot(0 - sq, 1000000007))
+    sp()
+    showS(sq % 1000000007)
+    putchar(10)
+    show(shl(3, 100))
+    sp()
+    showS(shr(0 - sq, 70))
+    sp()
+    show(sub(shl(1, 127), 1) + shl(1, 127))
+    putchar(10)
+    showS(fromF(toF(k) * 4.0))
+    sp()
+    showS(Int128(Int64(0 - 5)))
+    sp()
+    let m: UInt64 = 18446744073709551615
+    show(UInt128(m))
+    sp()
+    showS(Int128(Int8(sq % 256)))
+    putchar(10)
+    // MIN / -1 overflows Int128: a panic, or MIN under release.
+    showS(quot(minI(), 0 - 1))
+    putchar(10)
+    // Below zero in UInt128: a panic, or 2^128 - 1 under release.
+    show(sub(1, 2))
+    putchar(10)
+    return 0
+}

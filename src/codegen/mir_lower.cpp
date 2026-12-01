@@ -53,6 +53,10 @@ std::optional<Ty> ty_of_kind(sema::TypeKind k) {
     case K::UInt64:
     case K::UInt:
         return Ty::integer(64, false);
+    case K::Int128:
+        return Ty::integer(128, true);
+    case K::UInt128:
+        return Ty::integer(128, false);
     case K::Float32:
         return Ty::floating(32);
     case K::Float64:
@@ -90,6 +94,8 @@ std::optional<Ty> ty_of_ast(const ast::Type* t) {
         {"UInt32", K::UInt32},
         {"UInt64", K::UInt64},
         {"UInt", K::UInt},
+        {"Int128", K::Int128},
+        {"UInt128", K::UInt128},
         {"Bool", K::Bool},
         {"Unit", K::Unit},
         {"Float32", K::Float32},
@@ -715,6 +721,13 @@ private:
         if (!t || t->is_void()) {
             return std::nullopt;
         }
+        // An immediate holds its value sign-extended from 64 bits, so a
+        // 128-bit constant from 2^63 up has no immediate (it lowers from
+        // its expression instead).
+        if (t->bits > 64 && fv->kind == CK::UInt
+            && fv->u > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+            return std::nullopt;
+        }
         const std::int64_t raw = fv->kind == CK::Int    ? fv->i
                                  : fv->kind == CK::UInt ? static_cast<std::int64_t>(fv->u)
                                                         : (fv->b ? 1 : 0);
@@ -827,6 +840,11 @@ private:
         const auto v = lit.byte_char ? parse_int_literal(lit.text) : parse_int_literal(lit.text);
         if (!v) {
             return unsupported(lit.range, "this integer literal");
+        }
+        // A 128-bit immediate holds its value sign-extended from 64 bits.
+        constexpr auto top = std::uint64_t{1} << 63;
+        if (t->bits > 64 && (negate ? *v > top : *v >= top)) {
+            return unsupported(lit.range, "a 128-bit literal past the Int64 range");
         }
         auto raw = static_cast<std::int64_t>(*v);
         if (negate) {
@@ -1008,6 +1026,15 @@ private:
         return Operand::of(v, a.ty);
     }
 
+    // The signed type's minimum. Int128's has no 64-bit immediate, so it is
+    // built as `1 << 127` (which LLVM folds).
+    Operand min_operand(Ty t) {
+        if (t.bits <= 64) {
+            return Operand::imm_of(min_of(t), t);
+        }
+        return bin(mir::BinOp::Shl, Operand::imm_of(1, t), Operand::imm_of(t.bits - 1, t));
+    }
+
     // §4 `/` and `%`: a zero divisor panics; `MIN / -1` overflows (a panic,
     // or MIN under release) and `MIN % -1` is 0, as in the C++ prelude's
     // idiv / irem. A literal divisor drops the checks it can't fail.
@@ -1033,8 +1060,7 @@ private:
             store(out, Operand::imm_of(0, t));
         } else {
             if (!opts_.release) {
-                panic_if(cmp(mir::CmpOp::Eq, a, Operand::imm_of(min_of(t), t)),
-                         "integer overflow in /");
+                panic_if(cmp(mir::CmpOp::Eq, a, min_operand(t)), "integer overflow in /");
             }
             store(out, bin(mir::BinOp::Sub, Operand::imm_of(0, t), a));
         }
@@ -1151,7 +1177,7 @@ private:
                     return convert_float(lower_as(arg, *from), *to);
                 }
                 const Operand a = lower_expr(arg, from);
-                if (a.kind == Operand::Kind::Imm) {
+                if (a.kind == Operand::Kind::Imm && from->bits <= 64 && to->bits <= 64) {
                     // Extend by the source's sign, then wrap to the target.
                     std::int64_t v = a.imm;
                     if (!from->is_signed && from->bits < 64) {
