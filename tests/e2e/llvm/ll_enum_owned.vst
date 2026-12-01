@@ -1,0 +1,11 @@
+// §6 an enum payload that owns heap memory (a String) needs drop and copy glue the LLVM backend doesn't emit yet: reported, not lowered without its drop.
+
+enum Msg {
+    case text(String)
+    case quit
+}
+
+func main() using Alloc -> Int32 {
+    let m = Msg.text("hi")
+    return 0
+}

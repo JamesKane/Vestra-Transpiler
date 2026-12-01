@@ -22,6 +22,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -140,6 +141,8 @@ std::string ty_spelling(Ty t) {
         return "Vec";
     case Ty::Kind::Struct:
         return "a struct";
+    case Ty::Kind::Enum:
+        return "an enum";
     }
     return "Unit";
 }
@@ -271,7 +274,13 @@ private:
     // owner.
     std::unordered_map<const ast::StructDecl*, std::uint32_t> struct_index_;
     std::unordered_map<std::string, std::uint32_t> struct_names_;
-    std::unordered_map<const ast::FuncDecl*, std::uint32_t> method_owner_;
+    // §6 the unit's enums, likewise, with their declarations by index.
+    std::unordered_map<const ast::EnumDecl*, std::uint32_t> enum_index_;
+    std::unordered_map<std::string, std::uint32_t> enum_names_;
+    std::vector<const ast::EnumDecl*> enum_decls_;
+    std::vector<bool> enum_bad_;
+    // The methods (of a struct or an enum): they take `self` by address.
+    std::unordered_set<const ast::FuncDecl*> methods_;
     // A struct whose layout was reported (it, or a field's struct, uses
     // something not lowered yet): no type maps to it, so nothing reads
     // its missing fields.
@@ -328,32 +337,62 @@ private:
             }
             return p;
         }();
-        // Every struct is named before any is laid out, so a field or a
-        // signature may name a struct declared later.
+        // Every struct and enum is named before any is laid out, so a
+        // field, a payload or a signature may name one declared later.
         for (const auto& d : unit_.decls) {
-            if (d->kind == ast::NodeKind::Struct && !res_.is_gated_out(d.get())) {
+            if (res_.is_gated_out(d.get())) {
+                continue;
+            }
+            if (d->kind == ast::NodeKind::Struct) {
                 const auto& sd = static_cast<const ast::StructDecl&>(*d);
                 const auto index = static_cast<std::uint32_t>(mod_.structs.size());
                 struct_index_[&sd] = index;
                 struct_names_[sd.name] = index;
                 mod_.structs.push_back({sd.name, {}});
+            } else if (d->kind == ast::NodeKind::Enum) {
+                const auto& ed = static_cast<const ast::EnumDecl&>(*d);
+                const auto index = static_cast<std::uint32_t>(mod_.enums.size());
+                enum_index_[&ed] = index;
+                enum_names_[ed.name] = index;
+                enum_decls_.push_back(&ed);
+                mod_.enums.push_back({ed.name, {}});
             }
         }
         struct_bad_.assign(mod_.structs.size(), false);
+        enum_bad_.assign(mod_.enums.size(), false);
         for (const auto& d : unit_.decls) {
-            if (d->kind == ast::NodeKind::Struct && !res_.is_gated_out(d.get())) {
+            if (res_.is_gated_out(d.get())) {
+                continue;
+            }
+            if (d->kind == ast::NodeKind::Struct) {
                 const auto& sd = static_cast<const ast::StructDecl&>(*d);
                 struct_bad_[struct_index_.at(&sd)] = !lay_out(sd);
+            } else if (d->kind == ast::NodeKind::Enum) {
+                const auto& ed = static_cast<const ast::EnumDecl&>(*d);
+                enum_bad_[enum_index_.at(&ed)] = !lay_out_enum(ed);
             }
         }
+        report_cycles();
+        // A type with a part that failed fails too.
+        auto bad_part = [&](Ty t) {
+            return (t.kind == Ty::Kind::Struct && struct_bad_[t.elem])
+                   || (t.kind == Ty::Kind::Enum && enum_bad_[t.elem]);
+        };
         for (bool changed = true; changed;) {
             changed = false;
             for (std::size_t i = 0; i < mod_.structs.size(); ++i) {
-                const bool bad = struct_bad_[i] || std::ranges::any_of(mod_.structs[i].fields, [&](Ty t) {
-                    return t.kind == Ty::Kind::Struct && struct_bad_[t.elem];
-                });
+                const bool bad =
+                    struct_bad_[i] || std::ranges::any_of(mod_.structs[i].fields, bad_part);
                 changed = changed || bad != struct_bad_[i];
                 struct_bad_[i] = bad;
+            }
+            for (std::size_t i = 0; i < mod_.enums.size(); ++i) {
+                bool bad = enum_bad_[i];
+                for (const auto& c : mod_.enums[i].cases) {
+                    bad = bad || std::ranges::any_of(c, bad_part);
+                }
+                changed = changed || bad != enum_bad_[i];
+                enum_bad_[i] = bad;
             }
         }
         struct_owns_.assign(mod_.structs.size(), false);
@@ -376,32 +415,31 @@ private:
                 }
             }
         }
+        for (auto& edef : mod_.enums) {
+            for (auto& c : edef.cases) {
+                for (auto& t : c) {
+                    if (t.kind == Ty::Kind::Struct) {
+                        t = struct_ty(t.elem);
+                    }
+                }
+            }
+        }
         for (const auto& d : unit_.decls) {
             if (res_.is_gated_out(d.get())) {
                 continue;
             }
             switch (d->kind) {
             case ast::NodeKind::Func:
-                declare(static_cast<const ast::FuncDecl&>(*d), prefix, nullptr);
+                declare(static_cast<const ast::FuncDecl&>(*d), prefix, false);
                 break;
             case ast::NodeKind::Struct: {
-                // Sema resolves a call to the first method of its name and
-                // accepts a second one (SPEC_GAPS §6), which would be a
-                // second definition of the same symbol: it is reported.
                 const auto& sd = static_cast<const ast::StructDecl&>(*d);
-                std::vector<std::string_view> names;
-                for (const auto& m : sd.methods) {
-                    const auto& f = static_cast<const ast::FuncDecl&>(*m);
-                    if (res_.is_gated_out(m.get())) {
-                        continue;
-                    }
-                    if (std::ranges::contains(names, std::string_view{f.name})) {
-                        unsupported(f.range, "a second method with the same name");
-                        continue;
-                    }
-                    names.emplace_back(f.name);
-                    declare(f, prefix + sd.name + ".", &sd);
-                }
+                declare_methods(sd.methods, prefix + sd.name + ".");
+                break;
+            }
+            case ast::NodeKind::Enum: {
+                const auto& ed = static_cast<const ast::EnumDecl&>(*d);
+                declare_methods(ed.methods, prefix + ed.name + ".");
                 break;
             }
             case ast::NodeKind::Const:
@@ -410,6 +448,108 @@ private:
             default:
                 unsupported(d->range, "this declaration");
                 break;
+            }
+        }
+    }
+
+    // Sema resolves a call to the first method of its name and accepts a
+    // second one (SPEC_GAPS §6), which would be a second definition of the
+    // same symbol: it is reported.
+    void declare_methods(const std::vector<ast::DeclPtr>& methods, const std::string& prefix) {
+        std::vector<std::string_view> names;
+        for (const auto& m : methods) {
+            const auto& f = static_cast<const ast::FuncDecl&>(*m);
+            if (res_.is_gated_out(m.get())) {
+                continue;
+            }
+            if (std::ranges::contains(names, std::string_view{f.name})) {
+                unsupported(f.range, "a second method with the same name");
+                continue;
+            }
+            names.emplace_back(f.name);
+            declare(f, prefix, true);
+        }
+    }
+
+    // §6 an enum's cases and their payloads. A payload that owns memory
+    // needs drop and copy glue the backend doesn't emit yet: reported.
+    bool lay_out_enum(const ast::EnumDecl& ed) {
+        if (!ed.attributes.empty()) {
+            unsupported(ed.attributes.front().range,
+                        std::format("the attribute @{} on an enum", ed.attributes.front().name));
+            return false;
+        }
+        if (!ed.generics.empty()) {
+            unsupported(ed.range, "a generic enum");
+            return false;
+        }
+        auto& cases = mod_.enums[enum_index_.at(&ed)].cases;
+        for (const auto& c : ed.cases) {
+            std::vector<Ty> payload;
+            for (const auto& [label, type] : c.payload) {
+                const auto t = ty_of_sig(type.get());
+                if (!t || t->is_void() || t->kind == Ty::Kind::Ptr || t->is_owned()) {
+                    unsupported(c.range, "an enum payload of this type");
+                    return false;
+                }
+                payload.push_back(*t);
+            }
+            cases.push_back(std::move(payload));
+        }
+        return true;
+    }
+
+    // A struct or enum that holds itself by value (directly or through
+    // others) has no size; sema accepts it, so it is reported here.
+    void report_cycles() {
+        const std::size_t ns = mod_.structs.size();
+        const std::size_t n = ns + mod_.enums.size();
+        std::vector<std::vector<std::size_t>> edges(n);
+        auto add = [&](std::size_t from, Ty t) {
+            if (t.kind == Ty::Kind::Struct) {
+                edges[from].push_back(t.elem);
+            } else if (t.kind == Ty::Kind::Enum) {
+                edges[from].push_back(ns + t.elem);
+            }
+        };
+        for (std::size_t i = 0; i < ns; ++i) {
+            for (Ty t : mod_.structs[i].fields) {
+                add(i, t);
+            }
+        }
+        for (std::size_t i = 0; i < mod_.enums.size(); ++i) {
+            for (const auto& c : mod_.enums[i].cases) {
+                for (Ty t : c) {
+                    add(ns + i, t);
+                }
+            }
+        }
+        for (std::size_t start = 0; start < n; ++start) {
+            std::vector<bool> seen(n, false);
+            std::vector<std::size_t> work = edges[start];
+            bool cyclic = false;
+            while (!work.empty() && !cyclic) {
+                const std::size_t v = work.back();
+                work.pop_back();
+                cyclic = v == start;
+                if (!seen[v]) {
+                    seen[v] = true;
+                    work.insert(work.end(), edges[v].begin(), edges[v].end());
+                }
+            }
+            if (!cyclic) {
+                continue;
+            }
+            if (start < ns) {
+                for (const auto& [d, i] : struct_index_) {
+                    if (i == start) {
+                        unsupported(d->range, "a type that holds itself by value");
+                    }
+                }
+                struct_bad_[start] = true;
+            } else {
+                unsupported(enum_decls_[start - ns]->range, "a type that holds itself by value");
+                enum_bad_[start - ns] = true;
             }
         }
     }
@@ -455,9 +595,9 @@ private:
         return true;
     }
 
-    // `owner` is the struct a method belongs to; its receiver is passed
-    // as the address of `self`.
-    void declare(const ast::FuncDecl& f, const std::string& prefix, const ast::StructDecl* owner) {
+    // A method (of a struct or an enum) takes its receiver as the address
+    // of `self`.
+    void declare(const ast::FuncDecl& f, const std::string& prefix, bool method) {
         if (!f.generics.empty()) {
             unsupported(f.range, "a generic function");
             return;
@@ -471,7 +611,7 @@ private:
             return;
         }
         mir::Function fn;
-        if (owner != nullptr) {
+        if (method) {
             fn.params.push_back(Ty::ptr());
         }
         for (const auto& p : f.params) {
@@ -499,7 +639,8 @@ private:
         // A string view or a struct has no C ABI form yet (an LLVM
         // aggregate isn't laid out as C passes one).
         auto no_c_form = [](Ty t) {
-            return t.kind == Ty::Kind::Str || t.is_owned() || t.kind == Ty::Kind::Struct;
+            return t.kind == Ty::Kind::Str || t.is_owned() || t.kind == Ty::Kind::Struct
+                   || t.kind == Ty::Kind::Enum;
         };
         if ((find_attr(f, "extern") != nullptr || find_attr(f, "symbol") != nullptr)
             && (no_c_form(fn.result) || std::ranges::any_of(fn.params, no_c_form))) {
@@ -517,7 +658,7 @@ private:
         }
         const auto* ext = find_attr(f, "extern");
         const std::string symbol = string_arg(find_attr(f, "symbol"));
-        const bool is_main = owner == nullptr && unit_.module == nullptr && f.name == "main"
+        const bool is_main = !method && unit_.module == nullptr && f.name == "main"
                              && f.params.empty() && f.body != nullptr;
         if (is_main) {
             if (!fn.result.is_void() && fn.result != Ty::integer(32, true)) {
@@ -527,7 +668,7 @@ private:
             fn.symbol = "main";
             fn.external_def = true;
             fn.result = Ty::integer(32, true);
-        } else if (owner != nullptr && (ext != nullptr || !symbol.empty())) {
+        } else if (method && (ext != nullptr || !symbol.empty())) {
             unsupported(f.range, "an @extern or @symbol method");
             return;
         } else if (ext != nullptr || !symbol.empty()) {
@@ -548,8 +689,8 @@ private:
         }
         const auto index = static_cast<std::uint32_t>(mod_.functions.size());
         func_index_[&f] = index;
-        if (owner != nullptr) {
-            method_owner_[&f] = struct_index_.at(owner);
+        if (method) {
+            methods_.insert(&f);
         }
         if (!fn.is_decl) {
             bodies_.emplace_back(&f, index);
@@ -571,7 +712,7 @@ private:
         for (const auto& p : fn_->params) {
             fn_->slots.push_back(p);
         }
-        has_self_ = method_owner_.contains(&f);
+        has_self_ = methods_.contains(&f);
         const std::size_t first = has_self_ ? 1 : 0;
         const auto params = res_.param_symbols(&f);
         for (std::size_t i = 0; i < params.size() && first + i < fn_->params.size(); ++i) {
@@ -773,7 +914,7 @@ private:
     // is a scalar, a view or a String; a Vec of Vecs is not lowered yet.
     std::optional<Ty> vec_of(Ty elem) {
         if (elem.is_void() || elem.kind == Ty::Kind::Vec || elem.kind == Ty::Kind::Ptr
-            || elem.kind == Ty::Kind::Struct) {
+            || elem.kind == Ty::Kind::Struct || elem.kind == Ty::Kind::Enum) {
             return std::nullopt;
         }
         for (std::size_t i = 0; i < mod_.types.size(); ++i) {
@@ -802,6 +943,15 @@ private:
                        ? std::optional<Ty>{struct_ty(it->second)}
                        : std::nullopt;
         }
+        if (t->kind() == sema::TypeKind::Enum) {
+            const auto* d = t->nominal_decl();
+            auto it = d != nullptr && d->kind == ast::NodeKind::Enum && t->parts().empty()
+                          ? enum_index_.find(static_cast<const ast::EnumDecl*>(d))
+                          : enum_index_.end();
+            return it != enum_index_.end() && !enum_bad_[it->second]
+                       ? std::optional<Ty>{Ty::enumeration(it->second)}
+                       : std::nullopt;
+        }
         return ty_of_kind(t->kind());
     }
 
@@ -822,6 +972,14 @@ private:
                     return std::nullopt;
                 }
                 return struct_ty(it->second);
+            }
+            if (auto it = n.path.size() == 1 && !n.has_generics ? enum_names_.find(n.path[0])
+                                                                : enum_names_.end();
+                it != enum_names_.end()) {
+                if (it->second < enum_bad_.size() && enum_bad_[it->second]) {
+                    return std::nullopt;
+                }
+                return Ty::enumeration(it->second);
             }
         }
         return ty_of_ast(t);
@@ -1619,7 +1777,22 @@ private:
             }
             return load_ptr(load(0), *t);
         }
+        case ast::NodeKind::LeadingDotExpr: {
+            const auto t = sema_ty(e);
+            if (!t || t->kind != Ty::Kind::Enum) {
+                return unsupported(e.range, "this expression");
+            }
+            return construct_case(*t, static_cast<const ast::LeadingDotExpr&>(e).name, {}, e.range);
+        }
+        case ast::NodeKind::MatchExpr:
+            return lower_match(static_cast<const ast::MatchExpr&>(e), hint);
         case ast::NodeKind::MemberExpr: {
+            if (auto name = case_name(e)) {
+                const auto t = sema_ty(e);
+                if (t && t->kind == Ty::Kind::Enum) {
+                    return construct_case(*t, *name, {}, e.range);
+                }
+            }
             // §6 a field: read through its struct's address (a temporary's,
             // when the struct is a made value).
             const auto& m = static_cast<const ast::MemberExpr&>(e);
@@ -1780,6 +1953,14 @@ private:
                 const Operand v = Operand::of(eq, Ty::boolean());
                 return b.op == Op::Eq ? v
                                       : bin(mir::BinOp::Xor, v, Operand::imm_of(1, Ty::boolean()));
+            }
+            if (t && t->kind == Ty::Kind::Enum && (b.op == Op::Eq || b.op == Op::Ne)
+                && std::ranges::all_of(mod_.enums[t->elem].cases,
+                                       [](const auto& c) { return c.empty(); })) {
+                // §6 an enum without payloads compares by its case.
+                const Operand l = tag_of(addr_of_value(*b.lhs, *t), *t);
+                const Operand r = tag_of(addr_of_value(*b.rhs, *t), *t);
+                return cmp(b.op == Op::Eq ? mir::CmpOp::Eq : mir::CmpOp::Ne, l, r);
             }
             if (!t
                 || (t->kind != Ty::Kind::Int && t->kind != Ty::Kind::Float
@@ -2304,6 +2485,19 @@ private:
         if (sym != nullptr && sym->kind == sema::SymbolKind::Struct) {
             return construct(c, *sym);
         }
+        if (auto name = case_name(callee)) {
+            const auto t = sema_ty(c);
+            if (t && t->kind == Ty::Kind::Enum) {
+                std::vector<const ast::Expr*> args;
+                for (const auto& a : c.args) {
+                    if (a.is_inout) {
+                        return unsupported(a.value->range, "this payload argument");
+                    }
+                    args.push_back(a.value.get());
+                }
+                return construct_case(*t, *name, args, c.range);
+            }
+        }
         if (callee.kind == ast::NodeKind::MemberExpr) {
             if (auto r = method_call(c, static_cast<const ast::MemberExpr&>(callee))) {
                 return *r;
@@ -2391,13 +2585,15 @@ private:
             return std::nullopt;
         }
         const auto bt = sema_ty(*m.base);
-        if (!bt || bt->kind != Ty::Kind::Struct) {
+        if (!bt || (bt->kind != Ty::Kind::Struct && bt->kind != Ty::Kind::Enum)) {
             return std::nullopt;
         }
-        const auto* sd =
-            static_cast<const ast::StructDecl*>(res_.type_of(m.base.get())->nominal_decl());
+        const auto* nd = res_.type_of(m.base.get())->nominal_decl();
+        const auto& methods = bt->kind == Ty::Kind::Struct
+                                  ? static_cast<const ast::StructDecl*>(nd)->methods
+                                  : static_cast<const ast::EnumDecl*>(nd)->methods;
         const ast::FuncDecl* decl = nullptr;
-        for (const auto& d : sd->methods) {
+        for (const auto& d : methods) {
             const auto& f = static_cast<const ast::FuncDecl&>(*d);
             if (f.name == m.member && func_index_.contains(&f)) {
                 decl = &f;
@@ -2438,6 +2634,229 @@ private:
             break;
         }
         return call_fn(c, it->second, *decl, self);
+    }
+
+    // The case an enum construction names: `.c` / `.c(...)`, or
+    // `E.c` / `E.c(...)` where `E` names the enum. Nothing otherwise.
+    std::optional<std::string> case_name(const ast::Expr& e) {
+        const auto& x = strip_parens(e);
+        if (x.kind == ast::NodeKind::LeadingDotExpr) {
+            return static_cast<const ast::LeadingDotExpr&>(x).name;
+        }
+        if (x.kind != ast::NodeKind::MemberExpr) {
+            return std::nullopt;
+        }
+        const auto& m = static_cast<const ast::MemberExpr&>(x);
+        const auto* sym =
+            m.base->kind == ast::NodeKind::IdentExpr ? res_.symbol_of(m.base.get()) : nullptr;
+        if (sym == nullptr || sym->kind != sema::SymbolKind::Enum || m.is_optional_chain) {
+            return std::nullopt;
+        }
+        return m.member;
+    }
+
+    std::optional<std::uint32_t> case_index(Ty t, std::string_view name) {
+        const auto& cases = enum_decls_[t.elem]->cases;
+        for (std::size_t i = 0; i < cases.size(); ++i) {
+            if (cases[i].name == name) {
+                return static_cast<std::uint32_t>(i);
+            }
+        }
+        return std::nullopt;
+    }
+
+    // §6 a case of enum `t`: the value starts all zero (so its other
+    // payloads are), then the tag, then each payload argument in order.
+    Operand construct_case(Ty t, std::string_view name, const std::vector<const ast::Expr*>& args,
+                           diag::SourceRange r) {
+        const auto which = case_index(t, name);
+        if (!which || mod_.enums[t.elem].cases[*which].size() != args.size()) {
+            return unsupported(r, "constructing this enum case");
+        }
+        const auto& payload = mod_.enums[t.elem].cases[*which];
+        const Slot s = new_slot(t);
+        store(s, Operand::imm_of(0, t));
+        const Temp tag = temp();
+        emit(mir::TagAddr{tag, Operand::addr_of(s), t.elem});
+        emit(mir::StorePtr{Operand::of(tag, Ty::ptr()), Operand::imm_of(*which, Ty::integer(32, true))});
+        for (std::uint32_t i = 0; i < args.size(); ++i) {
+            const Operand v = lower_as(*args[i], payload[i]);
+            emit(mir::StorePtr{payload_addr(Operand::addr_of(s), t, *which, i), v});
+        }
+        return load(s);
+    }
+
+    Operand payload_addr(Operand base, Ty t, std::uint32_t which, std::uint32_t field) {
+        const Temp a = temp();
+        emit(mir::PayloadAddr{a, base, t.elem, which, field});
+        return Operand::of(a, Ty::ptr());
+    }
+
+    Operand tag_of(Operand base, Ty t) {
+        const Temp a = temp();
+        emit(mir::TagAddr{a, base, t.elem});
+        return load_ptr(Operand::of(a, Ty::ptr()), Ty::integer(32, true));
+    }
+
+    // §6 `match`: the scrutinee is read where it is (a made one from a
+    // temporary); each arm's pattern, then its guard, is tested in order,
+    // and a failed test goes on to the next arm. Sema checks an enum match
+    // is exhaustive (a guarded arm doesn't count), so falling past the last
+    // arm is unreachable; it panics rather than being undefined.
+    Operand lower_match(const ast::MatchExpr& m, std::optional<Ty> hint) {
+        const auto st = sema_ty(*m.scrutinee);
+        if (!st || st->kind != Ty::Kind::Enum) {
+            return unsupported(m.scrutinee->range, "a match on a value of this type");
+        }
+        auto t = sema_ty(m);
+        const bool value = t && !t->is_void() && hint.has_value();
+        if (value && t->kind == Ty::Kind::Int && hint->kind == Ty::Kind::Int) {
+            t = hint;
+        }
+        const Operand at = addr_of_value(*m.scrutinee, *st);
+        const std::optional<Slot> out = value ? std::optional<Slot>{new_slot(*t)} : std::nullopt;
+        const BlockId join = new_block();
+        bool reached = false;  // whether any arm's body falls through to `join`
+        for (const auto& arm : m.arms) {
+            const BlockId next = new_block();
+            if (!arm.is_default && arm.pattern != nullptr
+                && !test_pattern(*arm.pattern, at, *st, next)) {
+                return Operand::imm_of(0, Ty::void_());
+            }
+            if (arm.guard != nullptr) {
+                const Operand g = lower_as(*arm.guard, Ty::boolean());
+                const BlockId body = new_block();
+                terminate(mir::CondBr{g, body, next});
+                switch_to(body);
+            }
+            const auto& b = *arm.body;
+            Operand v;
+            if (b.kind == ast::NodeKind::BlockExpr) {
+                v = lower_block(static_cast<const ast::BlockExpr&>(b), out ? t : std::nullopt);
+            } else {
+                v = out ? lower_as(b, *t) : lower_expr(b, std::nullopt);
+            }
+            if (out && !terminated() && !v.ty.is_void()) {
+                store(*out, v);
+            }
+            reached = reached || !terminated();
+            terminate(mir::Br{join});
+            switch_to(next);
+        }
+        terminate(mir::Panic{message("no match arm matched")});
+        // When every arm leaves (`return`, a panic), so does the match.
+        if (!reached) {
+            return Operand::imm_of(0, Ty::void_());
+        }
+        switch_to(join);
+        return out ? load(*out) : Operand::imm_of(0, Ty::void_());
+    }
+
+    // Tests pattern `p` against the value of type `t` at `at`: on a
+    // mismatch it branches to `fail`, and otherwise continues (in a new
+    // block) with the pattern's bindings made. A binding holds a copy of
+    // the part it names (payloads own nothing yet). False when the pattern
+    // isn't lowered (reported).
+    bool test_pattern(const ast::Pattern& p, Operand at, Ty t, BlockId fail) {
+        switch (p.kind) {
+        case ast::NodeKind::WildcardPat:
+            return true;
+        case ast::NodeKind::BindPat: {
+            const auto* sym = res_.pattern_symbol(&p);
+            if (sym == nullptr || t.is_owned()) {
+                unsupported(p.range, "this binding pattern");
+                return false;
+            }
+            const Slot s = new_slot(t);
+            store(s, load_ptr(at, t));
+            locals_[sym] = s;
+            return true;
+        }
+        case ast::NodeKind::LiteralPat: {
+            if (t.kind != Ty::Kind::Int && t.kind != Ty::Kind::Bool) {
+                unsupported(p.range, "a literal pattern of this type");
+                return false;
+            }
+            const Operand want = lower_as(*static_cast<const ast::LiteralPat&>(p).literal, t);
+            branch_unless(cmp(mir::CmpOp::Eq, load_ptr(at, t), want), fail);
+            return true;
+        }
+        case ast::NodeKind::EnumPat: {
+            const auto& ep = static_cast<const ast::EnumPat&>(p);
+            const auto which = t.kind == Ty::Kind::Enum && !res_.is_optional_pattern(&p)
+                                   ? case_index(t, ep.case_name)
+                                   : std::nullopt;
+            if (!which) {
+                unsupported(p.range, "this enum pattern");
+                return false;
+            }
+            const auto& payload = mod_.enums[t.elem].cases[*which];
+            if (!ep.children.empty() && ep.children.size() != payload.size()) {
+                unsupported(p.range, "this enum pattern");
+                return false;
+            }
+            branch_unless(cmp(mir::CmpOp::Eq, tag_of(at, t), Operand::imm_of(*which, Ty::integer(32, true))),
+                          fail);
+            for (std::uint32_t i = 0; i < ep.children.size(); ++i) {
+                if (!test_pattern(*ep.children[i], payload_addr(at, t, *which, i), payload[i], fail)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        case ast::NodeKind::OrPat: {
+            // Alternatives in order; one that binds isn't lowered yet.
+            const auto& op = static_cast<const ast::OrPat&>(p);
+            if (std::ranges::any_of(op.alternatives, [&](const auto& a) { return binds(*a); })) {
+                unsupported(p.range, "an or-pattern that binds a name");
+                return false;
+            }
+            const BlockId ok = new_block();
+            for (std::size_t i = 0; i < op.alternatives.size(); ++i) {
+                const bool last = i + 1 == op.alternatives.size();
+                const BlockId miss = last ? fail : new_block();
+                if (!test_pattern(*op.alternatives[i], at, t, miss)) {
+                    return false;
+                }
+                terminate(mir::Br{ok});
+                if (!last) {
+                    switch_to(miss);
+                }
+            }
+            switch_to(ok);
+            return true;
+        }
+        default:
+            unsupported(p.range, "this pattern");
+            return false;
+        }
+    }
+
+    // Continues in a new block when `cond` holds; branches to `fail` when
+    // it doesn't.
+    void branch_unless(Operand cond, BlockId fail) {
+        const BlockId ok = new_block();
+        terminate(mir::CondBr{cond, ok, fail});
+        switch_to(ok);
+    }
+
+    static bool binds(const ast::Pattern& p) {
+        switch (p.kind) {
+        case ast::NodeKind::BindPat:
+        case ast::NodeKind::IdentPat:
+            return true;
+        case ast::NodeKind::EnumPat:
+            return std::ranges::any_of(static_cast<const ast::EnumPat&>(p).children,
+                                       [](const auto& c) { return binds(*c); });
+        case ast::NodeKind::OrPat:
+            return std::ranges::any_of(static_cast<const ast::OrPat&>(p).alternatives,
+                                       [](const auto& c) { return binds(*c); });
+        case ast::NodeKind::TuplePat:
+            return std::ranges::any_of(static_cast<const ast::TuplePat&>(p).elements,
+                                       [](const auto& c) { return binds(*c); });
+        default:
+            return false;
+        }
     }
 
     Operand lower_if(const ast::IfExpr& i, std::optional<Ty> hint) {

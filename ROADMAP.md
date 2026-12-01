@@ -91,10 +91,17 @@ program calls it), `@extern("C")` declarations, and §4 checked arithmetic
 writes and compound assignments, nested too; methods, with `self` passed
 by address: read, `inout` and `sink` receivers), including fields that own
 memory (a String, a Vec, a struct holding one: dropped and copied field by
-field; a `push` to a Vec field). Anything else, and any build with
-imports or `--no-libc`, is reported as not lowered yet. Next in 3.2: a
-`Vec` of structs, enums and `match`, `T?`, `throws`; a struct across the
-C ABI, `@repr`, `deinit` and `derive` are reported. Next in 3.1:
+field; a `push` to a Vec field); and enums whose payloads own nothing
+(construction as `.c(...)` or `E.c(...)`, methods, `==` without
+payloads, and `match` on an enum: case, literal, nested and or-patterns,
+`let` bindings, `where` guards, `default`, as a value or a statement).
+An enum's layout is provisional: the tag, then every case's payload side
+by side; a union layout and the `T?` niche wait for a layout calculator.
+Anything else, and any build with imports or `--no-libc`, is reported as
+not lowered yet. Next in 3.2: an enum payload that owns memory, an
+or-pattern that binds, `match` on integers and strings, a `Vec` of
+structs or enums, `T?`, `throws`; a struct across the C ABI, `@repr`,
+`deinit` and `derive` are reported. Next in 3.1:
 a Vec of Vecs, `for` over an iterator, a
 float splice (printf can't match std::format's shortest form), 128-bit constants past the Int64 range, `for` over a `Vec` or an
 iterator, and the hosted runtime's entry (`args()`) and `@panic_handler`.

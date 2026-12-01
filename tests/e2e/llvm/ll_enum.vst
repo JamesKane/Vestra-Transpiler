@@ -1,0 +1,112 @@
+// §6 enums are sum types: cases with no payload, positional or labeled payloads of scalars, views, structs and other enums; `match` tests its arms in order (patterns, then `where` guards, a failed guard going on to the next arm), binds payloads, nests, takes or-patterns and literals, and is an expression; an enum is a value, a field, a parameter and a result, with methods. Both backends.
+
+enum Dir {
+    case north
+    case east
+    case south
+    case west
+
+    func turned() -> Dir {
+        return match self {
+            case .north: .east
+            case .east: .south
+            case .south: .west
+            case .west: .north
+        }
+    }
+
+    inout func flip() {
+        self = self.turned().turned()
+    }
+}
+
+struct Size {
+    var w: Int32
+    var h: Int32
+}
+
+enum Shape {
+    case circle(radius: Int32)
+    case rect(Size)
+    case labeled(Str, Int32)
+    case moved(dir: Dir, by: Int8)
+    case empty
+
+    func area() -> Int32 {
+        return match self {
+            case .circle(let r): 3 * r * r
+            case .rect(let s): s.w * s.h
+            case .labeled(_, let n): n
+            case .moved(_, _): 0
+            case .empty: 0
+        }
+    }
+}
+
+struct Piece {
+    var shape: Shape
+    var facing: Dir
+}
+
+func noisy(_ n: Int32) using Log, Alloc -> Int32 {
+    print("[\(n)]")
+    return n
+}
+
+func describe(_ s: Shape) using Log, Alloc -> Str {
+    match s {
+        case .circle(let r) where r > 10: { return "big circle" }
+        case .circle(0): { return "dot" }
+        case .circle(_): { return "circle" }
+        case .rect(let z) where z.w == z.h: { return "square" }
+        case .rect(_): { return "rect" }
+        case .labeled(let name, _): { return name }
+        case .moved(.north, _) | .moved(.south, _): { return "vertical" }
+        default: { return "other" }
+    }
+}
+
+func vertical(_ s: Shape) -> Bool {
+    return match s {
+        case .moved(.north, _) | .moved(.south, _): true
+        case .moved(.east, 3): true
+        default: false
+    }
+}
+
+func pick(_ c: Bool) -> Shape {
+    return if c { .circle(radius: 2) } else { Shape.empty }
+}
+
+func show(_ s: Shape) using Log, Alloc {
+    println(" \(describe(s)) \(s.area()) \(vertical(s))")
+}
+
+func main() using Log, Alloc -> Int32 {
+    var d = Dir.north
+    let e: Dir = .west
+    println("\(d == Dir.north) \(d != e) \(d.turned() == .east) \(e.turned() == Dir.north)")
+    d.flip()
+    println("\(d == .south)")
+
+    // Payload arguments evaluate in order.
+    show(.circle(radius: noisy(11)))
+    show(.circle(radius: 0))
+    show(Shape.rect(Size(w: noisy(4), h: noisy(4))))
+    show(.rect(Size(w: 4, h: 5)))
+    show(.labeled("tag", 7))
+    show(.moved(dir: .south, by: 2))
+    show(.empty)
+    println("\(vertical(.moved(dir: .east, by: 3))) \(vertical(.moved(dir: .east, by: 4)))")
+
+    // An enum as a struct field, through `if`, and a match as a value.
+    var p = Piece(shape: pick(true), facing: .east)
+    p.facing.flip()
+    p.shape = .rect(Size(w: 2, h: 5))
+    let code: Int32 = match p.facing {
+        case .west: p.shape.area() + 100
+        default: -1
+    }
+    println("\(code) \(pick(false).area())")
+    return 0
+}

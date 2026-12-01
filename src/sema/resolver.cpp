@@ -130,6 +130,15 @@ void Resolution::mark_value_pattern(const ast::Pattern* p) {
     value_patterns_.insert(p);
 }
 
+const Symbol* Resolution::pattern_symbol(const ast::Pattern* p) const {
+    auto it = pattern_symbols_.find(p);
+    return it == pattern_symbols_.end() ? nullptr : it->second;
+}
+
+void Resolution::set_pattern_symbol(const ast::Pattern* p, const Symbol* sym) {
+    pattern_symbols_[p] = sym;
+}
+
 TypePtr Resolution::pattern_type(const ast::Pattern* p) const {
     auto it = pattern_types_.find(p);
     return it == pattern_types_.end() ? nullptr : it->second;

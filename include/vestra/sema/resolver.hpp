@@ -66,6 +66,10 @@ public:
     void mark_value_pattern(const ast::Pattern* p);
     // §17.7 the user enum type an enum pattern matches against.
     [[nodiscard]] TypePtr pattern_type(const ast::Pattern* p) const;
+    // §17.6 the Local Symbol a `let NAME` pattern binds (the LLVM backend
+    // keys an arm's bindings by it).
+    [[nodiscard]] const Symbol* pattern_symbol(const ast::Pattern* p) const;
+    void set_pattern_symbol(const ast::Pattern* p, const Symbol* sym);
     void set_pattern_type(const ast::Pattern* p, TypePtr t);
     void mark_optional_pattern(const ast::Pattern* p);
 
@@ -115,6 +119,7 @@ private:
     std::unordered_set<const ast::Pattern*> optional_patterns_;
     std::unordered_set<const ast::Pattern*> value_patterns_;
     std::unordered_map<const ast::Pattern*, TypePtr> pattern_types_;
+    std::unordered_map<const ast::Pattern*, const Symbol*> pattern_symbols_;
     std::unordered_map<const ast::Expr*, ComptimeValue> folded_;
     std::unordered_set<const ast::Decl*> gated_decls_;
     std::unordered_map<const ast::DoCatchExpr*, TypePtr> do_catch_error_;

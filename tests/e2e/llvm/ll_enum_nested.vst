@@ -1,0 +1,26 @@
+// §6 a match whose arms leave (`return`) still tests an enum pattern's sub-patterns: `.circle(0)` matches only a zero radius and `.moved(.north, _) | .moved(.south, _)` only those directions, so this prints "circle other". The C++ backend's statement-form match tests only the case (SPEC_GAPS §6), so this one runs the LLVM build alone.
+
+enum Dir {
+    case north
+    case south
+    case west
+}
+
+enum Shape {
+    case circle(radius: Int32)
+    case moved(dir: Dir, by: Int8)
+}
+
+func describe(_ s: Shape) -> Str {
+    match s {
+        case .circle(0): { return "dot" }
+        case .circle(_): { return "circle" }
+        case .moved(.north, _) | .moved(.south, _): { return "vertical" }
+        default: { return "other" }
+    }
+}
+
+func main() using Log, Alloc -> Int32 {
+    println("\(describe(.circle(radius: 5))) \(describe(.moved(dir: .west, by: 1)))")
+    return 0
+}

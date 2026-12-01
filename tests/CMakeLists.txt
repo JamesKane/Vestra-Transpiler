@@ -5851,7 +5851,9 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
             "ll_struct|debug|vestra panic: integer overflow in +"
             "ll_struct|release|-2147483648"
             "ll_struct_own|debug|gamma#0/reset 9"
-            "ll_struct_own|release|gamma#0/reset 9")
+            "ll_struct_own|release|gamma#0/reset 9"
+            "ll_enum|debug|110 0"
+            "ll_enum|release|110 0")
         string(REPLACE "|" ";" parts "${spec}")
         list(GET parts 0 prog)
         list(GET parts 1 profile)
@@ -5876,6 +5878,12 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     add_test(
         NAME    e2e_llvm_ll_struct_order
         COMMAND sh -c "rm -rf ${e2e_llvm_dir}/struct_order && $<TARGET_FILE:vestra> build --backend=llvm ${e2e_llvm_src}/ll_struct_order.vst -o ${e2e_llvm_dir}/struct_order >/dev/null && ${CMAKE_CXX_COMPILER} -Wno-override-module -x ir ${e2e_llvm_dir}/struct_order/ll_struct_order.ll -o ${e2e_llvm_dir}/struct_order/app && ${e2e_llvm_dir}/struct_order/app | grep -qx '12 2 1'")
+
+    # §6 a match with leaving arms tests sub-patterns (the C++ backend's
+    # doesn't, so the LLVM build runs alone).
+    add_test(
+        NAME    e2e_llvm_ll_enum_nested
+        COMMAND sh -c "rm -rf ${e2e_llvm_dir}/enum_nested && $<TARGET_FILE:vestra> build --backend=llvm ${e2e_llvm_src}/ll_enum_nested.vst -o ${e2e_llvm_dir}/enum_nested >/dev/null && ${CMAKE_CXX_COMPILER} -Wno-override-module -x ir ${e2e_llvm_dir}/enum_nested/ll_enum_nested.ll -o ${e2e_llvm_dir}/enum_nested/app && ${e2e_llvm_dir}/enum_nested/app | grep -qx 'circle other'")
 
     # §18 args(): run with arguments (RUN_ARGS reaches every build's run).
     foreach(profile debug release)
@@ -5917,7 +5925,11 @@ foreach(spec
         "ll_struct_vec|a binding of type Vec.P."
         "ll_struct_derive|this declaration"
         "ll_struct_dup_method|a second method with the same name"
-        "ll_struct_iter|changing a Vec while a .for. iterates it")
+        "ll_struct_iter|changing a Vec while a .for. iterates it"
+        "ll_enum_owned|an enum payload of this type"
+        "ll_enum_cycle|a type that holds itself by value"
+        "ll_enum_orbind|an or-pattern that binds a name"
+        "ll_match_int|a match on a value of this type")
     string(REPLACE "|" ";" parts "${spec}")
     list(GET parts 0 prog)
     list(GET parts 1 what)

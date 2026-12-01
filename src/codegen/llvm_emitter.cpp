@@ -46,6 +46,8 @@ std::string ty_name(Ty t) {
         return "ptr";
     case Ty::Kind::Struct:
         return std::format("%vstr.s{}", t.elem);
+    case Ty::Kind::Enum:
+        return std::format("%vstr.e{}", t.elem);
     }
     return "void";
 }
@@ -93,8 +95,8 @@ std::string operand(const Operand& o) {
     if (o.ty.kind == Ty::Kind::Bool) {
         return o.imm != 0 ? "true" : "false";
     }
-    if (o.ty.is_owned()) {
-        return "zeroinitializer";  // the only owned immediate: an empty value
+    if (o.ty.is_owned() || o.ty.kind == Ty::Kind::Struct || o.ty.kind == Ty::Kind::Enum) {
+        return "zeroinitializer";  // an aggregate immediate: all zero (an empty value)
     }
     if (o.ty.kind == Ty::Kind::Str) {
         return std::format("{{ ptr @.vstr.str.{}, i64 {} }}", o.imm, o.str_len);
@@ -570,6 +572,19 @@ public:
             os_ << std::format("%vstr.s{} = type {{ {} }}  ; {}\n", i, fields,
                                m_.structs[i].name);
         }
+        // §6 each enum: the tag, then each case's payload as its own type.
+        for (std::size_t i = 0; i < m_.enums.size(); ++i) {
+            std::string all = "i32";
+            for (std::size_t c = 0; c < m_.enums[i].cases.size(); ++c) {
+                std::string fields;
+                for (const auto& t : m_.enums[i].cases[c]) {
+                    fields += (fields.empty() ? "" : ", ") + ty_name(t);
+                }
+                os_ << std::format("%vstr.e{}.c{} = type {{ {} }}\n", i, c, fields);
+                all += std::format(", %vstr.e{}.c{}", i, c);
+            }
+            os_ << std::format("%vstr.e{} = type {{ {} }}  ; {}\n", i, all, m_.enums[i].name);
+        }
         for (std::size_t i = 0; i < m_.panic_messages.size(); ++i) {
             const auto text = panic_text(i);
             os_ << std::format(
@@ -971,6 +986,14 @@ private:
     void print(const mir::Function&, const mir::FieldAddr& i) {
         os_ << std::format("  %t{} = getelementptr inbounds %vstr.s{}, {}, i32 0, i32 {}\n",
                            i.dst, i.structure, typed(i.base), i.field);
+    }
+    void print(const mir::Function&, const mir::TagAddr& i) {
+        os_ << std::format("  %t{} = getelementptr inbounds %vstr.e{}, {}, i32 0, i32 0\n", i.dst,
+                           i.enumeration, typed(i.base));
+    }
+    void print(const mir::Function&, const mir::PayloadAddr& i) {
+        os_ << std::format("  %t{} = getelementptr inbounds %vstr.e{}, {}, i32 0, i32 {}, i32 {}\n",
+                           i.dst, i.enumeration, typed(i.base), i.which + 1, i.field);
     }
     void print(const mir::Function&, const mir::LoadPtr& i) {
         os_ << std::format("  %t{} = load {}, {}\n", i.dst, ty_name(i.ty), typed(i.ptr));

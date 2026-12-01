@@ -1,0 +1,19 @@
+// §6 a type that holds itself by value (an enum case of its own type, or a struct and an enum holding each other) has no size; sema accepts it, so the LLVM backend reports it rather than emitting a recursive type.
+
+enum Chain {
+    case more(Chain)
+    case done
+}
+
+struct Node {
+    var next: Link
+}
+
+enum Link {
+    case node(Node)
+    case end
+}
+
+func main() -> Int32 {
+    return 0
+}

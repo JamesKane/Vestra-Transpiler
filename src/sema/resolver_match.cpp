@@ -792,7 +792,9 @@ void Resolver::check_pattern(const ast::Pattern& p, TypePtr scrutinee) {
         sym.kind = SymbolKind::Local;
         sym.type = scrutinee;
         sym.definition_range = p.range;
-        (void)scopes_.current().insert(std::move(sym));
+        if (scopes_.current().insert(std::move(sym)) == nullptr) {
+            resolution_.set_pattern_symbol(&p, scopes_.current().lookup(bp.name));
+        }
         break;
     }
     case ast::NodeKind::TuplePat: {

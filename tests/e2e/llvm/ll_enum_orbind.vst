@@ -1,0 +1,16 @@
+// §17.7 an or-pattern whose alternatives bind a name isn't lowered yet (sema gives each alternative its own binding): reported.
+
+enum Pair {
+    case left(Int32)
+    case right(Int32)
+}
+
+func get(_ p: Pair) -> Int32 {
+    return match p {
+        case .left(let n) | .right(let n): n
+    }
+}
+
+func main() -> Int32 {
+    return get(.left(1))
+}
