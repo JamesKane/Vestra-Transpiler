@@ -1194,7 +1194,7 @@ private:
             }
         }
         if (want.kind == Ty::Kind::Str) {
-            if (const auto t = sema_ty(e); t && t->is_owned()) {
+            if (const auto t = sema_ty(e); t && t->kind == Ty::Kind::String) {
                 return rt("__vstr_string_view", Ty::str(), {lower_borrow(e)});
             }
         }
@@ -1415,7 +1415,7 @@ private:
         case Op::Gt:
         case Op::Ge: {
             const auto t = operand_ty(b);
-            if (t && (t->kind == Ty::Kind::Str || t->is_owned())
+            if (t && (t->kind == Ty::Kind::Str || t->kind == Ty::Kind::String)
                 && (b.op == Op::Eq || b.op == Op::Ne)) {
                 // §18 strings compare by their bytes, through views.
                 const Operand l = lower_as(*b.lhs, Ty::str());
@@ -1715,7 +1715,7 @@ private:
             return Operand::imm_of(0, Ty::void_());
         } else if (c.args.size() == 1 && c.args[0].label.empty()) {
             const auto t = sema_ty(*c.args[0].value);
-            if (!t || (t->kind != Ty::Kind::Str && !t->is_owned())) {
+            if (!t || (t->kind != Ty::Kind::Str && t->kind != Ty::Kind::String)) {
                 return unsupported(c.args[0].value->range, "printing a value of this type");
             }
             p.text = lower_as(*c.args[0].value, Ty::str());
@@ -1741,12 +1741,12 @@ private:
             }
             const auto t = sema_ty(*seg.expr);
             const bool ok = t && (t->kind == Ty::Kind::Str || t->kind == Ty::Kind::Bool
-                                  || (t->kind == Ty::Kind::Int && t->bits <= 64) || t->is_owned());
+                                  || (t->kind == Ty::Kind::Int && t->bits <= 64) || t->kind == Ty::Kind::String);
             if (!ok) {
                 unsupported(seg.expr->range, "interpolating a value of this type");
                 return;
             }
-            values.emplace_back(t->is_owned() ? lower_borrow(*seg.expr) : lower_as(*seg.expr, *t));
+            values.emplace_back(t->kind == Ty::Kind::String ? lower_borrow(*seg.expr) : lower_as(*seg.expr, *t));
         }
         for (std::size_t i = 0; i < s.segments.size(); ++i) {
             const auto& seg = s.segments[i];
@@ -1762,7 +1762,7 @@ private:
                 continue;
             }
             const Operand v = *values[i];
-            if (v.ty.is_owned()) {
+            if (v.ty.kind == Ty::Kind::String) {
                 emit(mir::Print{rt("__vstr_string_view", Ty::str(), {v}), false, to_stderr});
             } else if (v.ty.kind == Ty::Kind::Str) {
                 emit(mir::Print{v, false, to_stderr});
@@ -1792,7 +1792,7 @@ private:
     // are; pieces format as a printed interpolation's do.
     Operand build_interp(const ast::InterpStringExpr& s) {
         const auto st = sema_ty(s);
-        if (!st || !st->is_owned()) {
+        if (!st || st->kind != Ty::Kind::String) {
             return unsupported(s.range, "an interpolation of this type");
         }
         std::vector<std::optional<Operand>> values;
@@ -1803,11 +1803,11 @@ private:
             }
             const auto t = sema_ty(*seg.expr);
             const bool ok = t && (t->kind == Ty::Kind::Str || t->kind == Ty::Kind::Bool
-                                  || (t->kind == Ty::Kind::Int && t->bits <= 64) || t->is_owned());
+                                  || (t->kind == Ty::Kind::Int && t->bits <= 64) || t->kind == Ty::Kind::String);
             if (!ok) {
                 return unsupported(seg.expr->range, "interpolating a value of this type");
             }
-            values.emplace_back(t->is_owned() ? lower_borrow(*seg.expr) : lower_as(*seg.expr, *t));
+            values.emplace_back(t->kind == Ty::Kind::String ? lower_borrow(*seg.expr) : lower_as(*seg.expr, *t));
         }
         // The builder starts empty each time (a loop reuses its slot); what
         // it holds passes to whoever takes the value.
@@ -1827,7 +1827,7 @@ private:
                 continue;
             }
             const Operand v = *values[i];
-            if (v.ty.is_owned()) {
+            if (v.ty.kind == Ty::Kind::String) {
                 rt("__vstr_string_push_view", Ty::void_(),
                    {at, rt("__vstr_string_view", Ty::str(), {v})});
             } else if (v.ty.kind == Ty::Kind::Str) {

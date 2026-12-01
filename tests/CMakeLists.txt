@@ -5898,7 +5898,8 @@ foreach(spec
         "ll_unsupported|a binding of type .3.Int32"
         "ll_mixed_width|a value of type Int32 where Int64 is expected"
         "ll_attribute|the attribute @section"
-        "ll_vec_iter|changing a Vec while a .for. iterates it")
+        "ll_vec_iter|changing a Vec while a .for. iterates it"
+        "ll_vec_eq|a comparison of this type")
     string(REPLACE "|" ";" parts "${spec}")
     list(GET parts 0 prog)
     list(GET parts 1 what)

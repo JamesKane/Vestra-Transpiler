@@ -103,7 +103,12 @@ use as a move, so a moved-from value is never read again and the copy is
 only wasted work. It can't carry over to `Box`, a type with `deinit`, or a
 `linear` type, which can't be copied; those need moves driven by sema's
 consumption facts, with a drop flag where a value is moved on some paths
-only.
+only. One leak remains: an owned value made inside an expression and held
+only as an SSA value (an argument already evaluated) isn't dropped when a
+later part of the same expression leaves by `return`, `break` or
+`continue` (`take(mk(), if c { return 0 } else { 1 })`). That is a leak,
+not a use after free; the fix is to put such values in statement
+temporaries as soon as they are made.
 
 ### Testing once byte-identity no longer applies
 

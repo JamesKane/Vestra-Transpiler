@@ -40,6 +40,20 @@ carry **their own copy of the lexer and parser** at the top, so a front-end
 change goes into all three. `vsema` and `vgen` take `--no-libc`; `vgen` also
 takes `--hpp`. Both load imported modules from the entry file's directory.
 
+## The LLVM backend
+
+`vestra build --backend=llvm` lowers a checked unit to a mid-level IR
+(`include/vestra/codegen/mir.hpp`, `src/codegen/mir_lower.cpp`) and prints
+textual LLVM IR (`src/codegen/llvm_emitter.cpp`), with its runtime (heap,
+strings, Vec) as hand-written IR in the printer. It is bootstrap-only and
+covers a growing subset (ROADMAP, "Where it stands"); anything else is an
+error, never an approximation. Its tests are behavioural:
+`tests/e2e/llvm/run_diff.sh` builds a program with both backends and
+requires the same stdout, stderr and exit status, at -O0, -O2 and in a
+`--llvm-checks` build (ASan, and a live-allocation count that exits 99 on
+a leak). `scripts/llvm_accept.sh` runs that over every file the backend
+accepts. Compile a `.ll` with `c++ -Wno-override-module -x ir`.
+
 ## Current state
 
 - **1802 tests pass** (`ctest --test-dir build/debug`), 313 of them

@@ -1,0 +1,41 @@
+#!/bin/sh
+# The LLVM backend's acceptance sweep: every .vst under examples/ and tests/
+# that `vestra build --backend=llvm` accepts must compile as IR, and every
+# one with a `main` must pass tests/e2e/llvm/run_diff.sh (same output and
+# exit status as the C++ backend, the checked build included) in both
+# profiles. A file the backend reports as not lowered is skipped.
+#
+# usage: scripts/llvm_accept.sh [WORKDIR]   (default build/llvm_accept)
+set -u
+root=$(cd "$(dirname "$0")/.." && pwd)
+vestra=$root/build/debug/vestra
+cxx=${CXX:-/usr/bin/c++}
+work=${1:-$root/build/llvm_accept}
+rm -rf "$work" && mkdir -p "$work" || exit 1
+# Not comparable to the C++ backend: its `func main() -> Unit` is `void
+# main`, and its inclusive range to a type's maximum never ends.
+skip="tests/e2e/llvm/snap_unit_main.vst tests/e2e/llvm/ll_for_max.vst"
+accepted=0
+bad=0
+cd "$root" || exit 1
+for f in $(find examples tests -name '*.vst' | sort); do
+    n=$(echo "$f" | tr '/' '_')
+    "$vestra" build --backend=llvm "$f" -o "$work/$n" >/dev/null 2>&1 || continue
+    accepted=$((accepted + 1))
+    ll=$(ls "$work/$n"/*.ll | head -1)
+    if ! "$cxx" -Wno-override-module -c -x ir "$ll" -o "$work/$n/o.o" 2>"$work/$n/cc.err"; then
+        echo "IR-FAIL $f"
+        bad=$((bad + 1))
+        continue
+    fi
+    case " $skip " in *" $f "*) continue ;; esac
+    grep -q '^define i32 @main' "$ll" || continue
+    for p in debug release; do
+        if ! sh tests/e2e/llvm/run_diff.sh "$vestra" "$cxx" "$f" "$work/$n/rd_$p" "$p" >"$work/$n/rd_$p.log" 2>&1; then
+            echo "DIFF-FAIL $f $p (see $work/$n/rd_$p.log)"
+            bad=$((bad + 1))
+        fi
+    done
+done
+echo "accepted=$accepted failed=$bad"
+test "$bad" -eq 0

@@ -1,0 +1,5 @@
+// `==` on two Vecs is reported by the LLVM backend rather than lowered as a byte comparison of their first `len` bytes (it compares element counts, not elements, and would call [1, 2, 3] equal to [1, 2, 4]).
+
+func same(_ v: Vec[Int32], _ w: Vec[Int32]) -> Bool {
+    return v == w
+}
