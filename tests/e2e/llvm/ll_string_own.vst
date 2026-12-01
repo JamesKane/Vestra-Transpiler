@@ -1,0 +1,74 @@
+// §5, §18 owned Strings: made from literals, interpolations, `copy` and calls; borrowed by `read` parameters and printing, owned by `sink` ones; dropped on every way out of their scope (its end, return, break, continue), with statement temporaries dropped at the statement's end. The checked build of run_diff.sh catches a leak or a double free.
+
+func label(_ n: Int32) using Alloc -> String {
+    return "item-\(n)"
+}
+
+func shout(_ s: String) using Log {
+    println(s)
+}
+
+func keep(_ s: sink String) using Log, Alloc -> String {
+    let local = copy s
+    println("kept \(local)")
+    return local
+}
+
+func pick(_ n: Int32) using Alloc -> String {
+    let small: String = "small"
+    let big = label(n)
+    if n < 3 { return small }
+    return big
+}
+
+func firstLong(_ limit: Int32) using Log, Alloc -> String {
+    var i: Int32 = 0
+    while i < limit {
+        let s = label(i * 7)
+        i += 1
+        if s.len() < 7 { continue }
+        if i > 3 { return s }
+        let shadow = copy s
+        if shadow.len() > 6 { break }
+    }
+    return "none"
+}
+
+func main() using Log, Alloc -> Int32 {
+    let a: String = "alpha"
+    let b = copy a
+    shout(a)
+    shout(label(1))
+    println(label(2))
+    let n = label(10).len()
+    println("len \(n) eq \(a == b) ne \(label(1) == label(2))")
+    label(99)
+    var c: String = "first"
+    c = label(3)
+    c = copy c
+    shout(c)
+    let k = keep(label(4))
+    shout(k)
+    println(pick(1))
+    println(pick(5))
+    println(firstLong(10))
+    var total: Int64 = 0
+    var j: Int32 = 0
+    while label(j).len() < 7 {
+        let piece = "\(j):\(label(j))"
+        total += piece.len()
+        j += 1
+        if j == 2 { continue }
+    }
+    let chosen = if total > 10 { label(7) } else { copy a }
+    let blockValue = {
+        let inner: String = "inner"
+        inner
+    }
+    println("total \(total) \(chosen) \(blockValue)")
+    for r in j..<j {
+        let unused = label(r)
+        shout(unused)
+    }
+    return 0
+}

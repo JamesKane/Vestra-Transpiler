@@ -5841,7 +5841,9 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
             "ll_strings|debug|vestra panic: check: → negative"
             "ll_strings|release|vestra panic: check: → negative"
             "ll_interp|debug|vestra panic: splice panicked"
-            "ll_interp|release|vestra panic: splice panicked")
+            "ll_interp|release|vestra panic: splice panicked"
+            "ll_string_own|debug|total 80 item-7 inner"
+            "ll_string_own|release|total 80 item-7 inner")
         string(REPLACE "|" ";" parts "${spec}")
         list(GET parts 0 prog)
         list(GET parts 1 profile)
@@ -5860,6 +5862,12 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
             NAME    e2e_llvm_ll_for_max_${opt}
             COMMAND sh -c "rm -rf ${e2e_llvm_dir}/for_max_${opt} && $<TARGET_FILE:vestra> build --backend=llvm ${e2e_llvm_src}/ll_for_max.vst -o ${e2e_llvm_dir}/for_max_${opt} >/dev/null && ${CMAKE_CXX_COMPILER} -Wno-override-module -${opt} -x ir ${e2e_llvm_dir}/for_max_${opt}/ll_for_max.ll -o ${e2e_llvm_dir}/for_max_${opt}/app && ${e2e_llvm_dir}/for_max_${opt}/app; test $? -eq 16")
     endforeach()
+
+    # The memory check itself: the checked build of a program with every
+    # String drop deleted must report the leak (exit 99).
+    add_test(
+        NAME    e2e_llvm_leak_check_fires
+        COMMAND sh -c "rm -rf ${e2e_llvm_dir}/leakcheck && mkdir -p ${e2e_llvm_dir}/leakcheck && $<TARGET_FILE:vestra> build --backend=llvm --llvm-checks ${e2e_llvm_src}/ll_string_own.vst -o ${e2e_llvm_dir}/leakcheck >/dev/null && grep -v 'call void @__vstr_string_drop(ptr %s' ${e2e_llvm_dir}/leakcheck/ll_string_own.ll > ${e2e_llvm_dir}/leakcheck/leaky.ll && ${CMAKE_CXX_COMPILER} -Wno-override-module -fsanitize=address -x ir ${e2e_llvm_dir}/leakcheck/leaky.ll -o ${e2e_llvm_dir}/leakcheck/app && ASAN_OPTIONS=detect_leaks=0 ${e2e_llvm_dir}/leakcheck/app >/dev/null; test $? -eq 99")
 
     # IR snapshots for the lowering rules the spec pins.
     foreach(prog snap_checked snap_unit_main)

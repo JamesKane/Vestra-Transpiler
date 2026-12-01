@@ -79,15 +79,27 @@ It covers part of step 3.1: integer (to 128 bits), float and Bool scalars, local
 a value), `while` / `repeat`, `for` over a range, `break` / `continue` (labeled too), calls, `const` values,
 numeric conversions (float to integer checked), `StrConst` / `Str` literals and values,
 `==` on them, `print` / `println` / `eprint` / `eprintln` (of an interpolation
-too, printed piece by piece) and `panic(msg)`, `@extern("C")` declarations, and §4 checked arithmetic
+too, printed piece by piece) and `panic(msg)`, owned `String` (from a
+literal, an interpolation, `copy` or a call; `len()`, `==`; `read` and
+`sink` arguments; dropped on every exit from its scope), `@extern("C")` declarations, and §4 checked arithmetic
 (overflow, division, shifts) in both profiles. Anything else, and any build with
 imports or `--no-libc`, is reported as not lowered yet. Next in 3.1:
-an interpolation as a value, and `String` (they need the allocator), a
+`Vec[T]` and `for` over one, `args()`, a
 float splice (printf can't match std::format's shortest form), 128-bit constants past the Int64 range, `for` over a `Vec` or an
 iterator, and the hosted runtime's entry (`args()`) and `@panic_handler`.
 `print` goes through `printf("%.*s")`, so a NUL inside a string ends its
 output there; the C++ backend prints the whole view. Tests:
-`tests/e2e/llvm/` (`run_diff.sh` is the behavioural differential).
+`tests/e2e/llvm/` (`run_diff.sh` is the behavioural differential; its
+third, `--llvm-checks` build runs under ASan with a leak count, so a
+double free, a use after free or a leak fails it).
+
+A named `String` used by value is **copied** in the LLVM backend, as the C++
+backend's `std::string` is. That is a stand-in: sema already treats such a
+use as a move, so a moved-from value is never read again and the copy is
+only wasted work. It can't carry over to `Box`, a type with `deinit`, or a
+`linear` type, which can't be copied; those need moves driven by sema's
+consumption facts, with a drop flag where a value is moved on some paths
+only.
 
 ### Testing once byte-identity no longer applies
 

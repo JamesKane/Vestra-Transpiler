@@ -24,7 +24,9 @@ namespace vestra::mir {
 // is 32 or 64 bits (IEEE binary32 / binary64); a string view (`StrConst`,
 // `Str`) is a pointer and a byte count.
 struct Ty {
-    enum class Kind : std::uint8_t { Void, Bool, Int, Float, Str };
+    // String: an owned heap string `{ data, len, cap }` (§18), dropped by
+    // the scope that owns it. Ptr: a slot's address, for runtime calls.
+    enum class Kind : std::uint8_t { Void, Bool, Int, Float, Str, String, Ptr };
     Kind kind = Kind::Void;
     std::uint8_t bits = 0;
     bool is_signed = false;
@@ -34,6 +36,11 @@ struct Ty {
     static Ty integer(std::uint8_t bits, bool is_signed) { return {Kind::Int, bits, is_signed}; }
     static Ty floating(std::uint8_t bits) { return {Kind::Float, bits, true}; }
     static Ty str() { return {Kind::Str, 0, false}; }
+    static Ty string() { return {Kind::String, 0, false}; }
+    static Ty ptr() { return {Kind::Ptr, 0, false}; }
+    // Owns heap memory: copied when a place is used by value, dropped at
+    // the end of its owner's scope.
+    [[nodiscard]] bool is_owned() const { return kind == Kind::String; }
     [[nodiscard]] bool is_float() const { return kind == Kind::Float; }
     [[nodiscard]] bool is_void() const { return kind == Kind::Void; }
     friend bool operator==(const Ty&, const Ty&) = default;
@@ -45,7 +52,7 @@ using BlockId = std::uint32_t;
 
 // An instruction operand: a temporary or an immediate of type `ty`.
 struct Operand {
-    enum class Kind : std::uint8_t { Temp, Imm };
+    enum class Kind : std::uint8_t { Temp, Imm, SlotAddr };
     Kind kind = Kind::Imm;
     Temp temp = 0;
     std::int64_t imm = 0;  // two's complement in `ty`'s width; a Str: Module::strings index
@@ -55,6 +62,7 @@ struct Operand {
 
     static Operand of(Temp t, Ty ty) { return {Kind::Temp, t, 0, ty, 0}; }
     static Operand imm_of(std::int64_t v, Ty ty) { return {Kind::Imm, 0, v, ty, 0}; }
+    static Operand addr_of(Slot s) { return {Kind::SlotAddr, s, 0, Ty::ptr()}; }
     static Operand str_of(std::uint32_t index, std::uint64_t len) {
         return {Kind::Imm, 0, index, Ty::str(), 0, len};
     }
@@ -151,7 +159,16 @@ struct StrEq {
     Temp dst = 0;
     Operand a, b;
 };
-using Inst = std::variant<Load, Store, Bin, Overflow, Cmp, Call, Cast, FNeg, Print, PrintInt, StrEq>;
+// A call to one of the runtime's helpers (`__vstr_string_drop`, ...), which
+// the printer defines in the module when it is used.
+struct RtCall {
+    std::optional<Temp> dst;
+    Ty result;
+    std::string fn;
+    std::vector<Operand> args;
+};
+using Inst = std::variant<Load, Store, Bin, Overflow, Cmp, Call, Cast, FNeg, Print, PrintInt, StrEq,
+                          RtCall>;
 
 struct Br {
     BlockId target = 0;
@@ -196,6 +213,9 @@ struct Module {
     std::vector<Function> functions;
     std::vector<std::string> panic_messages;
     std::vector<std::string> strings;  // string literals' bytes
+    // A test build: every function is ASan-instrumented, and the runtime
+    // counts live heap allocations and reports a leak at exit.
+    bool checked = false;
 };
 
 }  // namespace vestra::mir

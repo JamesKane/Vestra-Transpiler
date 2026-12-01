@@ -67,6 +67,8 @@ std::optional<Ty> ty_of_kind(sema::TypeKind k) {
     case K::Str:
     case K::StrConst:
         return Ty::str();
+    case K::String:
+        return Ty::string();
     case K::Bool:
         return Ty::boolean();
     case K::Unit:
@@ -108,6 +110,7 @@ std::optional<Ty> ty_of_ast(const ast::Type* t) {
         {"Float64", K::Float64},
         {"Str", K::Str},
         {"StrConst", K::StrConst},
+        {"String", K::String},
     };
     for (const auto& [name, kind] : names) {
         if (n.path[0] == name) {
@@ -129,6 +132,10 @@ std::string ty_spelling(Ty t) {
         return std::format("Float{}", t.bits);
     case Ty::Kind::Str:
         return "Str";
+    case Ty::Kind::String:
+        return "String";
+    case Ty::Kind::Ptr:
+        return "a pointer";
     }
     return "Unit";
 }
@@ -234,6 +241,7 @@ public:
         if (!unit_.imports.empty()) {
             unsupported(unit_.imports.front()->range, "an import");
         }
+        mod_.checked = opts_.checked;
         declare_functions();
         for (const auto& [decl, index] : bodies_) {
             define(*decl, index);
@@ -264,8 +272,17 @@ private:
         std::string label;
         BlockId cont;
         BlockId exit;
+        std::size_t scope_depth;  // scopes_ and temp_frames_ outside the loop
+        std::size_t temp_depth;
     };
     std::vector<Loop> loops_;
+    // §5 ownership: the owned locals of each open scope, innermost last, and
+    // the owned temporaries of each statement being lowered. Every exit from
+    // a scope (its end, `return`, `break`, `continue`) drops what it owns, in
+    // reverse order. A drop empties its slot, and every owned slot starts
+    // empty, so a path that never filled one drops nothing.
+    std::vector<std::vector<Slot>> scopes_;
+    std::vector<std::vector<Slot>> temp_frames_;
 
     // ---------------------------------------------------------------- errors
 
@@ -345,9 +362,9 @@ private:
         fn.result = *r;
         // A string view has no C ABI form yet.
         if (find_attr(f, "extern") != nullptr
-            && (fn.result.kind == Ty::Kind::Str
-                || std::ranges::any_of(fn.params,
-                                       [](Ty t) { return t.kind == Ty::Kind::Str; }))) {
+            && (fn.result.kind == Ty::Kind::Str || fn.result.is_owned()
+                || std::ranges::any_of(
+                    fn.params, [](Ty t) { return t.kind == Ty::Kind::Str || t.is_owned(); }))) {
             unsupported(f.range, "a string across the C ABI");
             return;
         }
@@ -404,6 +421,8 @@ private:
         unit_main_ = fn_->symbol == "main" && written && written->is_void();
         locals_.clear();
         loops_.clear();
+        scopes_.assign(1, {});
+        temp_frames_.assign(1, {});
         cur_ = new_block();
         for (const auto& p : fn_->params) {
             fn_->slots.push_back(p);
@@ -411,6 +430,12 @@ private:
         const auto params = res_.param_symbols(&f);
         for (std::size_t i = 0; i < params.size() && i < fn_->params.size(); ++i) {
             locals_[params[i]] = static_cast<Slot>(i);
+        }
+        // A `sink` parameter is the callee's to drop; a `read` one borrows.
+        for (std::size_t i = 0; i < f.params.size() && i < fn_->params.size(); ++i) {
+            if (fn_->params[i].is_owned() && f.params[i].mode == ast::ParamMode::Sink) {
+                scopes_[0].push_back(static_cast<Slot>(i));
+            }
         }
         const auto& body = *f.body;
         Operand v;
@@ -420,6 +445,9 @@ private:
                                                                 : std::optional<Ty>{fn_->result});
         } else {
             v = lower_as(body, fn_->result);
+        }
+        if (!terminated()) {
+            drop_from(0, 0);
         }
         if (!terminated()) {
             if (unit_main_) {
@@ -509,17 +537,103 @@ private:
     // Lowers a block; its value is its last statement's when that is an
     // expression and `want` asks for one.
     Operand lower_block(const ast::BlockExpr& b, std::optional<Ty> want) {
+        scopes_.emplace_back();
+        Operand v = Operand::imm_of(0, Ty::void_());
         for (std::size_t i = 0; i < b.stmts.size(); ++i) {
             const auto& s = *b.stmts[i];
             if (want && i + 1 == b.stmts.size() && s.kind == ast::NodeKind::ExprStmt) {
-                return lower_as(*static_cast<const ast::ExprStmt&>(s).expr, *want);
+                // The block's value is made (an owned one copied out of a
+                // local) before the block's locals drop.
+                v = lower_as(*static_cast<const ast::ExprStmt&>(s).expr, *want);
+                break;
             }
             lower_stmt(s);
         }
-        return Operand::imm_of(0, Ty::void_());
+        auto owned = std::move(scopes_.back());
+        scopes_.pop_back();
+        if (!terminated()) {
+            for (auto it = owned.rbegin(); it != owned.rend(); ++it) {
+                drop_slot(*it);
+            }
+        }
+        return v;
+    }
+
+    void drop_slot(Slot s) {
+        emit(mir::RtCall{std::nullopt, Ty::void_(), "__vstr_string_drop", {Operand::addr_of(s)}});
+    }
+
+    // Drops the statement temporaries from frame `temp_depth` up and the
+    // scopes from `scope_depth` up, innermost first.
+    void drop_from(std::size_t scope_depth, std::size_t temp_depth) {
+        for (auto f = temp_frames_.size(); f > temp_depth; --f) {
+            for (auto it = temp_frames_[f - 1].rbegin(); it != temp_frames_[f - 1].rend(); ++it) {
+                drop_slot(*it);
+            }
+        }
+        for (auto d = scopes_.size(); d > scope_depth; --d) {
+            for (auto it = scopes_[d - 1].rbegin(); it != scopes_[d - 1].rend(); ++it) {
+                drop_slot(*it);
+            }
+        }
+    }
+
+    Operand rt(std::string fn, Ty result, std::vector<Operand> args) {
+        mir::RtCall c{std::nullopt, result, std::move(fn), std::move(args)};
+        if (!result.is_void()) {
+            c.dst = temp();
+        }
+        const auto dst = c.dst;
+        emit(std::move(c));
+        return dst ? Operand::of(*dst, result) : Operand::imm_of(0, Ty::void_());
+    }
+
+    // A named local or parameter: using it by value copies (or borrows) it.
+    bool is_place(const ast::Expr& e) {
+        const auto& x = strip_parens(e);
+        if (x.kind != ast::NodeKind::IdentExpr) {
+            return false;
+        }
+        const auto* sym = res_.symbol_of(&x);
+        return sym != nullptr && locals_.contains(sym);
+    }
+
+    // An owned value made by an expression, kept in a statement temporary
+    // (dropped when the statement ends) so it can be borrowed.
+    Operand materialize(Operand v) {
+        const Slot s = new_slot(v.ty);
+        temp_frames_.back().push_back(s);
+        store(s, v);
+        return v;
+    }
+
+    // An owned-type expression where it is only read: a place as it is, a
+    // made value through a temporary.
+    Operand lower_borrow(const ast::Expr& e) {
+        const auto t = sema_ty(e);
+        if (!t || !t->is_owned()) {
+            return unsupported(e.range, "borrowing a value of this type");
+        }
+        if (is_place(e)) {
+            return lower_expr(e, t);
+        }
+        const Operand v = lower_as(e, *t);
+        return v.ty.is_owned() ? materialize(v) : v;
     }
 
     void lower_stmt(const ast::Stmt& s) {
+        temp_frames_.emplace_back();
+        lower_stmt_inner(s);
+        auto temps = std::move(temp_frames_.back());
+        temp_frames_.pop_back();
+        if (!terminated()) {
+            for (auto it = temps.rbegin(); it != temps.rend(); ++it) {
+                drop_slot(*it);
+            }
+        }
+    }
+
+    void lower_stmt_inner(const ast::Stmt& s) {
         if (!s.attributes.empty()) {
             unsupported(s.range, "a statement attribute");
             return;
@@ -535,17 +649,26 @@ private:
             lower_binding(s, v.pattern.get(), v.value.get());
             break;
         }
-        case ast::NodeKind::ExprStmt:
-            (void)lower_expr(*static_cast<const ast::ExprStmt&>(s).expr, std::nullopt);
+        case ast::NodeKind::ExprStmt: {
+            // An owned value nothing takes is dropped with the statement.
+            const Operand v = lower_expr(*static_cast<const ast::ExprStmt&>(s).expr, std::nullopt);
+            if (v.ty.is_owned() && !terminated()) {
+                (void)materialize(v);
+            }
             break;
+        }
         case ast::NodeKind::ReturnStmt: {
             const auto& r = static_cast<const ast::ReturnStmt&>(s);
+            // The value is made first, then everything open drops.
             if (r.value != nullptr) {
                 const Operand v = lower_as(*r.value, fn_->result);
+                drop_from(0, 0);
                 terminate(mir::Ret{v});
             } else if (unit_main_) {
+                drop_from(0, 0);
                 terminate(mir::Ret{Operand::imm_of(0, Ty::integer(32, true))});
             } else {
+                drop_from(0, 0);
                 terminate(mir::Ret{});
             }
             break;
@@ -576,6 +699,7 @@ private:
                 break;
             }
             ensure_open();
+            drop_from(target->scope_depth, target->temp_depth);
             terminate(mir::Br{is_break ? target->exit : target->cont});
             break;
         }
@@ -602,10 +726,13 @@ private:
             return;
         }
         const Slot slot = new_slot(*t);
-        locals_[sym] = slot;
         if (value != nullptr) {
             const Operand v = lower_as(*value, *t);
             store(slot, v);
+        }
+        locals_[sym] = slot;
+        if (t->is_owned()) {
+            scopes_.back().push_back(slot);
         }
     }
 
@@ -621,8 +748,16 @@ private:
         const Slot slot = it->second;
         const Ty t = fn_->slots[slot];
         if (a.op == ast::AssignOp::Assign) {
+            // The new value is made before the old one drops (`s = f(s)`).
             const Operand v = lower_as(*a.value, t);
+            if (t.is_owned()) {
+                drop_slot(slot);
+            }
             store(slot, v);
+            return;
+        }
+        if (t.is_owned()) {
+            unsupported(a.range, "a compound assignment to a String");
             return;
         }
         const Operand cur = load(slot);
@@ -726,7 +861,7 @@ private:
         terminate(mir::CondBr{cmp(inclusive ? mir::CmpOp::Le : mir::CmpOp::Lt, load(k), load(end)),
                               body, exit});
         switch_to(body);
-        loops_.push_back({f.label, step, exit});
+        loops_.push_back({f.label, step, exit, scopes_.size(), temp_frames_.size()});
         lower_body(*f.body);
         loops_.pop_back();
         terminate(mir::Br{step});
@@ -751,10 +886,17 @@ private:
         ensure_open();
         terminate(mir::Br{w.repeat ? body : cond});
         switch_to(cond);
+        // The condition's temporaries drop each time it is tested.
+        temp_frames_.emplace_back();
         const Operand c = lower_as(*w.cond, Ty::boolean());
+        auto cond_temps = std::move(temp_frames_.back());
+        temp_frames_.pop_back();
+        for (auto it = cond_temps.rbegin(); it != cond_temps.rend(); ++it) {
+            drop_slot(*it);
+        }
         terminate(mir::CondBr{c, body, exit});
         switch_to(body);
-        loops_.push_back({w.label, cond, exit});
+        loops_.push_back({w.label, cond, exit, scopes_.size(), temp_frames_.size()});
         lower_body(*w.body);
         loops_.pop_back();
         terminate(mir::Br{cond});
@@ -827,6 +969,26 @@ private:
     // than lowered to IR whose types disagree. An expression that diverges
     // (its block ended in a `return` or a panic) has no value to check.
     Operand lower_as(const ast::Expr& e, Ty want) {
+        if (want.is_owned()) {
+            // §18 a string view flowing into a String slot is copied in.
+            if (res_.needs_string_coercion(&e)) {
+                const Operand view = lower_expr(e, Ty::str());
+                if (view.ty.kind != Ty::Kind::Str) {
+                    return unsupported(e.range, "this string coercion");
+                }
+                return rt("__vstr_string_from_view", Ty::string(), {view});
+            }
+            // A named String used by value is copied, as the C++ backend's
+            // std::string is (a moved-from one is never read again).
+            if (is_place(e)) {
+                return rt("__vstr_string_copy", Ty::string(), {lower_borrow(e)});
+            }
+        }
+        if (want.kind == Ty::Kind::Str) {
+            if (const auto t = sema_ty(e); t && t->is_owned()) {
+                return rt("__vstr_string_view", Ty::str(), {lower_borrow(e)});
+            }
+        }
         Operand v = lower_expr(e, want);
         if (v.ty == want || failed_ || (v.ty.is_void() && terminated())) {
             return v;
@@ -856,6 +1018,17 @@ private:
         }
         case ast::NodeKind::FloatLit:
             return lower_float_lit(static_cast<const ast::FloatLit&>(e), hint, false);
+        case ast::NodeKind::CopyExpr: {
+            // §5 `copy x`: an owned value is duplicated; a scalar is itself.
+            const auto& inner = *static_cast<const ast::CopyExpr&>(e).inner;
+            const auto t = sema_ty(inner);
+            if (t && t->is_owned()) {
+                return rt("__vstr_string_copy", Ty::string(), {lower_borrow(inner)});
+            }
+            return lower_expr(inner, hint);
+        }
+        case ast::NodeKind::InterpStringExpr:
+            return build_interp(static_cast<const ast::InterpStringExpr&>(e));
         case ast::NodeKind::BoolLit:
             return Operand::imm_of(static_cast<const ast::BoolLit&>(e).value ? 1 : 0,
                                    Ty::boolean());
@@ -1021,17 +1194,18 @@ private:
         case Op::Gt:
         case Op::Ge: {
             const auto t = operand_ty(b);
-            if (t && t->kind == Ty::Kind::Str && (b.op == Op::Eq || b.op == Op::Ne)) {
-                // §18 string views compare by their bytes.
-                const Operand l = lower_as(*b.lhs, *t);
-                const Operand r = lower_as(*b.rhs, *t);
+            if (t && (t->kind == Ty::Kind::Str || t->is_owned())
+                && (b.op == Op::Eq || b.op == Op::Ne)) {
+                // §18 strings compare by their bytes, through views.
+                const Operand l = lower_as(*b.lhs, Ty::str());
+                const Operand r = lower_as(*b.rhs, Ty::str());
                 const Temp eq = temp();
                 emit(mir::StrEq{eq, l, r});
                 const Operand v = Operand::of(eq, Ty::boolean());
                 return b.op == Op::Eq ? v
                                       : bin(mir::BinOp::Xor, v, Operand::imm_of(1, Ty::boolean()));
             }
-            if (!t || t->is_void() || t->kind == Ty::Kind::Str) {
+            if (!t || t->is_void() || t->kind == Ty::Kind::Str || t->is_owned()) {
                 return unsupported(b.range, "a comparison of this type");
             }
             if (t->kind == Ty::Kind::Bool && b.op != Op::Eq && b.op != Op::Ne) {
@@ -1313,7 +1487,7 @@ private:
             return Operand::imm_of(0, Ty::void_());
         } else if (c.args.size() == 1 && c.args[0].label.empty()) {
             const auto t = sema_ty(*c.args[0].value);
-            if (!t || t->kind != Ty::Kind::Str) {
+            if (!t || (t->kind != Ty::Kind::Str && !t->is_owned())) {
                 return unsupported(c.args[0].value->range, "printing a value of this type");
             }
             p.text = lower_as(*c.args[0].value, Ty::str());
@@ -1339,12 +1513,12 @@ private:
             }
             const auto t = sema_ty(*seg.expr);
             const bool ok = t && (t->kind == Ty::Kind::Str || t->kind == Ty::Kind::Bool
-                                  || (t->kind == Ty::Kind::Int && t->bits <= 64));
+                                  || (t->kind == Ty::Kind::Int && t->bits <= 64) || t->is_owned());
             if (!ok) {
                 unsupported(seg.expr->range, "interpolating a value of this type");
                 return;
             }
-            values.emplace_back(lower_as(*seg.expr, *t));
+            values.emplace_back(t->is_owned() ? lower_borrow(*seg.expr) : lower_as(*seg.expr, *t));
         }
         for (std::size_t i = 0; i < s.segments.size(); ++i) {
             const auto& seg = s.segments[i];
@@ -1360,7 +1534,9 @@ private:
                 continue;
             }
             const Operand v = *values[i];
-            if (v.ty.kind == Ty::Kind::Str) {
+            if (v.ty.is_owned()) {
+                emit(mir::Print{rt("__vstr_string_view", Ty::str(), {v}), false, to_stderr});
+            } else if (v.ty.kind == Ty::Kind::Str) {
                 emit(mir::Print{v, false, to_stderr});
             } else if (v.ty.kind == Ty::Kind::Int) {
                 emit(mir::PrintInt{v, to_stderr});
@@ -1383,10 +1559,89 @@ private:
         }
     }
 
+    // §18 an interpolation as a value: a String built piece by piece. Every
+    // splice is evaluated first, left to right, as std::format's arguments
+    // are; pieces format as a printed interpolation's do.
+    Operand build_interp(const ast::InterpStringExpr& s) {
+        const auto st = sema_ty(s);
+        if (!st || !st->is_owned()) {
+            return unsupported(s.range, "an interpolation of this type");
+        }
+        std::vector<std::optional<Operand>> values;
+        for (const auto& seg : s.segments) {
+            if (seg.expr == nullptr) {
+                values.emplace_back();
+                continue;
+            }
+            const auto t = sema_ty(*seg.expr);
+            const bool ok = t && (t->kind == Ty::Kind::Str || t->kind == Ty::Kind::Bool
+                                  || (t->kind == Ty::Kind::Int && t->bits <= 64) || t->is_owned());
+            if (!ok) {
+                return unsupported(seg.expr->range, "interpolating a value of this type");
+            }
+            values.emplace_back(t->is_owned() ? lower_borrow(*seg.expr) : lower_as(*seg.expr, *t));
+        }
+        // The builder starts empty each time (a loop reuses its slot); what
+        // it holds passes to whoever takes the value.
+        const Slot out = new_slot(Ty::string());
+        store(out, Operand::imm_of(0, Ty::string()));
+        const Operand at = Operand::addr_of(out);
+        for (std::size_t i = 0; i < s.segments.size(); ++i) {
+            const auto& seg = s.segments[i];
+            if (seg.expr == nullptr) {
+                const auto bytes = ast::decode_escapes(seg.literal);
+                if (!bytes) {
+                    return unsupported(s.range, "this string literal's escapes");
+                }
+                if (!bytes->empty()) {
+                    rt("__vstr_string_push_view", Ty::void_(), {at, string_operand(*bytes)});
+                }
+                continue;
+            }
+            const Operand v = *values[i];
+            if (v.ty.is_owned()) {
+                rt("__vstr_string_push_view", Ty::void_(),
+                   {at, rt("__vstr_string_view", Ty::str(), {v})});
+            } else if (v.ty.kind == Ty::Kind::Str) {
+                rt("__vstr_string_push_view", Ty::void_(), {at, v});
+            } else if (v.ty.kind == Ty::Kind::Int) {
+                Operand w = v;
+                if (v.ty.bits < 64) {
+                    const Temp t = temp();
+                    emit(mir::Cast{t, v, Ty::integer(64, v.ty.is_signed)});
+                    w = Operand::of(t, Ty::integer(64, v.ty.is_signed));
+                }
+                rt("__vstr_string_push_int", Ty::void_(),
+                   {at, w, Operand::imm_of(v.ty.is_signed ? 1 : 0, Ty::boolean())});
+            } else {
+                const BlockId yes = new_block();
+                const BlockId no = new_block();
+                const BlockId join = new_block();
+                terminate(mir::CondBr{v, yes, no});
+                switch_to(yes);
+                rt("__vstr_string_push_view", Ty::void_(), {at, string_operand("true")});
+                terminate(mir::Br{join});
+                switch_to(no);
+                rt("__vstr_string_push_view", Ty::void_(), {at, string_operand("false")});
+                terminate(mir::Br{join});
+                switch_to(join);
+            }
+        }
+        return load(out);
+    }
+
     Operand lower_call(const ast::CallExpr& c) {
         const auto& callee = strip_parens(*c.callee);
         if (auto p = lower_print(c, callee)) {
             return *p;
+        }
+        // §18 `s.len()` on a String: its byte count.
+        if (callee.kind == ast::NodeKind::MemberExpr && c.args.empty()) {
+            const auto& m = static_cast<const ast::MemberExpr&>(callee);
+            const auto bt = sema_ty(*m.base);
+            if (bt && bt->is_owned() && m.member == "len" && !m.is_optional_chain) {
+                return rt("__vstr_string_len", Ty::integer(64, true), {lower_borrow(*m.base)});
+            }
         }
         // §17 `Int32(x)` converts like the C++ backend's static_cast: it
         // truncates, or extends by the source's sign.
@@ -1441,7 +1696,12 @@ private:
             if (c.args[i].is_inout) {
                 return unsupported(c.args[i].value->range, "an inout argument");
             }
-            call.args.push_back(lower_as(*c.args[i].value, params[i]));
+            // §5 an owned argument to a `read` parameter is borrowed; to a
+            // `sink` one, the callee gets its own (and drops it).
+            const bool borrow = params[i].is_owned() && i < decl->params.size()
+                                && decl->params[i].mode == ast::ParamMode::Read;
+            call.args.push_back(borrow ? lower_borrow(*c.args[i].value)
+                                       : lower_as(*c.args[i].value, params[i]));
         }
         const Ty result = mod_.functions[index].result;
         if (!result.is_void()) {

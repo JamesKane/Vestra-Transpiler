@@ -45,6 +45,8 @@ struct BuildOptions {
     // `--backend=llvm` lowers through the mid-level IR to textual LLVM IR
     // (`<stem>.ll`) instead of C++; "cpp" (the default) transpiles.
     std::string backend = "cpp";
+    // `--llvm-checks`: an LLVM build for tests, with ASan and a leak check.
+    bool llvm_checks = false;
     std::vector<std::string> target_features;
     // §5 import search roots (repeatable `-I DIR`). An `import a.b.c` resolves
     // against the entry file's directory first, then each of these in order;

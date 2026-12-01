@@ -172,6 +172,8 @@ int run(std::span<const std::string_view> argv, std::ostream& out, std::ostream&
                 split_features(a, opts.target_features);
             } else if (a.starts_with("--profile=")) {
                 opts.profile = std::string{a.substr(std::string_view{"--profile="}.size())};
+            } else if (a == "--llvm-checks") {
+                opts.llvm_checks = true;
             } else if (a.starts_with("--backend=")) {
                 opts.backend = std::string{a.substr(std::string_view{"--backend="}.size())};
             } else if (!a.empty() && a[0] != '-') {
@@ -760,7 +762,7 @@ int run_build(const BuildOptions& opts, std::ostream& out, std::ostream& err) {
                 return 2;
             }
             auto mod = codegen::lower_to_mir(unit, resolver.resolution(), rep,
-                                             codegen::LlvmOptions{opts.profile == "release"});
+                                             codegen::LlvmOptions{opts.profile == "release", opts.llvm_checks});
             if (!mod) {
                 rep.render_to(err);
                 return 1;

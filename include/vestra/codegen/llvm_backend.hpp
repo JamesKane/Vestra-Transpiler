@@ -26,6 +26,9 @@ struct LlvmOptions {
     // `--profile=release`: integer `+ - *`, unary `-` and `MIN / -1` wrap
     // instead of panicking (§4).
     bool release = false;
+    // A test build (`--llvm-checks`): ASan on every function, and a leak
+    // check of the runtime's heap allocations at exit.
+    bool checked = false;
 };
 
 // Lowers one checked unit. Returns nothing (with errors on `rep`) when the

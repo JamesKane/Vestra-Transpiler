@@ -39,6 +39,10 @@ std::string ty_name(Ty t) {
         return t.bits == 32 ? "float" : "double";
     case Ty::Kind::Str:
         return "{ ptr, i64 }";
+    case Ty::Kind::String:
+        return "{ ptr, i64, i64 }";
+    case Ty::Kind::Ptr:
+        return "ptr";
     }
     return "void";
 }
@@ -77,11 +81,17 @@ std::string global(std::string_view name) {
 }
 
 std::string operand(const Operand& o) {
+    if (o.kind == Operand::Kind::SlotAddr) {
+        return std::format("%s{}", o.temp);
+    }
     if (o.kind == Operand::Kind::Temp) {
         return std::format("%t{}", o.temp);
     }
     if (o.ty.kind == Ty::Kind::Bool) {
         return o.imm != 0 ? "true" : "false";
+    }
+    if (o.ty.is_owned()) {
+        return "zeroinitializer";  // the only owned immediate: an empty value
     }
     if (o.ty.kind == Ty::Kind::Str) {
         return std::format("{{ ptr @.vstr.str.{}, i64 {} }}", o.imm, o.str_len);
@@ -196,6 +206,184 @@ std::string c_string(std::string_view text) {
     return out;
 }
 
+// The runtime the backend calls, in LLVM IR, emitted only when used (with
+// what it uses). Every heap allocation goes through __vstr_alloc /
+// __vstr_realloc / __vstr_free, so a checked build can count live ones.
+struct RuntimeFn {
+    std::string_view name;
+    std::vector<std::string_view> deps;
+    // The body; `CHECK_*` lines appear only in a checked build.
+    std::string_view text;
+};
+
+const std::vector<RuntimeFn>& runtime_fns() {
+    static const std::vector<RuntimeFn> fns = {
+        {"__vstr_alloc", {"malloc", "abort"},
+         "define internal ptr @__vstr_alloc(i64 %n) {\n"
+         "entry:\n"
+         "  %p = call ptr @malloc(i64 %n)\n"
+         "  %bad = icmp eq ptr %p, null\n"
+         "  br i1 %bad, label %oom, label %ok\n"
+         "oom:\n"
+         "  call void @abort()\n"
+         "  unreachable\n"
+         "ok:\n"
+         "CHECK  %l = load i64, ptr @__vstr_live\n"
+         "CHECK  %l1 = add i64 %l, 1\n"
+         "CHECK  store i64 %l1, ptr @__vstr_live\n"
+         "  ret ptr %p\n"
+         "}\n"},
+        {"__vstr_realloc", {"realloc", "abort"},
+         "define internal ptr @__vstr_realloc(ptr %old, i64 %n) {\n"
+         "entry:\n"
+         "CHECK  %fresh = icmp eq ptr %old, null\n"
+         "CHECK  %l = load i64, ptr @__vstr_live\n"
+         "CHECK  %inc = zext i1 %fresh to i64\n"
+         "CHECK  %l1 = add i64 %l, %inc\n"
+         "CHECK  store i64 %l1, ptr @__vstr_live\n"
+         "  %p = call ptr @realloc(ptr %old, i64 %n)\n"
+         "  %bad = icmp eq ptr %p, null\n"
+         "  br i1 %bad, label %oom, label %ok\n"
+         "oom:\n"
+         "  call void @abort()\n"
+         "  unreachable\n"
+         "ok:\n"
+         "  ret ptr %p\n"
+         "}\n"},
+        {"__vstr_free", {"free"},
+         "define internal void @__vstr_free(ptr %p) {\n"
+         "entry:\n"
+         "CHECK  %live = icmp ne ptr %p, null\n"
+         "CHECK  %l = load i64, ptr @__vstr_live\n"
+         "CHECK  %dec = zext i1 %live to i64\n"
+         "CHECK  %l1 = sub i64 %l, %dec\n"
+         "CHECK  store i64 %l1, ptr @__vstr_live\n"
+         "  call void @free(ptr %p)\n"
+         "  ret void\n"
+         "}\n"},
+        // A String holding a copy of `n` bytes at `p` (no allocation for 0).
+        {"__vstr_string_from", {"__vstr_alloc", "llvm.memcpy"},
+         "define internal { ptr, i64, i64 } @__vstr_string_from(ptr %p, i64 %n) {\n"
+         "entry:\n"
+         "  %empty = icmp eq i64 %n, 0\n"
+         "  br i1 %empty, label %none, label %some\n"
+         "none:\n"
+         "  ret { ptr, i64, i64 } zeroinitializer\n"
+         "some:\n"
+         "  %d = call ptr @__vstr_alloc(i64 %n)\n"
+         "  call void @llvm.memcpy.p0.p0.i64(ptr %d, ptr %p, i64 %n, i1 false)\n"
+         "  %a = insertvalue { ptr, i64, i64 } poison, ptr %d, 0\n"
+         "  %b = insertvalue { ptr, i64, i64 } %a, i64 %n, 1\n"
+         "  %c = insertvalue { ptr, i64, i64 } %b, i64 %n, 2\n"
+         "  ret { ptr, i64, i64 } %c\n"
+         "}\n"},
+        {"__vstr_string_from_view", {"__vstr_string_from"},
+         "define internal { ptr, i64, i64 } @__vstr_string_from_view({ ptr, i64 } %v) {\n"
+         "entry:\n"
+         "  %p = extractvalue { ptr, i64 } %v, 0\n"
+         "  %n = extractvalue { ptr, i64 } %v, 1\n"
+         "  %s = call { ptr, i64, i64 } @__vstr_string_from(ptr %p, i64 %n)\n"
+         "  ret { ptr, i64, i64 } %s\n"
+         "}\n"},
+        {"__vstr_string_copy", {"__vstr_string_from"},
+         "define internal { ptr, i64, i64 } @__vstr_string_copy({ ptr, i64, i64 } %v) {\n"
+         "entry:\n"
+         "  %p = extractvalue { ptr, i64, i64 } %v, 0\n"
+         "  %n = extractvalue { ptr, i64, i64 } %v, 1\n"
+         "  %s = call { ptr, i64, i64 } @__vstr_string_from(ptr %p, i64 %n)\n"
+         "  ret { ptr, i64, i64 } %s\n"
+         "}\n"},
+        // Frees the String in slot `s` and leaves it empty, so a second
+        // drop (or one of a String never made) does nothing.
+        {"__vstr_string_drop", {"__vstr_free"},
+         "define internal void @__vstr_string_drop(ptr %s) {\n"
+         "entry:\n"
+         "  %p = load ptr, ptr %s\n"
+         "  call void @__vstr_free(ptr %p)\n"
+         "  store { ptr, i64, i64 } zeroinitializer, ptr %s\n"
+         "  ret void\n"
+         "}\n"},
+        {"__vstr_string_view", {},
+         "define internal { ptr, i64 } @__vstr_string_view({ ptr, i64, i64 } %v) {\n"
+         "entry:\n"
+         "  %p = extractvalue { ptr, i64, i64 } %v, 0\n"
+         "  %n = extractvalue { ptr, i64, i64 } %v, 1\n"
+         "  %a = insertvalue { ptr, i64 } poison, ptr %p, 0\n"
+         "  %b = insertvalue { ptr, i64 } %a, i64 %n, 1\n"
+         "  ret { ptr, i64 } %b\n"
+         "}\n"},
+        {"__vstr_string_len", {},
+         "define internal i64 @__vstr_string_len({ ptr, i64, i64 } %v) {\n"
+         "entry:\n"
+         "  %n = extractvalue { ptr, i64, i64 } %v, 1\n"
+         "  ret i64 %n\n"
+         "}\n"},
+        // Appends `n` bytes to the String in slot `s`, growing it (to at least
+        // 16 bytes, doubling) when it is full.
+        {"__vstr_string_push", {"__vstr_realloc", "llvm.memcpy"},
+         "define internal void @__vstr_string_push(ptr %s, ptr %b, i64 %n) {\n"
+         "entry:\n"
+         "  %lenp = getelementptr inbounds { ptr, i64, i64 }, ptr %s, i32 0, i32 1\n"
+         "  %capp = getelementptr inbounds { ptr, i64, i64 }, ptr %s, i32 0, i32 2\n"
+         "  %len = load i64, ptr %lenp\n"
+         "  %cap = load i64, ptr %capp\n"
+         "  %need = add i64 %len, %n\n"
+         "  %fits = icmp ule i64 %need, %cap\n"
+         "  br i1 %fits, label %copy, label %grow\n"
+         "grow:\n"
+         "  %dbl = shl i64 %cap, 1\n"
+         "  %big = icmp ugt i64 %dbl, %need\n"
+         "  %c1 = select i1 %big, i64 %dbl, i64 %need\n"
+         "  %small = icmp ult i64 %c1, 16\n"
+         "  %newcap = select i1 %small, i64 16, i64 %c1\n"
+         "  %old = load ptr, ptr %s\n"
+         "  %np = call ptr @__vstr_realloc(ptr %old, i64 %newcap)\n"
+         "  store ptr %np, ptr %s\n"
+         "  store i64 %newcap, ptr %capp\n"
+         "  br label %copy\n"
+         "copy:\n"
+         "  %data = load ptr, ptr %s\n"
+         "  %dst = getelementptr i8, ptr %data, i64 %len\n"
+         "  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %b, i64 %n, i1 false)\n"
+         "  store i64 %need, ptr %lenp\n"
+         "  ret void\n"
+         "}\n"},
+        {"__vstr_string_push_view", {"__vstr_string_push"},
+         "define internal void @__vstr_string_push_view(ptr %s, { ptr, i64 } %v) {\n"
+         "entry:\n"
+         "  %p = extractvalue { ptr, i64 } %v, 0\n"
+         "  %n = extractvalue { ptr, i64 } %v, 1\n"
+         "  call void @__vstr_string_push(ptr %s, ptr %p, i64 %n)\n"
+         "  ret void\n"
+         "}\n"},
+        // Appends an integer in decimal, as std::format's `{}` writes it.
+        {"__vstr_string_push_int", {"__vstr_string_push", "snprintf", "fmt.2", "fmt.3"},
+         "define internal void @__vstr_string_push_int(ptr %s, i64 %v, i1 %signed) {\n"
+         "entry:\n"
+         "  %buf = alloca [24 x i8]\n"
+         "  %fmt = select i1 %signed, ptr @.vstr.fmt.2, ptr @.vstr.fmt.3\n"
+         "  %n = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %buf, i64 24, ptr %fmt, i64 %v)\n"
+         "  %n64 = sext i32 %n to i64\n"
+         "  call void @__vstr_string_push(ptr %s, ptr %buf, i64 %n64)\n"
+         "  ret void\n"
+         "}\n"},
+    };
+    return fns;
+}
+
+// Declarations the runtime needs from libc and LLVM.
+std::string_view runtime_decl(std::string_view name) {
+    if (name == "malloc") { return "declare ptr @malloc(i64)"; }
+    if (name == "realloc") { return "declare ptr @realloc(ptr, i64)"; }
+    if (name == "free") { return "declare void @free(ptr)"; }
+    if (name == "abort") { return "declare void @abort() noreturn"; }
+    if (name == "snprintf") { return "declare i32 @snprintf(ptr, i64, ptr, ...)"; }
+    if (name == "llvm.memcpy") {
+        return "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1 immarg)";
+    }
+    return {};
+}
+
 class Printer {
 public:
     explicit Printer(const mir::Module& m) : m_(m) {}
@@ -259,6 +447,7 @@ public:
                 os_ << "\ndeclare void @abort() noreturn\n";
             }
         }
+        emit_runtime();
         // `%.*s` prints exactly the view's bytes (up to a NUL inside it).
         if (uses_print_[0]) {
             os_ << "\n@.vstr.fmt.0 = private unnamed_addr constant [5 x i8] c\"%.*s\\00\"\n";
@@ -299,6 +488,102 @@ private:
     bool uses_panic_str_ = false;
     bool uses_int_fmt_[2] = {false, false};  // `%lld`, `%llu`
     bool uses_memcmp_ = false;
+    std::set<std::string> runtime_used_;  // runtime helpers called
+
+    // The runtime helpers used, with what they use, then the libc and LLVM
+    // declarations they need, and the checked build's leak check.
+    void emit_runtime() {
+        std::set<std::string> need;
+        std::vector<std::string> work(runtime_used_.begin(), runtime_used_.end());
+        while (!work.empty()) {
+            const std::string name = work.back();
+            work.pop_back();
+            if (!need.insert(name).second) {
+                continue;
+            }
+            for (const auto& f : runtime_fns()) {
+                if (f.name == name) {
+                    for (const auto d : f.deps) {
+                        work.emplace_back(d);
+                    }
+                }
+            }
+        }
+        if (need.empty()) {
+            return;
+        }
+        for (const auto& f : runtime_fns()) {
+            if (!need.contains(std::string{f.name})) {
+                continue;
+            }
+            os_ << "\n";
+            std::string_view text = f.text;
+            while (!text.empty()) {
+                const auto nl = text.find('\n');
+                auto line = text.substr(0, nl + 1);
+                text.remove_prefix(nl + 1);
+                if (line.starts_with("CHECK")) {
+                    if (!m_.checked) {
+                        continue;
+                    }
+                    line.remove_prefix(5);
+                }
+                if (m_.checked && line.starts_with("define ")) {
+                    std::string l{line};
+                    l.insert(l.rfind(" {"), " sanitize_address");
+                    os_ << l;
+                    continue;
+                }
+                os_ << line;
+            }
+        }
+        if (need.contains("fmt.2")) {
+            uses_int_fmt_[0] = true;
+        }
+        if (need.contains("fmt.3")) {
+            uses_int_fmt_[1] = true;
+        }
+        for (const auto& name : need) {
+            if (const auto d = runtime_decl(name); !d.empty() && !symbols_.contains(name)) {
+                if (name == "abort" && (!m_.panic_messages.empty() || uses_panic_str_)) {
+                    continue;  // declared with the panic runtime
+                }
+                os_ << "\n" << d << "\n";
+            }
+        }
+        if (m_.checked) {
+            // A normal exit with heap allocations still live is a leak.
+            os_ << "\n@__vstr_live = internal global i64 0\n"
+                   "@.vstr.leak = private unnamed_addr constant [32 x i8] c\"vestra: heap allocations "
+                   "leaked\\0A\"\n"
+                   // Registered with atexit from a constructor: Mach-O doesn't
+                   // run a module's global_dtors.
+                   "@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } "
+                   "{ i32 65535, ptr @__vstr_leak_register, ptr null }]\n"
+                   "\ndefine internal void @__vstr_leak_register() {\n"
+                   "entry:\n"
+                   "  %r = call i32 @atexit(ptr @__vstr_leak_check)\n"
+                   "  ret void\n"
+                   "}\n"
+                   "\ndefine internal void @__vstr_leak_check() {\n"
+                   "entry:\n"
+                   "  %l = load i64, ptr @__vstr_live\n"
+                   "  %leak = icmp ne i64 %l, 0\n"
+                   "  br i1 %leak, label %report, label %done\n"
+                   "report:\n"
+                   "  %w = call i64 @write(i32 2, ptr @.vstr.leak, i64 32)\n"
+                   "  call void @_exit(i32 99)\n"
+                   "  unreachable\n"
+                   "done:\n"
+                   "  ret void\n"
+                   "}\n"
+                   "\ndeclare void @_exit(i32) noreturn\n"
+                   "\ndeclare i32 @atexit(ptr)\n";
+            if (m_.panic_messages.empty() && !uses_panic_str_ && !symbols_.contains("write")) {
+                os_ << "\ndeclare i64 @write(i32, ptr, i64)\n";
+            }
+        }
+    }
 
     std::string panic_text(std::size_t i) const {
         return std::format("vestra panic: {}\n", m_.panic_messages[i]);
@@ -323,12 +608,21 @@ private:
     }
 
     void define(const mir::Function& f) {
-        os_ << "define " << (f.external_def ? "" : "internal ") << signature(f, true) << " {\n";
+        os_ << "define " << (f.external_def ? "" : "internal ") << signature(f, true)
+            << (m_.checked ? " sanitize_address" : "") << " {\n";
         for (std::size_t b = 0; b < f.blocks.size(); ++b) {
             os_ << "bb" << b << ":\n";
             if (b == 0) {
                 for (std::size_t s = 0; s < f.slots.size(); ++s) {
                     os_ << std::format("  %s{} = alloca {}\n", s, ty_name(f.slots[s]));
+                }
+                // An owned slot starts empty, so dropping it before it is
+                // filled (a path that skipped its initializer) does nothing.
+                for (std::size_t s = f.params.size(); s < f.slots.size(); ++s) {
+                    if (f.slots[s].is_owned()) {
+                        os_ << std::format("  store {} zeroinitializer, ptr %s{}\n",
+                                           ty_name(f.slots[s]), s);
+                    }
                 }
                 for (std::size_t p = 0; p < f.params.size(); ++p) {
                     os_ << std::format("  store {} %p{}, ptr %s{}\n", ty_name(f.params[p]), p, p);
@@ -456,6 +750,18 @@ private:
                            t, t);
         os_ << std::format("  %t{}.z = icmp eq i32 %t{}.c, 0\n", t, t);
         os_ << std::format("  %t{} = and i1 %t{}.len, %t{}.z\n", t, t, t);
+    }
+    void print(const mir::Function&, const mir::RtCall& i) {
+        runtime_used_.insert(i.fn);
+        os_ << "  ";
+        if (i.dst) {
+            os_ << std::format("%t{} = ", *i.dst);
+        }
+        os_ << "call " << ty_name(i.result) << " @" << i.fn << "(";
+        for (std::size_t a = 0; a < i.args.size(); ++a) {
+            os_ << (a > 0 ? ", " : "") << typed(i.args[a]);
+        }
+        os_ << ")\n";
     }
     void print(const mir::Function&, const mir::FNeg& i) {
         os_ << std::format("  %t{} = fneg {}\n", i.dst, typed(i.a));
