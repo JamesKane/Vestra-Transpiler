@@ -1359,12 +1359,12 @@ private:
         }
     }
 
-    // §18 `Vec[T]`, with T interned in the module's type table. An element
-    // is a scalar, a view, a String, a struct or an enum; a Vec of Vecs is
-    // not lowered yet. A struct or enum interned while types are laid out
-    // may not know its ownership yet (refreshed after), so that is ignored.
+    // §18 `Vec[T]`, with T interned in the module's type table: any element
+    // (a Vec of Vecs drops and copies each inner Vec through the element
+    // glue). A struct or enum interned while types are laid out may not
+    // know its ownership yet (refreshed after), so that is ignored.
     std::optional<Ty> vec_of(Ty elem) {
-        if (elem.is_void() || elem.kind == Ty::Kind::Vec) {
+        if (elem.is_void()) {
             return std::nullopt;
         }
         return Ty::vec(intern(elem));

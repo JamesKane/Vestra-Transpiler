@@ -5867,6 +5867,8 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
             "ll_linear|debug|shut 3 4"
             "ll_array|debug|vestra panic: index out of range"
             "ll_array_own|debug|21 scope"
+            "ll_vec_vec|debug|ab c"
+            "ll_vec_vec|release|ab c"
             "ll_array_own|release|21 scope"
             "ll_array|release|vestra panic: index out of range"
             "ll_linear|release|shut 3 4"

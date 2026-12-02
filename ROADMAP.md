@@ -130,7 +130,7 @@ hold itself through it) or a Vec element; dropping it drops the pointee
 and frees the cell. A `linear` struct lowers as any struct: sema has
 proved each value consumed, and its module's consumers drop it. A value
 holding a `deinit` type, a Box or a linear struct is never copied: a use
-sema doesn't count as a move is reported (SPEC_GAPS §19.2). `Span[T]` and
+sema doesn't count as a move (a Vec element read by value) is reported. `Span[T]` and
 `MutSpan[T]` are a borrowed `{ data, count }` view (one representation;
 sema checks the writes): `Span.raw(at:count:)` / `MutSpan.raw`, `count`,
 `isEmpty`, a bounds-checked `s[i]` read and written in place,
@@ -140,11 +140,12 @@ passes where one is wanted, viewing the array where it lies. 3.3 is done.
 `[N]T` vectors are an LLVM `[N x T]` in place: literals, `.zero`, a
 folded `const`, nesting, and a bounds-checked `a[i]` read and written;
 owned elements drop last first and copy one by one, and such an array
-moves whole.
+moves whole. A Vec's elements may be Vecs (each inner one dropped and
+copied through the element glue).
 Anything else, and any build with imports or `--no-libc`, is reported as
 not lowered yet. 3.2 is done; a struct across the C ABI and `@repr` (3.1)
 and `derive` are reported. Next in 3.1:
-a struct across the C ABI and `@repr(C)`, a Vec of Vecs, tuples, `Char`,
+a struct across the C ABI and `@repr(C)`, tuples, `Char`,
 `for` over an iterator, a float splice (printf can't match std::format's
 shortest form), 128-bit constants past the Int64 range, and
 `@panic_handler`.
