@@ -1,0 +1,56 @@
+// §18.3, §A3 `Span[T]` / `MutSpan[T]` are borrowed views `(ptr, count)`: made by `Span.raw(at:count:)` / `MutSpan.raw(...)` over memory the program vouches for, passed by value, read and (a MutSpan) written by a bounds-checked `s[i]`, with `count` and `isEmpty`; a MutSpan passes where a Span is wanted. Prints "4 false true", "10", "-1 -2 -3 -4", "-10", then panics "index out of range". LLVM build only: the C++ backend declares `malloc` with its own type, which its header's clashes with.
+
+@extern("C")
+func malloc(_ n: UInt64) -> MutPtr[Int32]
+
+// memset returns its destination: here, a read-only pointer to it.
+@extern("C")
+func memset(_ p: MutPtr[Int32], _ c: Int32, _ n: UInt64) -> Ptr[Int32]
+
+@extern("C")
+func free(_ p: MutPtr[Int32])
+
+func sum(_ s: Span[Int32]) -> Int32 {
+    var total: Int32 = 0
+    var i: Int = 0
+    while i < s.count {
+        total = total + s[i]
+        i = i + 1
+    }
+    return total
+}
+
+func negate(_ s: MutSpan[Int32]) {
+    var i: Int = 0
+    while i < s.count {
+        s[i] = 0 - s[i]
+        i = i + 1
+    }
+}
+
+// A read-only view over memory the caller vouches for.
+func view(_ p: Ptr[Int32], _ n: Int) using RawMemory -> Span[Int32] {
+    return Span.raw(at: p, count: n)
+}
+
+func main() using Log, Alloc -> Int32 {
+    with Extern, RawMemory {
+        let p = malloc(16)
+        let r = memset(p, 0, 16)
+        let m = MutSpan.raw(at: p, count: 4)
+        var i: Int = 0
+        while i < 4 {
+            m[i] = Int32(i) + 1
+            i = i + 1
+        }
+        let none = view(r, 0)
+        println("\(m.count) \(m.isEmpty) \(none.isEmpty)")
+        println("\(sum(m))")
+        negate(m)
+        println("\(m[0]) \(m[1]) \(m[2]) \(m[3])")
+        println("\(sum(view(r, 4)))")
+        let bad = m[4]
+        free(p)
+    }
+    return 0
+}

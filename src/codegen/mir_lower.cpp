@@ -144,6 +144,8 @@ std::string ty_spelling(Ty t) {
         return "Vec";
     case Ty::Kind::Box:
         return "Box";
+    case Ty::Kind::Span:
+        return "Span";
     case Ty::Kind::Struct:
         return "a struct";
     case Ty::Kind::Enum:
@@ -1295,6 +1297,7 @@ private:
         case Ty::Kind::Float:
             return t.bits / 8;
         case Ty::Kind::Str:
+        case Ty::Kind::Span:
             return 16;
         case Ty::Kind::String:
         case Ty::Kind::Vec:
@@ -1322,6 +1325,13 @@ private:
         }
         return Ty::box(intern(elem));
     }
+    // §18.3 `Span[T]` / `MutSpan[T]`, T interned likewise.
+    std::optional<Ty> span_of(Ty elem) {
+        if (elem.is_void()) {
+            return std::nullopt;
+        }
+        return Ty::span(intern(elem));
+    }
     std::uint32_t intern(Ty elem) {
         for (std::size_t i = 0; i < mod_.types.size(); ++i) {
             Ty known = mod_.types[i];
@@ -1345,6 +1355,10 @@ private:
         if (t->kind() == sema::TypeKind::Box) {
             const auto e = ty_of_type(t->inner());
             return e ? box_of(*e) : std::nullopt;
+        }
+        if (t->kind() == sema::TypeKind::Span || t->kind() == sema::TypeKind::MutSpan) {
+            const auto e = ty_of_type(t->inner());
+            return e ? span_of(*e) : std::nullopt;
         }
         if (t->kind() == sema::TypeKind::Struct) {
             const auto* d = t->nominal_decl();
@@ -1391,6 +1405,11 @@ private:
             if (n.path.size() == 1 && n.path[0] == "Box" && n.type_args.size() == 1) {
                 const auto e = ty_of_sig(n.type_args[0].get());
                 return e ? box_of(*e) : std::nullopt;
+            }
+            if (n.path.size() == 1 && (n.path[0] == "Span" || n.path[0] == "MutSpan")
+                && n.type_args.size() == 1) {
+                const auto e = ty_of_sig(n.type_args[0].get());
+                return e ? span_of(*e) : std::nullopt;
             }
             if (n.path.size() == 1 && (n.path[0] == "Ptr" || n.path[0] == "MutPtr")
                 && n.type_args.size() == 1) {
@@ -1459,7 +1478,7 @@ private:
         if (x.kind == ast::NodeKind::IndexExpr) {
             const auto& ix = static_cast<const ast::IndexExpr&>(x);
             const auto bt = sema_ty(*ix.base);
-            return bt && bt->kind == Ty::Kind::Vec;
+            return bt && (bt->kind == Ty::Kind::Vec || bt->kind == Ty::Kind::Span);
         }
         if (x.kind != ast::NodeKind::IdentExpr) {
             return false;
@@ -1575,7 +1594,8 @@ private:
             // §18 an element of a Vec that is itself a place (bounds-checked).
             const auto& ix = static_cast<const ast::IndexExpr&>(x);
             const auto vt = sema_ty(*ix.base);
-            if (!vt || vt->kind != Ty::Kind::Vec || ix.indices.size() != 1) {
+            if (!vt || (vt->kind != Ty::Kind::Vec && vt->kind != Ty::Kind::Span)
+                || ix.indices.size() != 1) {
                 return std::nullopt;
             }
             const auto base = place_addr(*ix.base);
@@ -1714,7 +1734,8 @@ private:
         }
         Operand iu = i;
         iu.ty = Ty::integer(64, false);
-        const Operand len = rt("__vstr_vec_len", Ty::integer(64, false), {vec});
+        const Operand len = rt(vec.ty.kind == Ty::Kind::Span ? "__vstr_view_len" : "__vstr_vec_len",
+                               Ty::integer(64, false), {vec});
         panic_if(cmp(mir::CmpOp::Ge, iu, len), "index out of range");
         const Temp a = temp();
         emit(mir::ElemAddr{a, vec, iu, mod_.types[vec.ty.elem]});
@@ -1889,8 +1910,8 @@ private:
             const auto& ix = static_cast<const ast::IndexExpr&>(target);
             const auto vt = sema_ty(*ix.base);
             const auto& base = strip_parens(*ix.base);
-            if (!vt || vt->kind != Ty::Kind::Vec || ix.indices.size() != 1
-                || a.op != ast::AssignOp::Assign
+            if (!vt || (vt->kind != Ty::Kind::Vec && vt->kind != Ty::Kind::Span)
+                || ix.indices.size() != 1 || a.op != ast::AssignOp::Assign
                 || (base.kind != ast::NodeKind::IdentExpr && base.kind != ast::NodeKind::MemberExpr)
                 || !is_place(base)) {
                 unsupported(a.target->range, "an assignment to this place");
@@ -2355,10 +2376,13 @@ private:
         case ast::NodeKind::IndexExpr: {
             const auto& ix = static_cast<const ast::IndexExpr&>(e);
             const auto vt = sema_ty(*ix.base);
-            if (!vt || vt->kind != Ty::Kind::Vec || ix.indices.size() != 1) {
+            if (!vt || (vt->kind != Ty::Kind::Vec && vt->kind != Ty::Kind::Span)
+                || ix.indices.size() != 1) {
                 return unsupported(e.range, "this index expression");
             }
-            const Operand at = elem_addr(lower_borrow(*ix.base), *ix.indices[0]);
+            const Operand at = elem_addr(
+                vt->kind == Ty::Kind::Span ? lower_as(*ix.base, *vt) : lower_borrow(*ix.base),
+                *ix.indices[0]);
             const Temp t = temp();
             const Ty et = mod_.types[vt->elem];
             emit(mir::LoadPtr{t, at, et});
@@ -2424,6 +2448,16 @@ private:
             }
             if (const auto pt = pointee_of(m)) {
                 return load_ptr(lower_as(*m.base, Ty::ptr()), *pt);
+            }
+            // §18.3 a Span's `count` and `isEmpty`.
+            if (const auto st = sema_ty(*m.base);
+                st && st->kind == Ty::Kind::Span && !m.is_optional_chain
+                && (m.member == "count" || m.member == "isEmpty")) {
+                const Operand n = rt("__vstr_view_len", Ty::integer(64, true),
+                                     {lower_as(*m.base, *st)});
+                return m.member == "count"
+                           ? n
+                           : cmp(mir::CmpOp::Eq, n, Operand::imm_of(0, Ty::integer(64, true)));
             }
             // §18.3 read in its cell (a made Box is a statement temporary).
             if (const auto pt = box_pointee(m)) {
@@ -3345,6 +3379,9 @@ private:
             if (auto r = box_new(c, static_cast<const ast::MemberExpr&>(callee))) {
                 return *r;
             }
+            if (auto r = span_raw(c, static_cast<const ast::MemberExpr&>(callee))) {
+                return *r;
+            }
             if (auto r = method_call(c, static_cast<const ast::MemberExpr&>(callee))) {
                 return *r;
             }
@@ -3445,6 +3482,29 @@ private:
                                Operand::imm_of(1, Ty::boolean())});
         }
         return t->is_owned() ? take(s) : load(s);
+    }
+
+    // §A3 `Span.raw(at: p, count: n)` / `MutSpan.raw(...)`: a view of n
+    // elements from p, as the program asserts (under RawMemory). Nothing
+    // when the call isn't that.
+    std::optional<Operand> span_raw(const ast::CallExpr& c, const ast::MemberExpr& m) {
+        const auto t = sema_ty(c);
+        if (m.member != "raw" || !t || t->kind != Ty::Kind::Span
+            || m.base->kind != ast::NodeKind::IdentExpr) {
+            return std::nullopt;
+        }
+        const auto& name = static_cast<const ast::IdentExpr&>(*m.base).name;
+        if ((name != "Span" && name != "MutSpan") || c.args.size() != 2
+            || c.args[0].label != "at" || c.args[1].label != "count") {
+            return std::nullopt;
+        }
+        const Operand p = lower_as(*c.args[0].value, Ty::ptr());
+        const auto nt = sema_ty(*c.args[1].value);
+        if (!nt || nt->kind != Ty::Kind::Int || nt->bits != 64) {
+            return unsupported(c.args[1].value->range, "a count of this type");
+        }
+        Operand n = lower_as(*c.args[1].value, *nt);
+        return rt("__vstr_view_of", *t, {p, n});
     }
 
     // §18.3 `Box.new(v)`: v is made, then a cell sized for it is allocated

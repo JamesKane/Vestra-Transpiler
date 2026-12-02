@@ -31,7 +31,9 @@ struct Ty {
     // Module::types[elem] (§18). Struct: the fields of Module::structs[elem]
     // in declaration order (§6). Enum: a tag and the payloads of
     // Module::enums[elem] (§6). Box: §18.3 the address of a heap cell
-    // holding a Module::types[elem], owned (null when empty).
+    // holding a Module::types[elem], owned (null when empty). Span: §18.3
+    // a borrowed view `{ data, count }` of Module::types[elem] elements
+    // (`Span[T]` and `MutSpan[T]` alike: sema checks the writes).
     enum class Kind : std::uint8_t {
         Void,
         Bool,
@@ -43,7 +45,8 @@ struct Ty {
         Vec,
         Struct,
         Enum,
-        Box
+        Box,
+        Span
     };
     Kind kind = Kind::Void;
     std::uint8_t bits = 0;
@@ -65,6 +68,7 @@ struct Ty {
     static Ty ptr() { return {Kind::Ptr, 0, false}; }
     static Ty vec(std::uint32_t elem) { return {Kind::Vec, 0, false, elem}; }
     static Ty box(std::uint32_t elem) { return {Kind::Box, 0, false, elem}; }
+    static Ty span(std::uint32_t elem) { return {Kind::Span, 0, false, elem}; }
     static Ty structure(std::uint32_t index, bool owns) {
         return {Kind::Struct, 0, false, index, owns};
     }

@@ -39,6 +39,7 @@ std::string ty_name(Ty t) {
     case Ty::Kind::Float:
         return t.bits == 32 ? "float" : "double";
     case Ty::Kind::Str:
+    case Ty::Kind::Span:
         return "{ ptr, i64 }";
     case Ty::Kind::String:
     case Ty::Kind::Vec:
@@ -406,6 +407,13 @@ const std::vector<RuntimeFn>& runtime_fns() {
          "  store i64 %len1, ptr %lenp\n"
          "  ret ptr %p\n"
          "}\n"},
+        {"__vstr_view_of", {},
+         "define internal { ptr, i64 } @__vstr_view_of(ptr %p, i64 %n) {\n"
+         "entry:\n"
+         "  %a = insertvalue { ptr, i64 } poison, ptr %p, 0\n"
+         "  %b = insertvalue { ptr, i64 } %a, i64 %n, 1\n"
+         "  ret { ptr, i64 } %b\n"
+         "}\n"},
         {"__vstr_view_len", {},
          "define internal i64 @__vstr_view_len({ ptr, i64 } %v) {\n"
          "entry:\n"
@@ -713,6 +721,7 @@ private:
         case Ty::Kind::Float:
             return {t.bits / 8, t.bits / 8};
         case Ty::Kind::Str:
+        case Ty::Kind::Span:
             return {16, 8};
         case Ty::Kind::String:
         case Ty::Kind::Vec:
@@ -1129,8 +1138,7 @@ private:
         os_ << ")\n";
     }
     void print(const mir::Function&, const mir::ElemAddr& i) {
-        os_ << std::format("  %t{}.d = extractvalue {{ ptr, i64, i64 }} {}, 0\n", i.dst,
-                           operand(i.vec));
+        os_ << std::format("  %t{}.d = extractvalue {}, 0\n", i.dst, typed(i.vec));
         os_ << std::format("  %t{} = getelementptr {}, ptr %t{}.d, {}\n", i.dst, ty_name(i.elem),
                            i.dst, typed(i.index));
     }

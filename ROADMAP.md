@@ -129,7 +129,13 @@ hold itself through it) or a Vec element; dropping it drops the pointee
 and frees the cell. A `linear` struct lowers as any struct: sema has
 proved each value consumed, and its module's consumers drop it. A value
 holding a `deinit` type, a Box or a linear struct is never copied: a use
-sema doesn't count as a move is reported (SPEC_GAPS §19.2).
+sema doesn't count as a move is reported (SPEC_GAPS §19.2). `Span[T]` and
+`MutSpan[T]` are a borrowed `{ data, count }` view (one representation;
+sema checks the writes): `Span.raw(at:count:)` / `MutSpan.raw`, `count`,
+`isEmpty`, and a bounds-checked `s[i]` read and written in place. 3.3 is
+done; what Spans still lack waits on other items: `split(at:)` returns a
+tuple, `chunks(of:)` is iterated by a `for` over an iterator, and a
+`[N]T` passed as a Span needs `[N]T`.
 Anything else, and any build with imports or `--no-libc`, is reported as
 not lowered yet. 3.2 is done; a struct across the C ABI and `@repr` (3.1)
 and `derive` are reported. Next in 3.1:
