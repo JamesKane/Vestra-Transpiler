@@ -1,4 +1,4 @@
-// §6, §19.2 a `match` or `if let` binding names part of its scrutinee: moving it moves an owned scrutinee with it, so a later use of the scrutinee is a use after the move, and it can't move when the scrutinee is a `read` or `inout` parameter, a non-`sink` method's `self`, a field, an element or a static, whose place would still hold the value.
+// §6, §19.2 a `match` or `if let` binding names part of its scrutinee: moving it moves an owned scrutinee with it, so a later use of the scrutinee is a use after the move, and so does moving a field of it; it can't move when the scrutinee is a `read` or `inout` parameter, a non-`sink` method's `self`, a field, an element or a static, whose place would still hold the value.
 
 enum Msg {
     case text(String)
@@ -98,6 +98,35 @@ func twice() using Log, Alloc {
     match b {
         case .text(let s): { let n = take(s); let k = take(s) }
         default: { }
+    }
+}
+
+// A field of a binding is part of the scrutinee too.
+struct Named {
+    var name: String
+}
+
+enum Wrap {
+    case named(Named)
+    case none
+}
+
+func fieldFromRead(_ w: Wrap) -> Int64 {
+    match w {
+        case .named(let n): { return take(n.name) }
+        default: { return 0 }
+    }
+}
+
+func fieldUseAfter() using Alloc -> Int64 {
+    let w: Wrap = .named(Named(name: "x"))
+    match w {
+        case .named(let n): { let k = take(n.name) }
+        default: { }
+    }
+    match w {
+        case .named(let n): { return 1 }
+        default: { return 0 }
     }
 }
 

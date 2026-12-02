@@ -242,6 +242,7 @@ private:
     // with many self-referencing payloads branches exponentially).
     mutable std::vector<const ast::Decl*> nc_seen_;
     std::unordered_set<const ast::Expr*> moves_;
+    void note_move(const ast::Expr& e);
     struct SeenGuard {
         std::vector<const ast::Decl*>& seen;
         SeenGuard(std::vector<const ast::Decl*>& s, const ast::Decl* d) : seen(s) { seen.push_back(d); }
@@ -250,7 +251,7 @@ private:
         SeenGuard& operator=(const SeenGuard&) = delete;
     };
     // Moving `sym`, a binding from a scrutinee: true when that is reported.
-    bool consume_bound(const Symbol* sym, diag::SourceRange site);
+    bool consume_bound(const Symbol* sym, diag::SourceRange site, std::string_view what = {});
     // Bindings already reported as leaking, so one leak is one error.
     std::unordered_set<const Symbol*> leak_reported_;
     // §19.6 `sink` parameters of a linear struct declared in another module:

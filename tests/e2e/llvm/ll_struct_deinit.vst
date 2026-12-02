@@ -1,4 +1,4 @@
-// §6 a struct with a `deinit` runs it at scope exit; the backend doesn't run one yet, so it is reported rather than skipped.
+// §5, §6 a value whose type has a `deinit` is never duplicated, so a use sema doesn't count as a move (here an `if` branch's value, which leaves `a` and `b` live) has no lowering: the LLVM backend reports it rather than copying it, which would run the `deinit` twice.
 
 struct Guard {
     var id: Int32
@@ -8,6 +8,8 @@ struct Guard {
 }
 
 func main() -> Int32 {
-    let g = Guard(id: 1)
+    let a = Guard(id: 1)
+    let b = Guard(id: 2)
+    let g = if a.id > 0 { a } else { b }
     return g.id
 }

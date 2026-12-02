@@ -5539,6 +5539,7 @@ struct OwnEnv {
     var bndInfo: Vec[String]    // ... the owned scrutinee to move with it, or the place as written
     var selfSink: Bool          // per method: the receiver is `sink`
     var bndRoot: Vec[String]    // parallel to bndName: the name a change to its source goes through
+    var bndTy: Vec[Nd]          // parallel to bndName: the binding's type
     var lentName: Vec[String]   // per arm / if let: bindings reading their scrutinee in place ...
     var lentRoot: Vec[String]   // ... and the name a change to it goes through
     var staleName: Vec[String]  // bindings whose scrutinee changed while they were lent ...
@@ -7388,6 +7389,7 @@ func ownBindName(_ env: inout OwnEnv, _ n: String, _ t: Nd, _ src: OwnBnd, _ reg
         env.bndKind.push(own(src.kind))
         env.bndInfo.push(own(src.info))
         env.bndRoot.push(own(src.root))
+        env.bndTy.push(copy t)
     }
 }
 
@@ -7471,6 +7473,7 @@ func ownBindLet(_ env: inout OwnEnv, _ ln: String, _ li: Vec[Nd]) using Alloc ->
     env.bndKind.push(own(src.kind))
     env.bndInfo.push(own(src.info))
     env.bndRoot.push(own(src.root))
+    env.bndTy.push(copy t)
     return true
 }
 
@@ -7486,8 +7489,15 @@ func ownPushAll(_ env: inout OwnEnv, _ names: Vec[String]) using Alloc {
 func ownDropAll(_ env: inout OwnEnv, _ names: Vec[String]) using Alloc {
     var i: Int = names.len() - 1
     while i >= 0 {
-        let at = ownFindLast(env, names.get(i) ?? own(""))
+        let n = names.get(i) ?? own("")
+        let at = ownFindLast(env, n)
         if at >= 0 { ownRemoveAt(env, at) }
+        // ... and the fields moved out of it.
+        var mf = ownMovedField(env, n)
+        while !streq(mf, "") {
+            let k = ownFindLast(env, mf)
+            if k < 0 { mf = own("") } else { ownRemoveAt(env, k); mf = ownMovedField(env, n) }
+        }
         i = i - 1
     }
 }
@@ -7498,12 +7508,19 @@ func ownBndTruncate(_ env: inout OwnEnv, _ n: Int) {
         let _ = env.bndKind.pop()
         let _ = env.bndInfo.pop()
         let _ = env.bndRoot.pop()
+        let _ = env.bndTy.pop()
     }
 }
 
 // Moving a binding from a scrutinee (consume_bound): an owned scrutinee goes
 // with it, once; any other source is reported. True when reported.
 func ownConsumeBound(_ env: inout OwnEnv, _ name: String) using Alloc -> Bool {
+    return ownConsumeBoundAs(env, name, name)
+}
+
+// A move of `what` (the binding `name`, or a field of it) out of what the
+// binding was bound from.
+func ownConsumeBoundAs(_ env: inout OwnEnv, _ name: String, _ what: String) using Alloc -> Bool {
     let bi = ownFindIn(env.bndName, name)
     if bi < 0 { return false }
     let kind = env.bndKind.get(bi) ?? own("")
@@ -7518,7 +7535,7 @@ func ownConsumeBound(_ env: inout OwnEnv, _ name: String) using Alloc -> Bool {
         return false
     }
     var m: String = "can't move '"
-    m.append(name)
+    m.append(what)
     m.append("' out of '")
     m.append(info)
     m.append("': ")
@@ -8044,9 +8061,12 @@ func ownFieldPathM(_ env: inout OwnEnv, _ base: Vec[Nd], _ m: String, _ ch: Bool
     if !streq(rn, "") {
         let li = ownFindIn(env.locName, rn)
         let pi = ownFindIn(env.pName, rn)
-        if li < 0 && pi < 0 { return ownNoPath() }
+        let bi = ownFindIn(env.bndName, rn)
+        if li < 0 && pi < 0 && bi < 0 { return ownNoPath() }
         var ty: Vec[Nd] = Vec.new()
-        if li >= 0 { ty.push(env.locTy.get(li) ?? Nd.wildcard) } else { ty.push(env.pTy.get(pi) ?? Nd.wildcard) }
+        if li >= 0 { ty.push(env.locTy.get(li) ?? Nd.wildcard) }
+        else if pi >= 0 { ty.push(env.pTy.get(pi) ?? Nd.wildcard) }
+        else { ty.push(env.bndTy.get(bi) ?? Nd.wildcard) }
         inner = OwnPath(ok: true, root: own(rn), path: "", ty: ty)
     } else {
         inner = ownFieldPath(env, b)
@@ -8161,6 +8181,8 @@ func ownConsumeField(_ env: inout OwnEnv, _ e: Nd) using Alloc {
         env.bad.push(m)
         return
     }
+    // A field of a `match` / `if let` binding is part of its scrutinee.
+    if ownConsumeBoundAs(env, fp.root, full) { return }
     var i: Int = 0
     while i < env.names.len() {
         let n = env.names.get(i) ?? own("")
@@ -15456,7 +15478,7 @@ func main() -> Int32 {
                                       fKeys: Vec.new(), fIds: Vec.new(), fStatic: Vec.new(),
                                       copyCand: Vec.new(), copyStructs: Vec.new(),
                                       payCase: Vec.new(), bndName: Vec.new(), bndKind: Vec.new(),
-                                      bndInfo: Vec.new(), selfSink: false, bndRoot: Vec.new(),
+                                      bndInfo: Vec.new(), selfSink: false, bndRoot: Vec.new(), bndTy: Vec.new(),
                                       lentName: Vec.new(), lentRoot: Vec.new(), staleName: Vec.new(),
                                       staleRoot: Vec.new(), mOwner: Vec.new(), mName: Vec.new(), mInout: Vec.new())
                     ownCheck(&oenv, u)

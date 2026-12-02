@@ -79,7 +79,25 @@ func fromOptLocal() using Alloc -> Int64 {
     return 0
 }
 
+struct Named {
+    var name: String
+}
+
+enum Wrap {
+    case named(Named)
+    case none
+}
+
+// A field of a binding moves out of a value the function owns.
+func fieldFromSink(_ w: sink Wrap) -> Int64 {
+    match w {
+        case .named(let n): { return take(n.name) }
+        default: { return 0 }
+    }
+}
+
 func main() using Log, Alloc -> Int32 {
+    let f = fieldFromSink(.named(Named(name: "f")))
     let a = fromTemp() + fromLocal() + fromSink(.text("s")) + fromRead(.num(2), .some("r")) + fromOptLocal()
     let t: Msg = .text("t")
     println("\(a) \(t.peek()) \(t.into_text())")

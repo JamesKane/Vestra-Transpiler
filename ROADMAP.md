@@ -119,8 +119,14 @@ that passes the error on; methods throw too.
 An enum is a tagged union: the i32 tag, then one region its cases'
 payloads share, sized by the emitter's layout calculator (a checked build
 checks each case fits by LLVM's own numbers before `main`).
+From 3.3: a struct's `deinit` (sema's synthesized `inout` method) runs
+from the drop glue once per value, while a hidden live flag (the struct's
+last field: set by the initializer, cleared by a move or a drop) says the
+value is live; then the fields drop in reverse declaration order. A value
+holding one is never copied: a use sema doesn't count as a move is
+reported (SPEC_GAPS §19.2).
 Anything else, and any build with imports or `--no-libc`, is reported as
-not lowered yet. 3.2 is done; a struct across the C ABI and `@repr` (3.1), `deinit` (3.3)
+not lowered yet. 3.2 is done; a struct across the C ABI and `@repr` (3.1)
 and `derive` are reported. Next in 3.1:
 a struct across the C ABI and `@repr(C)`, a Vec of Vecs, `Char`, `for`
 over an iterator, a float splice (printf can't match std::format's
@@ -134,17 +140,14 @@ double free, a use after free or a leak fails it).
 
 A named owned value (a `String`, a `Vec`, a struct or enum that owns
 memory) that sema finds moved (the ownership checker's consumption facts,
-`Resolution::is_move`) is **moved** when it is a local the function owns
-(a `let` / `var`, a `sink` parameter): its slot is left empty, and an
-empty slot is the drop flag, so a scope that moved it on some paths only
-drops nothing on those. Any other use by value still **copies**: a field
-(`take(u.name)`), a `match` / `if let` binding (it aliases its
-scrutinee's bits, so the scrutinee drops whole), an element, and the
-uses sema doesn't count as moves (`if c { a } else { b }`). That is
-enough for the types the backend has; `Box`, a type with `deinit` and a
-`linear` type (3.3) can't be copied, so they need field and binding
-moves too: zeroing the part in place, which an all-zero enum or struct
-already drops as nothing. An owned value made partway through an expression sits in a
+`Resolution::is_move`) is **moved** when it lies in storage the function
+owns: a `let` / `var`, a `sink` parameter, a field of one, or a `match` /
+`if let` binding's part of its scrutinee. The part is left all zero, and
+all zero is the drop flag (an empty String or Vec, a struct whose live
+flag is clear), so a scope that moved it on some paths only drops nothing
+there. Any other use by value still **copies**: a `read` parameter,
+`self`, an element, and the uses sema doesn't count as moves (`if c { a }
+else { b }`, a `sink` method's receiver). An owned value made partway through an expression sits in a
 statement temporary until its consumer takes it, so a `try` that leaves
 later in the expression drops it (the only way out mid-expression today:
 sema types a branch that returns, breaks or continues as Unit, so such a

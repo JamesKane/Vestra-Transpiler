@@ -1,4 +1,4 @@
-// §19.2 an owned local that sema finds moved (passed to `sink`, returned, bound by `let`, put into a constructor) is moved out, not copied: the LLVM backend leaves its slot empty, so its scope's drop (or an assignment's) frees nothing, on a path that moved it and one that didn't alike. Uses sema doesn't count as moves (an `if` branch's value, a match binding) still copy. Both backends; run_diff.sh's checked build catches a leak or a double free.
+// §19.2 an owned local that sema finds moved (passed to `sink`, returned, bound by `let`, put into a constructor) is moved out, not copied: the LLVM backend leaves its slot empty, so its scope's drop (or an assignment's) frees nothing, on a path that moved it and one that didn't alike. A moved field or `match` binding empties its part in place; a use sema doesn't count as a move (an `if` branch's value) still copies. Both backends; run_diff.sh's checked build catches a leak or a double free.
 
 enum Err {
     case bad
@@ -79,7 +79,7 @@ func main() using Alloc, Log -> Int32 {
     let m2 = m
     println("\(v2.len()) \(v2[0].a)\(v2[0].b)")
     // A binding of an owned local's payload, moved: the local is moved
-    // with it (sema), and the backend copies the binding, dropping m2 whole.
+    // with it (sema), and the backend empties the payload in place.
     match m2 {
         case .two(let l, let r): println("\(take(l)) \(r)")
         case .none: println("none")

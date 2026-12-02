@@ -5860,6 +5860,8 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
             "ll_enum_move|release|2 again"
             "ll_move|debug|moved 6"
             "ll_move|release|moved 6"
+            "ll_deinit|debug|df try"
+            "ll_deinit|release|df try"
             "ll_enum_or|debug|got ed"
             "ll_enum_or|release|got ed"
             "ll_match_scalar|debug|two bc"
@@ -5960,11 +5962,11 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         NAME    e2e_llvm_leak_check_fires
         COMMAND sh -c "rm -rf ${e2e_llvm_dir}/leakcheck && mkdir -p ${e2e_llvm_dir}/leakcheck && $<TARGET_FILE:vestra> build --backend=llvm --llvm-checks ${e2e_llvm_src}/ll_string_own.vst -o ${e2e_llvm_dir}/leakcheck >/dev/null && grep -v 'call void @__vstr_string_drop(ptr %s' ${e2e_llvm_dir}/leakcheck/ll_string_own.ll > ${e2e_llvm_dir}/leakcheck/leaky.ll && ${CMAKE_CXX_COMPILER} -Wno-override-module -fsanitize=address -x ir ${e2e_llvm_dir}/leakcheck/leaky.ll -o ${e2e_llvm_dir}/leakcheck/app && ASAN_OPTIONS=detect_leaks=0 ${e2e_llvm_dir}/leakcheck/app >/dev/null; test $? -eq 99")
 
-    # §19.2 a moved owned local is moved out, not copied: ll_move's one copy
-    # left is the match binding's (a binding aliases its scrutinee).
+    # §19.2 a moved owned value is moved out, not copied: ll_move copies
+    # nothing (a moved match binding empties its part of the scrutinee).
     add_test(
         NAME    e2e_llvm_moves_not_copies
-        COMMAND sh -c "test $($<TARGET_FILE:vestra> build --backend=llvm --emit-only ${e2e_llvm_src}/ll_move.vst | grep -cE 'call .*@(__vstr_string_copy|__vstr[.]copy|__vstr_vec_copy)') -eq 1")
+        COMMAND sh -c "test $($<TARGET_FILE:vestra> build --backend=llvm --emit-only ${e2e_llvm_src}/ll_move.vst | grep -cE 'call .*@(__vstr_string_copy|__vstr[.]copy|__vstr_vec_copy)') -eq 0")
 
     # IR snapshots for the lowering rules the spec pins.
     foreach(prog snap_checked snap_unit_main)
@@ -5985,7 +5987,7 @@ foreach(spec
         "ll_struct_field|a struct field of this type"
         "ll_struct_c_abi|a string, a struct or an enum across the C ABI"
         "ll_struct_repr|the attribute @repr on a struct"
-        "ll_struct_deinit|a .deinit."
+        "ll_struct_deinit|a copy of a value that can.t be copied"
         "ll_vec_elem_iter|changing a Vec while a .for. iterates it"
         "ll_vec_elem_match|changing a value while a .match. arm or .if let. borrows part of it"
         "ll_opt_borrow|changing a value while a .match. arm or .if let. borrows part of it"

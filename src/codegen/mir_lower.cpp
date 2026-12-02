@@ -292,6 +292,37 @@ private:
     // A struct with a field that owns heap memory (directly or through a
     // struct field) is itself owned: dropped and copied field by field.
     std::vector<bool> struct_owns_;
+    // §6 a struct with a `deinit`: its declaration, and the function its
+    // drop glue calls (once, while the value is live). Such a value carries
+    // a hidden last field, its live flag: set by the initializer, cleared
+    // by a move or a drop, so an all-zero value is an empty one, as for
+    // every other owned type.
+    static constexpr std::uint32_t kNoFn = ~std::uint32_t{0};
+    std::vector<const ast::StructDecl*> struct_deinit_;
+    std::vector<std::uint32_t> deinit_fn_;
+    bool has_deinit(Ty t) const {
+        return t.kind == Ty::Kind::Struct && t.elem < struct_deinit_.size()
+               && struct_deinit_[t.elem] != nullptr;
+    }
+    // §5 a value that can't be duplicated (a `deinit` would run twice): a
+    // struct with a `deinit`, or anything holding one. The backend never
+    // copies one; a use sema doesn't count as a move is reported.
+    std::vector<bool> struct_nocopy_;
+    std::vector<bool> enum_nocopy_;
+    bool no_copy(Ty t) const {
+        if (t.kind == Ty::Kind::Vec) {
+            return t.elem < mod_.types.size() && no_copy(mod_.types[t.elem]);
+        }
+        return (t.kind == Ty::Kind::Struct && t.elem < struct_nocopy_.size()
+                && struct_nocopy_[t.elem])
+               || (t.kind == Ty::Kind::Enum && t.elem < enum_nocopy_.size()
+                   && enum_nocopy_[t.elem]);
+    }
+    // The statement being lowered, for a report with no closer place.
+    diag::SourceRange stmt_range_;
+    // §6 where each `match` / `if let` binding's part lies in its
+    // scrutinee, so a move of the binding empties the part in place.
+    std::unordered_map<const sema::Symbol*, Operand> bound_at_;
     Ty struct_ty(std::uint32_t i) const {
         return Ty::structure(i, i < struct_owns_.size() && struct_owns_[i]);
     }
@@ -449,6 +480,8 @@ private:
         }
         struct_bad_.assign(mod_.structs.size(), false);
         enum_bad_.assign(mod_.enums.size(), false);
+        struct_deinit_.assign(mod_.structs.size(), nullptr);
+        deinit_fn_.assign(mod_.structs.size(), kNoFn);
         for (const auto& d : unit_.decls) {
             if (res_.is_gated_out(d.get())) {
                 continue;
@@ -471,10 +504,13 @@ private:
                    || (t.kind == Ty::Kind::Struct && struct_owns_[t.elem])
                    || (t.kind == Ty::Kind::Enum && enum_owns_[t.elem]);
         };
+        struct_nocopy_.assign(mod_.structs.size(), false);
+        enum_nocopy_.assign(mod_.enums.size(), false);
         for (bool changed = true; changed;) {
             changed = false;
             for (std::size_t i = 0; i < mod_.structs.size(); ++i) {
-                const bool owns = std::ranges::any_of(mod_.structs[i].fields, owned_part);
+                const bool owns = struct_deinit_[i] != nullptr
+                                  || std::ranges::any_of(mod_.structs[i].fields, owned_part);
                 changed = changed || owns != struct_owns_[i];
                 struct_owns_[i] = owns;
             }
@@ -484,6 +520,22 @@ private:
                 });
                 changed = changed || owns != enum_owns_[i];
                 enum_owns_[i] = owns;
+            }
+        }
+        for (bool changed = true; changed;) {
+            changed = false;
+            auto part = [&](Ty t) { return no_copy(t); };
+            for (std::size_t i = 0; i < mod_.structs.size(); ++i) {
+                const bool nc = struct_deinit_[i] != nullptr
+                                || std::ranges::any_of(mod_.structs[i].fields, part);
+                changed = changed || nc != struct_nocopy_[i];
+                struct_nocopy_[i] = nc;
+            }
+            for (std::size_t i = 0; i < mod_.enums.size(); ++i) {
+                const bool nc = std::ranges::any_of(
+                    mod_.enums[i].cases, [&](const auto& c) { return std::ranges::any_of(c, part); });
+                changed = changed || nc != enum_nocopy_[i];
+                enum_nocopy_[i] = nc;
             }
         }
         // A part laid out before its type's ownership was known.
@@ -515,6 +567,16 @@ private:
             case ast::NodeKind::Struct: {
                 const auto& sd = static_cast<const ast::StructDecl&>(*d);
                 declare_methods(sd.methods, prefix + sd.name + ".");
+                // Sema made the `deinit` an `inout` method (is_deinit).
+                const auto si = struct_index_.at(&sd);
+                for (const auto& m : sd.methods) {
+                    const auto& f = static_cast<const ast::FuncDecl&>(*m);
+                    if (f.is_deinit) {
+                        if (const auto it = func_index_.find(&f); it != func_index_.end()) {
+                            deinit_fn_[si] = it->second;
+                        }
+                    }
+                }
                 break;
             }
             case ast::NodeKind::Enum: {
@@ -684,10 +746,6 @@ private:
             unsupported(sd.range, "a linear struct");
             return false;
         }
-        if (sd.deinit_body != nullptr) {
-            unsupported(sd.deinit_body->range, "a `deinit`");
-            return false;
-        }
         auto& fields = mod_.structs[struct_index_.at(&sd)].fields;
         for (const auto& f : sd.fields) {
             if (!f.attributes.empty()) {
@@ -704,6 +762,10 @@ private:
                 return false;
             }
             fields.push_back(*t);
+        }
+        if (sd.deinit_body != nullptr) {
+            fields.push_back(Ty::boolean());  // the live flag
+            struct_deinit_[struct_index_.at(&sd)] = &sd;
         }
         return true;
     }
@@ -1004,6 +1066,10 @@ private:
     // A fresh owned copy of the (borrowed) owned value `v`. A struct or
     // enum copies through its glue function, which reads it in place.
     Operand copy_of(Operand v) {
+        if (no_copy(v.ty)) {
+            // A use sema doesn't count as a move (SPEC_GAPS §19.2).
+            return unsupported(stmt_range_, "a copy of a value that can't be copied");
+        }
         if (v.ty.kind == Ty::Kind::Struct || v.ty.kind == Ty::Kind::Enum) {
             const Slot s = new_slot(v.ty);
             store(s, v);
@@ -1121,7 +1187,23 @@ private:
             } else {
                 if (t.kind == Ty::Kind::Struct) {
                     const auto& fields = mod_.structs[t.elem].fields;
-                    for (std::uint32_t i = 0; i < fields.size(); ++i) {
+                    // §19 a live value's `deinit` runs first, then its
+                    // fields drop in reverse declaration order.
+                    if (has_deinit(t)) {
+                        const auto live = static_cast<std::uint32_t>(fields.size() - 1);
+                        const Operand flag = field_addr(at, {t.elem, live});
+                        const BlockId run = new_block();
+                        const BlockId parts = new_block();
+                        terminate(mir::CondBr{load_ptr(flag, Ty::boolean()), run, parts});
+                        switch_to(run);
+                        if (deinit_fn_[t.elem] != kNoFn) {
+                            emit(mir::Call{std::nullopt, deinit_fn_[t.elem], {at}});
+                        }
+                        emit(mir::StorePtr{flag, Operand::imm_of(0, Ty::boolean())});
+                        terminate(mir::Br{parts});
+                        switch_to(parts);
+                    }
+                    for (auto i = static_cast<std::uint32_t>(fields.size()); i-- > 0;) {
                         if (fields[i].is_owned()) {
                             drop_at(field_addr(at, {t.elem, i}), fields[i]);
                         }
@@ -1335,6 +1417,33 @@ private:
         return sym != nullptr && locals_.contains(sym);
     }
 
+    // Where a place this function owns lies, for a move out of it: a local
+    // an open scope drops, a binding's part of its scrutinee, or a field of
+    // one of those. Nothing for anything else.
+    std::optional<Operand> move_addr(const ast::Expr& e) {
+        const auto& x = strip_parens(e);
+        if (x.kind == ast::NodeKind::IdentExpr) {
+            if (const auto s = owned_slot(x)) {
+                return Operand::addr_of(*s);
+            }
+            const auto* sym = res_.symbol_of(&x);
+            if (const auto it = bound_at_.find(sym); sym != nullptr && it != bound_at_.end()) {
+                return it->second;
+            }
+            return std::nullopt;
+        }
+        if (x.kind == ast::NodeKind::MemberExpr) {
+            const auto& m = static_cast<const ast::MemberExpr&>(x);
+            const auto f = field_of(m);
+            if (!f) {
+                return std::nullopt;
+            }
+            const auto base = move_addr(*m.base);
+            return base ? std::optional<Operand>{field_addr(*base, *f)} : std::nullopt;
+        }
+        return std::nullopt;
+    }
+
     // The slot of a named local that an open scope drops (a `let` / `var`,
     // a `sink` parameter), or nothing.
     std::optional<Slot> owned_slot(const ast::Expr& e) {
@@ -1457,9 +1566,20 @@ private:
         if (auto p = place_addr(e)) {
             return *p;
         }
-        // An owned value is borrowed: a made one is a statement temporary
-        // (dropped when the statement ends); this slot only gives it an
-        // address and never drops it.
+        // A made owned value is a statement temporary (dropped when the
+        // statement ends), addressed where it lies: a binding moved out of
+        // it empties its part there, so that drop skips the part.
+        if (t.is_owned() && !is_place(e)) {
+            const Operand v = lower_as(e, t);
+            const Slot s = new_slot(t);
+            store(s, v);
+            if (v.ty.is_owned()) {
+                temp_frames_.back().push_back(s);
+            }
+            return Operand::addr_of(s);
+        }
+        // An owned place is borrowed: this slot only gives it an address
+        // and never drops it.
         const Operand v = t.is_owned() ? lower_borrow(e) : lower_as(e, t);
         const Slot s = new_slot(t);
         store(s, v);
@@ -1556,6 +1676,8 @@ private:
     }
 
     void lower_stmt(const ast::Stmt& s) {
+        const auto outer_range = stmt_range_;
+        stmt_range_ = s.range;
         temp_frames_.emplace_back();
         lower_stmt_inner(s);
         auto temps = std::move(temp_frames_.back());
@@ -1565,6 +1687,7 @@ private:
                 drop_slot(*it);
             }
         }
+        stmt_range_ = outer_range;
     }
 
     void lower_stmt_inner(const ast::Stmt& s) {
@@ -2084,15 +2207,20 @@ private:
                 }
                 return rt("__vstr_string_from_view", Ty::string(), {view});
             }
-            // §19.2 a local this function owns, where sema found it moved,
-            // is moved out: its slot is left empty, so whatever drops it
-            // later (its scope's end, an assignment) drops nothing. Any
-            // other named value used by value is copied: a read parameter,
-            // `self`, a field, an element, and a binding, which aliases its
-            // scrutinee's bits.
+            // §19.2 a place sema found moved, in storage this function
+            // owns (a local, a `sink` parameter, a field of one, a `match`
+            // / `if let` binding's part of its scrutinee), is moved out:
+            // the part is left empty (all zero), so whatever drops it later
+            // (its scope's end, an assignment, its owner's drop) drops
+            // nothing there. Any other named value used by value is copied:
+            // a read parameter, `self`, an element.
             if (is_place(e)) {
-                if (const auto s = owned_slot(e); s && res_.is_move(&strip_parens(e))) {
-                    return take(*s);
+                if (res_.is_move(&strip_parens(e))) {
+                    if (const auto at = move_addr(e)) {
+                        const Operand v = load_ptr(*at, want);
+                        emit(mir::StorePtr{*at, Operand::imm_of(0, want)});
+                        return v;
+                    }
                 }
                 return copy_of(lower_borrow(e));
             }
@@ -3232,6 +3360,13 @@ private:
             const Operand v = lower_as(*a.value, mod_.structs[t->elem].fields[i]);
             emit(mir::StorePtr{field_addr(Operand::addr_of(s), {t->elem, i}), v});
         }
+        // Live only once every field is in: an argument that leaves before
+        // drops the fields stored so far, with no `deinit`.
+        if (has_deinit(*t)) {
+            const auto live = static_cast<std::uint32_t>(mod_.structs[t->elem].fields.size() - 1);
+            emit(mir::StorePtr{field_addr(Operand::addr_of(s), {t->elem, live}),
+                               Operand::imm_of(1, Ty::boolean())});
+        }
         return t->is_owned() ? take(s) : load(s);
     }
 
@@ -3771,6 +3906,7 @@ private:
             const Slot s = new_slot(t);
             store(s, load_ptr(at, t));
             locals_[sym] = s;
+            bound_at_[sym] = at;
             return true;
         }
         case ast::NodeKind::LiteralPat: {
@@ -4080,8 +4216,10 @@ private:
         if (let) {
             switch_to(then_b);
             const Slot x = new_slot(*inner);
-            store(x, load_ptr(payload_addr(*opt_at, *ot, 1, 0), *inner));
+            const Operand part = payload_addr(*opt_at, *ot, 1, 0);
+            store(x, load_ptr(part, *inner));
             locals_[let_sym] = x;  // borrowed: not in any scope's drops
+            bound_at_[let_sym] = part;
             if (root) {
                 matching_.push_back(*root);
             }

@@ -1,0 +1,126 @@
+// §6, §19 a struct's `deinit` runs once per value, when the value is destroyed: at its scope's exit in reverse declaration order, then its fields in reverse declaration order; not for a value moved out (a local, a field, a match binding's part), and not for one whose construction a `try` abandoned. Each `deinit` prints its id through putchar, so the order shows: prints "21 scope", "3 sink", "4 assign", "76 nested", "98 vec", "a enum", " field 11", "bc binding 13", "df try" (the `try` that leaves runs no deinit; the one that doesn't, f), then "5" at exit. Both backends; run_diff.sh's checked build catches a leak or a double free.
+
+@extern("C")
+func putchar(_ c: Int32) -> Int32
+
+// A deinit has no capabilities; this helper opens the one it needs.
+func mark(_ id: Int32) {
+    with Extern {
+        let r = putchar(if id < 10 { 48 + id } else { 87 + id })
+    }
+}
+
+enum Err {
+    case bad
+}
+
+struct Res {
+    var id: Int32
+    var name: String
+    deinit {
+        mark(self.id)
+    }
+}
+
+// Its own deinit, then its fields in reverse: `inner` before nothing else.
+struct Outer {
+    var inner: Res
+    var id: Int32
+    deinit {
+        mark(self.id)
+    }
+}
+
+// No deinit of its own: a field of a deinit type moves out of it.
+struct Pair {
+    var a: Res
+    var b: Res
+}
+
+enum Slot {
+    case full(Res)
+    case empty
+}
+
+func make(_ i: Int32) using Alloc -> Res { return Res(id: i, name: "r\(i)") }
+
+func consume(_ r: sink Res) -> Int32 { return r.id }
+
+func fail(_ n: Int32) using Alloc throws(Err) -> String {
+    if n < 0 {
+        throw .bad
+    }
+    return "ok"
+}
+
+func scope() using Alloc {
+    let a = make(1)
+    let b = a
+    let c = make(2)
+}
+
+func abandoned(_ n: Int32) using Alloc throws(Err) -> Int32 {
+    let r = Res(id: 15, name: try fail(n))
+    return r.id
+}
+
+func nested() using Alloc {
+    let o = Outer(inner: make(6), id: 7)
+}
+
+// One element each: C++'s std::vector destroys its elements in an order
+// the library picks (libc++ last first, libstdc++ first first).
+func vec() using Alloc {
+    var xs: Vec[Res] = Vec.new()
+    xs.push(make(8))
+    var ys: Vec[Res] = Vec.new()
+    ys.push(make(9))
+}
+
+func payload() using Alloc {
+    let s = Slot.full(make(10))
+    let t = Slot.empty
+}
+
+// Moved into locals, not to `sink`: the C++ backend passes a `sink`
+// argument as T&&, so a place's deinit runs where the place dies rather
+// than in the callee (SPEC_GAPS §6).
+func field() using Alloc, Log {
+    let p = Pair(a: make(11), b: make(12))
+    let kept = p.b
+    let got = p.a
+    println(" field \(got.id)")
+}
+
+func binding() using Alloc, Log {
+    let s = Slot.full(make(13))
+    match s {
+        case .full(let r): {
+            let got = r
+            println(" binding \(got.id)")
+        }
+        case .empty: println("none")
+    }
+}
+
+func main() using Log, Alloc -> Int32 {
+    scope()
+    println(" scope")
+    let n = consume(make(3))
+    println(" sink")
+    var v = make(4)
+    v = make(5)
+    println(" assign")
+    nested()
+    println(" nested")
+    vec()
+    println(" vec")
+    payload()
+    println(" enum")
+    field()
+    binding()
+    let gone = try? abandoned(-1)
+    let made = try? abandoned(0)
+    println(" try")
+    return 0
+}

@@ -677,6 +677,10 @@ void OwnershipChecker::consume_place(const ast::Expr& e, diag::SourceRange site)
     }
     it->second.state = State::Consumed;
     it->second.consume_site = site;
+    note_move(e);
+}
+
+void OwnershipChecker::note_move(const ast::Expr& e) {
     const ast::Expr* moved = &e;
     while (moved->kind == ast::NodeKind::ParenExpr) {
         moved = static_cast<const ast::ParenExpr&>(*moved).inner.get();
@@ -846,6 +850,10 @@ bool OwnershipChecker::consume_field(const ast::Expr& e, diag::SourceRange site)
             }
         }
     }
+    // A field of a `match` / `if let` binding is part of its scrutinee.
+    if (consume_bound(root, site, std::format("{}.{}", root->name, *path))) {
+        return true;
+    }
     auto& info = bindings_[root];
     for (const auto& [moved, at] : info.moved_fields) {
         if (*path == moved || path->starts_with(moved + ".")) {
@@ -858,6 +866,7 @@ bool OwnershipChecker::consume_field(const ast::Expr& e, diag::SourceRange site)
         }
     }
     info.moved_fields[*path] = site;
+    note_move(e);
     return true;
 }
 
@@ -1405,7 +1414,9 @@ void OwnershipChecker::note_bindings(const ast::Pattern* p,
     }
 }
 
-bool OwnershipChecker::consume_bound(const Symbol* sym, diag::SourceRange site) {
+bool OwnershipChecker::consume_bound(const Symbol* sym,
+                                     diag::SourceRange site,
+                                     std::string_view what) {
     using K = BoundFrom::Kind;
     auto it = bound_from_.find(sym);
     if (it == bound_from_.end()) {
@@ -1438,7 +1449,8 @@ bool OwnershipChecker::consume_bound(const Symbol* sym, diag::SourceRange site) 
         break;
     }
     reporter_->report(diag::Diagnostic::error(std::format("can't move '{}' out of '{}': {}",
-                                                          sym->name,
+                                                          what.empty() ? sym->name
+                                                                       : std::string{what},
                                                           src.place,
                                                           why))
                           .at(site));
