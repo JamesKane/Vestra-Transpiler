@@ -14,7 +14,39 @@ enum Msg {
     case none
 }
 
+struct Wrap {
+    var m: Msg
+}
+
 func take(_ s: sink String) -> Int64 { return s.len() }
+
+func mkw() using Alloc -> Wrap { return Wrap(m: .two("ab", "c")) }
+
+func mkv() using Alloc -> Vec[Msg] {
+    var v: Vec[Msg] = Vec.new()
+    v.push(.two("abc", "d"))
+    return v
+}
+
+// A binding of a part of a made value (a field, an element, a Box's
+// pointee) moves out of the temporary that owns the value, which then
+// drops the rest of it.
+func parts() using Alloc -> Int64 {
+    var n: Int64 = 0
+    match mkw().m {
+        case .two(let l, let r): { n = n + take(l) }
+        case .none: { }
+    }
+    match mkv()[0] {
+        case .two(let l, let r): { n = n + take(l) }
+        case .none: { }
+    }
+    match Box.new(Msg.two("abcd", "e")).value {
+        case .two(let l, let r): { n = n + take(l) }
+        case .none: { }
+    }
+    return n
+}
 
 func pass(_ s: sink String) -> String { return s }
 
@@ -84,6 +116,7 @@ func main() using Alloc, Log -> Int32 {
         case .two(let l, let r): println("\(take(l)) \(r)")
         case .none: println("none")
     }
+    println("parts \(parts())")
     // A move inside an interpolation's splice.
     let z: String = "splice"
     println("moved \(take(z))")

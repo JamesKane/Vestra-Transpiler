@@ -133,7 +133,10 @@ sema doesn't count as a move is reported (SPEC_GAPS §19.2). `Span[T]` and
 `MutSpan[T]` are a borrowed `{ data, count }` view (one representation;
 sema checks the writes): `Span.raw(at:count:)` / `MutSpan.raw`, `count`,
 `isEmpty`, and a bounds-checked `s[i]` read and written in place. 3.3 is
-done; what Spans still lack waits on other items: `split(at:)` returns a
+done. Its loose ends sit in other items: a `sink` method on a value that
+can't be copied (`h.close()` on a linear handle) is reported, because
+sema doesn't count its receiver as moved (SPEC_GAPS §19.2, a sema
+slice); and what Spans lack: `split(at:)` returns a
 tuple, `chunks(of:)` is iterated by a `for` over an iterator, and a
 `[N]T` passed as a Span needs `[N]T`.
 Anything else, and any build with imports or `--no-libc`, is reported as

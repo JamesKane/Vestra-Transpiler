@@ -1655,6 +1655,14 @@ private:
         if (auto p = place_addr(e)) {
             return *p;
         }
+        // A part of a made value (`mk().m`, `mk()[0]`, `Box.new(x).value`)
+        // is addressed inside the temporary that owns it, for the same
+        // reason as the value itself, below.
+        if (t.is_owned()) {
+            if (const auto p = part_addr(e)) {
+                return *p;
+            }
+        }
         // A made owned value is a statement temporary (dropped when the
         // statement ends), addressed where it lies: a binding moved out of
         // it empties its part there, so that drop skips the part.
@@ -1673,6 +1681,37 @@ private:
         const Slot s = new_slot(t);
         store(s, v);
         return Operand::addr_of(s);
+    }
+
+    // Where a field, a Box's pointee or an element of a value lies, the
+    // value itself addressed by addr_of_value (so in the temporary that
+    // owns a made one). Nothing for any other expression.
+    std::optional<Operand> part_addr(const ast::Expr& e) {
+        const auto& x = strip_parens(e);
+        if (x.kind == ast::NodeKind::MemberExpr) {
+            const auto& m = static_cast<const ast::MemberExpr&>(x);
+            const auto bt = sema_ty(*m.base);
+            if (!bt) {
+                return std::nullopt;
+            }
+            if (const auto f = field_of(m)) {
+                return field_addr(addr_of_value(*m.base, *bt), *f);
+            }
+            if (box_pointee(m)) {
+                return load_ptr(addr_of_value(*m.base, *bt), *bt);
+            }
+            return std::nullopt;
+        }
+        if (x.kind == ast::NodeKind::IndexExpr) {
+            const auto& ix = static_cast<const ast::IndexExpr&>(x);
+            const auto vt = sema_ty(*ix.base);
+            if (!vt || (vt->kind != Ty::Kind::Vec && vt->kind != Ty::Kind::Span)
+                || ix.indices.size() != 1) {
+                return std::nullopt;
+            }
+            return elem_addr(load_ptr(addr_of_value(*ix.base, *vt), *vt), *ix.indices[0]);
+        }
+        return std::nullopt;
     }
 
     Operand load_ptr(Operand at, Ty t) {
