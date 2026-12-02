@@ -5983,6 +5983,29 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         NAME    e2e_llvm_moves_not_copies
         COMMAND sh -c "test $($<TARGET_FILE:vestra> build --backend=llvm --emit-only ${e2e_llvm_src}/ll_move.vst | grep -cE 'call .*@(__vstr_string_copy|__vstr[.]copy|__vstr_vec_copy)') -eq 0")
 
+    # §15.5 the freestanding profile: each program built with
+    # `--backend=llvm --no-libc`, its IR assembled for the target (every
+    # function, so all inline asm), and its object needing no symbol the C++
+    # backend's freestanding object doesn't. Grows as 3.4 lands.
+    foreach(fsprog "examples/hello" "examples/raw_mint" "examples/result" "examples/docatch"
+                   "examples/match" "examples/optional" "examples/chunks_demo"
+                   "tests/e2e/freestanding/fs_wrap" "tests/e2e/freestanding/fs_div"
+                   "tests/e2e/freestanding/fs_index" "tests/e2e/freestanding/fs_coalesce"
+                   "tests/e2e/freestanding/fs_enumfrom")
+        get_filename_component(fsstem ${fsprog} NAME)
+        add_test(
+            NAME    e2e_llvm_fs_${fsstem}
+            COMMAND sh ${e2e_llvm_src}/fs_build.sh $<TARGET_FILE:vestra> ${CMAKE_CXX_COMPILER}
+                    ${CMAKE_SOURCE_DIR}/${fsprog}.vst ${e2e_llvm_dir}/fs_${fsstem}
+                    aarch64-none-elf -c)
+    endforeach()
+    # --llvm-checks (ASan, the leak count) needs libc.
+    add_test(
+        NAME    e2e_llvm_fs_checks_refused
+        COMMAND sh -c "$<TARGET_FILE:vestra> build --backend=llvm --no-libc --llvm-checks ${CMAKE_SOURCE_DIR}/examples/hello.vst -o ${e2e_llvm_dir}/fs_refused 2>&1; true")
+    set_tests_properties(e2e_llvm_fs_checks_refused PROPERTIES
+        PASS_REGULAR_EXPRESSION "--llvm-checks needs libc")
+
     # IR snapshots for the lowering rules the spec pins.
     foreach(prog snap_checked snap_unit_main)
         add_test(

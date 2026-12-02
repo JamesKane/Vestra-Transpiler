@@ -29,6 +29,14 @@ struct LlvmOptions {
     // A test build (`--llvm-checks`): ASan on every function, and a leak
     // check of the runtime's heap allocations at exit.
     bool checked = false;
+    // §15.5 `--no-libc`: the freestanding profile. Nothing from libc: a
+    // panic calls the `@panic_handler` (if the unit has one) and parks the
+    // CPU, and `abort()` parks it.
+    bool no_libc = false;
+    // `--target=ARCH` (aarch64, x86_64, riscv64), or empty for the host:
+    // the module's target triple when freestanding, and the instruction
+    // that parks the CPU.
+    std::string target;
 };
 
 // Lowers one checked unit. Returns nothing (with errors on `rep`) when the

@@ -758,12 +758,15 @@ int run_build(const BuildOptions& opts, std::ostream& out, std::ostream& err) {
                 err << "vestra: --backend=llvm needs sema; drop --skip-check\n";
                 return 2;
             }
-            if (opts.no_libc) {
-                err << "vestra: --backend=llvm doesn't build freestanding yet\n";
+            if (opts.no_libc && opts.llvm_checks) {
+                err << "vestra: --llvm-checks needs libc (ASan and the leak count); drop "
+                       "--no-libc\n";
                 return 2;
             }
-            auto mod = codegen::lower_to_mir(unit, resolver.resolution(), rep,
-                                             codegen::LlvmOptions{opts.profile == "release", opts.llvm_checks});
+            auto mod = codegen::lower_to_mir(
+                unit, resolver.resolution(), rep,
+                codegen::LlvmOptions{opts.profile == "release", opts.llvm_checks, opts.no_libc,
+                                     opts.target});
             if (!mod) {
                 rep.render_to(err);
                 return 1;

@@ -339,6 +339,15 @@ struct Module {
     // A test build: every function is ASan-instrumented, and the runtime
     // counts live heap allocations and reports a leak at exit.
     bool checked = false;
+    // §15.5 the freestanding profile (no libc), its target triple (empty:
+    // the compiler's default), and the architecture whose instruction
+    // parks the CPU after a panic.
+    bool freestanding = false;
+    std::string triple;
+    std::string arch;
+    // §15.5 the `@panic_handler` function (Module::functions), called
+    // with the message before the default panic path.
+    std::optional<std::uint32_t> panic_handler;
 };
 
 }  // namespace vestra::mir

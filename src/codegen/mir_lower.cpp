@@ -260,6 +260,19 @@ public:
             unsupported(unit_.imports.front()->range, "an import");
         }
         mod_.checked = opts_.checked;
+        mod_.freestanding = opts_.no_libc;
+        // §15.5 the architecture a panic parks: the target's, or the host's.
+        const std::string arch = opts_.target == "host" ? std::string{} : opts_.target;
+#if defined(__aarch64__)
+        mod_.arch = arch.empty() ? "aarch64" : arch;
+#elif defined(__x86_64__)
+        mod_.arch = arch.empty() ? "x86_64" : arch;
+#else
+        mod_.arch = arch;
+#endif
+        if (opts_.no_libc && !arch.empty()) {
+            mod_.triple = arch + "-none-elf";
+        }
         declare_functions();
         for (const auto& [decl, index] : bodies_) {
             define(*decl, index);
@@ -855,7 +868,8 @@ private:
         // An attribute the backend doesn't apply would otherwise vanish
         // (`@section`, `@weak`, `@naked`, ...). `@when` was applied by sema.
         for (const auto& a : f.attributes) {
-            if (a.name != "extern" && a.name != "symbol" && a.name != "when") {
+            if (a.name != "extern" && a.name != "symbol" && a.name != "when"
+                && a.name != "panic_handler") {
                 unsupported(a.range, std::format("the attribute @{}", a.name));
                 return;
             }
@@ -899,6 +913,19 @@ private:
         func_index_[&f] = index;
         if (method) {
             methods_.insert(&f);
+        }
+        // §15.5 the unit's `@panic_handler(message, file, line) -> Never`:
+        // every panic calls it first.
+        if (find_attr(f, "panic_handler") != nullptr) {
+            const bool shape = !method && fn.params.size() == 3
+                               && fn.params[0].kind == Ty::Kind::Str
+                               && fn.params[1].kind == Ty::Kind::Str
+                               && fn.params[2] == Ty::integer(64, true) && fn.result.is_void();
+            if (!shape) {
+                unsupported(f.range, "a @panic_handler of this shape");
+                return;
+            }
+            mod_.panic_handler = index;
         }
         if (!fn.is_decl) {
             bodies_.emplace_back(&f, index);
@@ -3401,6 +3428,14 @@ private:
                 return unsupported(c.range, "this `args()`");
             }
             return rt("__vstr_args", *t, {});
+        }
+        // §9 `abort()`: the process ends (hosted), or the CPU parks
+        // (freestanding); it never returns.
+        if (builtin && name == "abort" && c.args.empty()) {
+            ensure_open();
+            rt("__vstr_abort", Ty::void_(), {});
+            terminate(mir::Unreachable{});
+            return Operand::imm_of(0, Ty::void_());
         }
         if (builtin && name == "panic" && c.args.size() == 1 && c.args[0].label.empty()) {
             // §9 `panic(msg)` ends the path: what follows lowers into a

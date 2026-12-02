@@ -160,8 +160,16 @@ folded `const`, nesting, and a bounds-checked `a[i]` read and written;
 owned elements drop last first and copy one by one, and such an array
 moves whole. A Vec's elements may be Vecs (each inner one dropped and
 copied through the element glue).
-Anything else, and any build with imports or `--no-libc`, is reported as
-not lowered yet. 3.2 is done; a struct across the C ABI and `@repr` (3.1)
+From 3.4: `--no-libc` builds the freestanding profile (with `--target`,
+the module's triple is ARCH-none-elf): nothing from libc, so a panic
+calls the unit's `@panic_handler` (hosted too, before the default path)
+and then parks the CPU (`wfe` / `hlt` / `wfi`), `abort()` parks it, and
+string equality compares in the module rather than through memcmp.
+`tests/e2e/llvm/fs_build.sh` assembles such a build for the target and
+fails if its object needs a symbol the C++ backend's freestanding object
+doesn't.
+Anything else, and any build with imports, is reported as not lowered
+yet. 3.2 is done; a struct across the C ABI and `@repr` (3.1)
 and `derive` are reported. Next in 3.1:
 a struct across the C ABI and `@repr(C)` (and the other layout
 attributes), `inout` parameters, imports, `derive`, tuples, `Char`,
