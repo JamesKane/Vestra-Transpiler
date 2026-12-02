@@ -122,27 +122,28 @@ checks each case fits by LLVM's own numbers before `main`).
 Anything else, and any build with imports or `--no-libc`, is reported as
 not lowered yet. 3.2 is done; a struct across the C ABI and `@repr` (3.1), `deinit` (3.3)
 and `derive` are reported. Next in 3.1:
-a Vec of Vecs, `for` over an iterator, a
-float splice (printf can't match std::format's shortest form), 128-bit constants past the Int64 range, `for` over a `Vec` or an
-iterator, and the hosted runtime's entry (`args()`) and `@panic_handler`.
+a struct across the C ABI and `@repr(C)`, a Vec of Vecs, `Char`, `for`
+over an iterator, a float splice (printf can't match std::format's
+shortest form), 128-bit constants past the Int64 range, and
+`@panic_handler`.
 `print` goes through `printf("%.*s")`, so a NUL inside a string ends its
 output there; the C++ backend prints the whole view. Tests:
 `tests/e2e/llvm/` (`run_diff.sh` is the behavioural differential; its
 third, `--llvm-checks` build runs under ASan with a leak count, so a
 double free, a use after free or a leak fails it).
 
-A named `String` used by value is **copied** in the LLVM backend, as the C++
+A named owned value (a `String`, a `Vec`, a struct or enum that owns
+memory) used by value is **copied** in the LLVM backend, as the C++
 backend's `std::string` is. That is a stand-in: sema already treats such a
 use as a move, so a moved-from value is never read again and the copy is
 only wasted work. It can't carry over to `Box`, a type with `deinit`, or a
 `linear` type, which can't be copied; those need moves driven by sema's
 consumption facts, with a drop flag where a value is moved on some paths
-only. One leak remains: an owned value made inside an expression and held
-only as an SSA value (an argument already evaluated) isn't dropped when a
-later part of the same expression leaves by `return`, `break` or
-`continue` (`take(mk(), if c { return 0 } else { 1 })`). That is a leak,
-not a use after free; the fix is to put such values in statement
-temporaries as soon as they are made.
+only. An owned value made partway through an expression sits in a
+statement temporary until its consumer takes it, so a `try` that leaves
+later in the expression drops it (the only way out mid-expression today:
+sema types a branch that returns, breaks or continues as Unit, so such a
+branch can't stand where a value is wanted).
 
 ### Testing once byte-identity no longer applies
 
