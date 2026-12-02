@@ -5870,6 +5870,8 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
             "ll_vec_vec|debug|ab c"
             "ll_atomic|debug|handled"
             "ll_machine|debug|filled 7 7 2 3"
+            "ll_sysreg|debug|5 7 9 0"
+            "ll_sysreg|release|5 7 9 0"
             "ll_machine|release|filled 7 7 2 3"
             "ll_atomic|release|handled"
             "ll_vec_vec|release|ab c"
@@ -5997,7 +5999,9 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
                    "tests/e2e/freestanding/fs_index" "tests/e2e/freestanding/fs_coalesce"
                    "tests/e2e/freestanding/fs_enumfrom" "examples/panic_handler"
                    "examples/addr_of" "tests/e2e/llvm/fs_atomic" "examples/sync_intrinsics"
-                   "examples/cache_tlb" "examples/mem_intrinsics" "tests/e2e/llvm/fs_events")
+                   "examples/cache_tlb" "examples/mem_intrinsics" "tests/e2e/llvm/fs_events"
+                   "examples/sysreg" "examples/no_auto_barrier" "examples/inline_layout"
+                   "examples/stack_protector" "examples/link_attrs" "tests/e2e/llvm/fs_noauto")
         get_filename_component(fsstem ${fsprog} NAME)
         add_test(
             NAME    e2e_llvm_fs_${fsstem}
@@ -6031,6 +6035,22 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
                     ${fstriple} ${fs_mode_${fstriple}} "${fsextra}" --target=${fsa})
     endforeach()
 
+    # §14.12 the other architectures' registers: rdmsr / wrmsr, csrr / csrw.
+    add_test(
+        NAME    e2e_llvm_fs_sysreg_x86
+        COMMAND sh ${e2e_llvm_src}/fs_build.sh $<TARGET_FILE:vestra> ${CMAKE_CXX_COMPILER}
+                ${e2e_llvm_src}/fs_sysreg_x86.vst ${e2e_llvm_dir}/fs_sysreg_x86 x86_64-none-elf
+                ${fs_mode_x86_64-none-elf} "" --target=x86_64)
+    add_test(
+        NAME    e2e_llvm_fs_sysreg_rv
+        COMMAND sh ${e2e_llvm_src}/fs_build.sh $<TARGET_FILE:vestra> ${CMAKE_CXX_COMPILER}
+                ${e2e_llvm_src}/fs_sysreg_rv.vst ${e2e_llvm_dir}/fs_sysreg_rv riscv64-none-elf
+                ${fs_mode_riscv64-none-elf} "-march=rv64gc" --target=riscv64)
+    # §14.12.3 one barrier: boot's own write; @no_auto_barrier's two have none.
+    add_test(
+        NAME    e2e_llvm_fs_noauto_barriers
+        COMMAND sh -c "test $($<TARGET_FILE:vestra> build --backend=llvm --no-libc --emit-only ${e2e_llvm_src}/fs_noauto.vst | grep -c 'call void @__vstr_post_write_barrier') -eq 1")
+
     # --llvm-checks (ASan, the leak count) needs libc.
     add_test(
         NAME    e2e_llvm_fs_checks_refused
@@ -6051,7 +6071,7 @@ endif()
 foreach(spec
         "ll_unsupported|a binding of type .Int, Int."
         "ll_mixed_width|a value of type Int32 where Int64 is expected"
-        "ll_attribute|the attribute @section"
+        "ll_attribute|the attribute @alias"
         "ll_vec_iter|changing a Vec while a .for. iterates it"
         "ll_vec_eq|a comparison of this type"
         "ll_struct_field|a struct field of this type"

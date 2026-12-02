@@ -1,6 +1,8 @@
 // The LLVM backend reports an attribute it doesn't apply rather than drop it.
 
-@section(".text.hot")
 func hot() -> Int32 {
     return 1
 }
+
+@alias("hot")
+func warm() -> Int32

@@ -346,6 +346,12 @@ struct Function {
     std::string symbol;         // the linker name
     bool external_def = false;  // externally visible (public, main, @symbol)
     bool is_decl = false;       // a foreign declaration with no body
+    // §A1, §A2 link and code attributes: `@section`, `@weak`,
+    // `@visibility`, `@inline` (always / never / hint).
+    std::string section;
+    bool weak = false;
+    std::string visibility;
+    std::string inline_mode;
     std::vector<Ty> params;
     Ty result;
     // Definitions only.

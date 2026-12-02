@@ -185,7 +185,14 @@ decided where the IR is assembled). `fs_build.sh` also compares the
 system instructions in the two backends' objects (registers normalized),
 so their lowerings can't drift; where this compiler has no RISC-V backend
 the riscv64 IR is verified but its asm isn't assembled, as for the C++
-build.
+build. `Sysreg.X.read()` / `.write(v)` read the register table both
+backends share: hosted a zero-initialized cell, freestanding `mrs` /
+`msr`, `rdmsr` / `wrmsr` on the MSR, `csrr` / `csrw`; a write to a
+gated register is followed by the post-write barrier (`isb`,
+`sfence.vma`, a fence) outside a `@no_auto_barrier` function. Functions
+take `@inline`, `@section`, `@weak`, `@visibility`, `@kernel_init` (a
+sema rule) and `@stack_protector` (as the C++ backend: no per-function
+canary).
 Anything else, and any build with imports, is reported as not lowered
 yet. 3.2 is done; a struct across the C ABI and `@repr` (3.1)
 and `derive` are reported. Next in 3.1:

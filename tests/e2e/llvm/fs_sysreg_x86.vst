@@ -1,0 +1,8 @@
+// §14.12 x86_64 model-specific registers, freestanding: rdmsr / wrmsr on each MSR number from the register table both backends read. Built for x86_64, not run.
+
+public func msrs(_ v: UInt64) using Asm -> UInt64 {
+    Sysreg.ia32_efer.write(v)
+    Sysreg.ia32_lstar.write(v + 1)
+    Sysreg.ia32_gs_base.write(v + 2)
+    return Sysreg.ia32_tsc.read() + Sysreg.ia32_apic_base.read() + Sysreg.ia32_kernel_gs_base.read()
+}

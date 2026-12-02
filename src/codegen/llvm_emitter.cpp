@@ -11,6 +11,7 @@
 // in the IR itself, so nothing is left undefined.
 
 #include "vestra/codegen/llvm_backend.hpp"
+#include "vestra/sema/sysregs.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -1376,6 +1377,80 @@ private:
         return {};
     }
 
+    // §14.12 a system register's accessors: hosted, a zero-initialized cell
+    // (so a program can check its round trips); freestanding, the target's
+    // instruction from the register table both backends read
+    // (vestra/sema/sysregs.hpp): aarch64 mrs / msr, x86_64 rdmsr / wrmsr
+    // on its MSR, riscv64 csrr / csrw. The post-write barrier is `isb` on
+    // aarch64, `sfence.vma zero, zero` on riscv64, a seq_cst fence
+    // elsewhere (hosted: `isb` on an aarch64 host), as the C++ preludes'.
+    void emit_sysregs() {
+        std::set<std::string> cells;
+        for (const auto& name : runtime_used_) {
+            const bool rd = name.starts_with("__vstr_sysreg_read.");
+            const bool wr = name.starts_with("__vstr_sysreg_write.");
+            if (!rd && !wr) {
+                continue;
+            }
+            const auto reg = name.substr(name.find('.') + 1);
+            const auto* info = sema::find_sysreg(reg);
+            if (info == nullptr) {
+                continue;
+            }
+            std::string body;
+            if (!m_.freestanding) {
+                cells.insert(reg);
+                body = rd ? std::format("  %v = load i64, ptr @\"__vstr.sysreg.{}\"\n  ret i64 %v\n", reg)
+                          : std::format("  store i64 %v, ptr @\"__vstr.sysreg.{}\"\n  ret void\n", reg);
+            } else if (info->arch == "aarch64") {
+                body = rd ? std::format("  %v = call i64 asm sideeffect \"mrs $0, {}\", \"=r\"()\n  ret i64 %v\n", reg)
+                          : asm_call(std::format("msr {}, $0", reg), "r,~{memory}", "i64 %v") + "  ret void\n";
+            } else if (info->arch == "x86_64") {
+                std::string msr{info->msr};
+                if (!msr.empty() && (msr.back() == 'u' || msr.back() == 'U')) {
+                    msr.pop_back();
+                }
+                const auto n = std::stoull(msr, nullptr, 0);
+                body = rd ? std::format("  %r = call {{ i32, i32 }} asm sideeffect \"rdmsr\", "
+                                        "\"={{ax}},={{dx}},{{cx}}\"(i32 {})\n"
+                                        "  %lo = extractvalue {{ i32, i32 }} %r, 0\n"
+                                        "  %hi = extractvalue {{ i32, i32 }} %r, 1\n"
+                                        "  %l = zext i32 %lo to i64\n"
+                                        "  %h = zext i32 %hi to i64\n"
+                                        "  %hs = shl i64 %h, 32\n"
+                                        "  %v = or i64 %hs, %l\n"
+                                        "  ret i64 %v\n",
+                                        n)
+                          : std::format("  %lo = trunc i64 %v to i32\n"
+                                        "  %hs = lshr i64 %v, 32\n"
+                                        "  %hi = trunc i64 %hs to i32\n"
+                                        "  call void asm sideeffect \"wrmsr\", \"{{cx}},{{ax}},{{dx}},~{{memory}}\"("
+                                        "i32 {}, i32 %lo, i32 %hi)\n"
+                                        "  ret void\n",
+                                        n);
+            } else {
+                body = rd ? std::format("  %v = call i64 asm sideeffect \"csrr $0, {}\", \"=r\"()\n  ret i64 %v\n", reg)
+                          : asm_call(std::format("csrw {}, $0", reg), "r,~{memory}", "i64 %v") + "  ret void\n";
+            }
+            os_ << std::format("\ndefine internal {} @\"{}\"({}) {{\nentry:\n{}}}\n", rd ? "i64" : "void",
+                               name, rd ? "" : "i64 %v", body);
+        }
+        for (const auto& reg : cells) {
+            os_ << std::format("\n@\"__vstr.sysreg.{}\" = internal global i64 0\n", reg);
+        }
+        if (runtime_used_.contains("__vstr_post_write_barrier")) {
+            os_ << "\ndefine internal void @__vstr_post_write_barrier() {\nentry:\n";
+            if (m_.arch == "aarch64") {
+                os_ << asm_call("isb");
+            } else if (m_.freestanding && m_.arch == "riscv64") {
+                os_ << asm_call("sfence.vma zero, zero");
+            } else {
+                os_ << "  fence seq_cst\n";
+            }
+            os_ << "  ret void\n}\n";
+        }
+    }
+
     void emit_machine() {
         static constexpr std::string_view names[] = {
             "__vstr_nop",      "__vstr_cfence",   "__vstr_mbar",     "__vstr_sbar",
@@ -1396,6 +1471,7 @@ private:
         for (const auto& n : want) {
             os_ << "\n" << machine_body(n);
         }
+        emit_sysregs();
         for (std::size_t k = 0; k < machine_msgs_.size(); ++k) {
             os_ << std::format("\n@.vstr.mm.{} = private unnamed_addr constant [{} x i8] c\"{}\"\n", k,
                                machine_msgs_[k].size(), c_string(machine_msgs_[k]));
@@ -1611,8 +1687,19 @@ private:
         if (entry_args) {
             sig.replace(sig.size() - 2, 2, "(i32 %argc, ptr %argv)");
         }
-        os_ << "define " << (f.external_def ? "" : "internal ") << sig
-            << (m_.checked ? " sanitize_address" : "") << " {\n";
+        // §A1 a weak definition is external; hidden / protected keep it
+        // within the linked image.
+        const std::string linkage = f.weak ? "weak " : f.external_def ? "" : "internal ";
+        const std::string vis = f.visibility == "hidden"      ? "hidden "
+                                : f.visibility == "protected" ? "protected "
+                                                              : "";
+        const std::string attrs = f.inline_mode == "always" ? " alwaysinline"
+                                  : f.inline_mode == "never" ? " noinline"
+                                  : f.inline_mode == "hint"  ? " inlinehint"
+                                                             : "";
+        os_ << "define " << linkage << vis << sig << (m_.checked ? " sanitize_address" : "")
+            << attrs << (f.section.empty() ? "" : std::format(" section \"{}\"", f.section))
+            << " {\n";
 
         for (std::size_t b = 0; b < f.blocks.size(); ++b) {
             os_ << "bb" << b << ":\n";

@@ -1,0 +1,13 @@
+// §14.12.3 a write to a gated register (ttbr0_el1, sctlr_el1) is followed by the post-write barrier, except in a @no_auto_barrier function (a @kernel_init one): here only boot's own write gets it. Built for aarch64, not run; e2e_llvm_fs_noauto counts the barrier calls in its IR.
+
+@kernel_init @no_auto_barrier
+public func setup(_ v: UInt64) using Asm {
+    Sysreg.ttbr0_el1.write(v)
+    Sysreg.sctlr_el1.write(v | 1)
+}
+
+@kernel_init
+public func boot(_ v: UInt64) using Asm {
+    setup(v)
+    Sysreg.ttbr0_el1.write(v)
+}

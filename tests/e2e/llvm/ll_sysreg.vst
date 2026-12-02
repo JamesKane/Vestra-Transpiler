@@ -1,0 +1,9 @@
+// §14.12 hosted, a system register is a cell (the C++ prelude's Handle): a write is read back, a write to a register in the gated set (§14.12.3) is followed by the post-write barrier and still lands, and a register never written reads 0. Prints "5 7 9 0". Both backends; aarch64 registers, so an aarch64 host.
+
+func main() using Log, Alloc, Asm -> Int32 {
+    Sysreg.daif.write(5)
+    Sysreg.sctlr_el1.write(7)
+    Sysreg.vbar_el1.write(9)
+    println("\(Sysreg.daif.read()) \(Sysreg.sctlr_el1.read()) \(Sysreg.vbar_el1.read()) \(Sysreg.midr_el1.read())")
+    return 0
+}

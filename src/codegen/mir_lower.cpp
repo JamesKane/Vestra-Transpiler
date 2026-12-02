@@ -10,6 +10,7 @@
 // message the C++ backend's prelude prints.
 
 #include "vestra/codegen/llvm_backend.hpp"
+#include "vestra/sema/sysregs.hpp"
 
 #include "vestra/ast/escapes.hpp"
 
@@ -446,6 +447,7 @@ private:
     bool unit_main_ = false;  // `func main()` returning Unit exits with 0
     // A method's receiver: slot 0 holds the address of `self` (§7).
     bool has_self_ = false;
+    bool no_auto_barrier_ = false;  // §14.12.3 the function's @no_auto_barrier
     std::unordered_map<const sema::Symbol*, Slot> locals_;
     struct Loop {
         std::string label;
@@ -882,8 +884,14 @@ private:
         // An attribute the backend doesn't apply would otherwise vanish
         // (`@section`, `@weak`, `@naked`, ...). `@when` was applied by sema.
         for (const auto& a : f.attributes) {
+            // `@kernel_init` is sema's rule (the init regime is one-way);
+            // `@stack_protector` asks for what the C++ backend gives:
+            // nothing per function (`.none` is the default here: no
+            // canary attribute).
             if (a.name != "extern" && a.name != "symbol" && a.name != "when"
-                && a.name != "panic_handler") {
+                && a.name != "panic_handler" && a.name != "no_auto_barrier"
+                && a.name != "kernel_init" && a.name != "stack_protector" && a.name != "inline"
+                && a.name != "section" && a.name != "weak" && a.name != "visibility") {
                 unsupported(a.range, std::format("the attribute @{}", a.name));
                 return;
             }
@@ -922,6 +930,18 @@ private:
         if (fn.is_decl && ext == nullptr) {
             unsupported(f.range, "a function with no body");
             return;
+        }
+        fn.section = string_arg(find_attr(f, "section"));
+        fn.weak = find_attr(f, "weak") != nullptr;
+        for (const auto& a : f.attributes) {
+            if ((a.name == "inline" || a.name == "visibility") && a.predicate != nullptr
+                && a.predicate->kind == ast::NodeKind::LeadingDotExpr) {
+                (a.name == "inline" ? fn.inline_mode : fn.visibility) =
+                    static_cast<const ast::LeadingDotExpr&>(*a.predicate).name;
+            }
+        }
+        if (fn.weak || !fn.visibility.empty()) {
+            fn.external_def = true;
         }
         const auto index = static_cast<std::uint32_t>(mod_.functions.size());
         func_index_[&f] = index;
@@ -962,6 +982,7 @@ private:
             fn_->slots.push_back(p);
         }
         has_self_ = methods_.contains(&f);
+        no_auto_barrier_ = find_attr(f, "no_auto_barrier") != nullptr;
         // §9 a throwing function's body makes its T; returns wrap it.
         const auto parts =
             f.effects.throws_type != nullptr ? result_parts(fn_->result) : std::nullopt;
@@ -4032,6 +4053,9 @@ private:
             if (auto r = atomic_call(c, static_cast<const ast::MemberExpr&>(callee))) {
                 return *r;
             }
+            if (auto r = sysreg_call(c, static_cast<const ast::MemberExpr&>(callee))) {
+                return *r;
+            }
             if (auto r = box_new(c, static_cast<const ast::MemberExpr&>(callee))) {
                 return *r;
             }
@@ -4233,6 +4257,71 @@ private:
             return load(r);
         }
         return unsupported(c.range, std::format("the atomic operation `{}`", name));
+    }
+
+    // §14.12 `Sysreg.X.read()` / `Sysreg.X.write(v)`: a call to the
+    // register's accessor the emitter defines (hosted a cell, freestanding
+    // the target's instruction). A write to a register whose new value
+    // changes translation, exception or interrupt routing is followed by
+    // the post-write barrier unless the function is @no_auto_barrier
+    // (§14.12.3). A register of another architecture, or read where it is
+    // write-only, has no lowering, as in the C++ backend's build.
+    std::optional<Operand> sysreg_call(const ast::CallExpr& c, const ast::MemberExpr& m) {
+        if (m.base->kind != ast::NodeKind::MemberExpr || (m.member != "read" && m.member != "write")) {
+            return std::nullopt;
+        }
+        const auto& reg = static_cast<const ast::MemberExpr&>(*m.base);
+        if (reg.base->kind != ast::NodeKind::IdentExpr
+            || static_cast<const ast::IdentExpr&>(*reg.base).name != "Sysreg") {
+            return std::nullopt;
+        }
+        const auto* info = sema::find_sysreg(reg.member);
+        if (info == nullptr) {
+            return unsupported(reg.range, "this system register");
+        }
+        const bool read = m.member == "read";
+        if (mod_.freestanding && info->arch != mod_.arch) {
+            return unsupported(c.range, std::format("{}, an {} register, on {}", reg.member,
+                                                    info->arch, mod_.arch));
+        }
+        if (mod_.freestanding && read && info->access == sema::SysregAccess::WriteOnly) {
+            return unsupported(c.range, std::format("reading {}, which is write-only", reg.member));
+        }
+        const Ty u64 = Ty::integer(64, false);
+        if (read) {
+            if (!c.args.empty()) {
+                return unsupported(c.range, "this register read");
+            }
+            const auto t = sema_ty(c);
+            Operand v = rt(std::format("__vstr_sysreg_read.{}", reg.member), u64, {});
+            if (t && *t != u64) {
+                if (t->kind != Ty::Kind::Int) {
+                    return unsupported(c.range, "a register read as this type");
+                }
+                const Temp d = temp();
+                emit(mir::Cast{d, v, *t});
+                v = Operand::of(d, *t);
+            }
+            return v;
+        }
+        if (c.args.size() != 1) {
+            return unsupported(c.range, "this register write");
+        }
+        const auto at = sema_ty(*c.args[0].value);
+        if (!at || at->kind != Ty::Kind::Int) {
+            return unsupported(c.args[0].value->range, "a register value of this type");
+        }
+        Operand v = lower_as(*c.args[0].value, *at);
+        if (*at != u64) {
+            const Temp d = temp();
+            emit(mir::Cast{d, v, u64});
+            v = Operand::of(d, u64);
+        }
+        rt(std::format("__vstr_sysreg_write.{}", reg.member), Ty::void_(), {v});
+        if (info->sync_after_write && !no_auto_barrier_) {
+            rt("__vstr_post_write_barrier", Ty::void_(), {});
+        }
+        return Operand::imm_of(0, Ty::void_());
     }
 
     // §A5 (§14.10) a barrier, pipeline hint, cache or TLB operation, or a

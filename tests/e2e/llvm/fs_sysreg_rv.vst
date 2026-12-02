@@ -1,0 +1,8 @@
+// §14.12 RISC-V supervisor CSRs, freestanding: csrr / csrw, and satp's write followed by sfence.vma (§14.12.3). Built for riscv64 (syntax only where the compiler has no RISC-V backend), not run.
+
+public func csrs(_ v: UInt64) using Asm -> UInt64 {
+    Sysreg.stvec.write(v)
+    Sysreg.satp.write(v)
+    Sysreg.sscratch.write(v + 1)
+    return Sysreg.sstatus.read() + Sysreg.time.read() + Sysreg.scause.read()
+}
