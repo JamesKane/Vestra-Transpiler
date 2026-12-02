@@ -1,0 +1,76 @@
+// §6 an enum is a tagged union: its cases' payloads share one region, as large as the largest and aligned as the strictest, so writing one case over another (an Int128 over a Bool, a view over a float, a nested enum over a struct) keeps each value whole. Both backends; run_diff.sh's checked build also checks every case fits its region by LLVM's own size and alignment.
+
+struct Pair {
+    var small: Int8
+    var big: Int64
+}
+
+enum Inner {
+    case flag(Bool)
+    case wide(Int128)
+}
+
+enum Mixed {
+    case none
+    case flag(Bool)
+    case wide(Int128, Bool)
+    case ratio(Float32)
+    case text(Str, UInt16)
+    case pair(Pair)
+    case nested(Inner, Int8)
+    case owned(String)
+}
+
+func inner(_ i: Inner) using Alloc -> String {
+    match i {
+        case .flag(let b): { return "flag \(b)" }
+        case .wide(let w): { return "wide \(Int64(w / 1000000))" }
+    }
+}
+
+func show(_ m: Mixed) using Alloc -> String {
+    match m {
+        case .none: { return "none" }
+        case .flag(let b): { return "flag \(b)" }
+        case .wide(let w, let b): { return "wide \(Int64(w / 1000000000000)) \(b)" }
+        case .ratio(let r): { return "ratio \(r > 0.25)" }
+        case .text(let s, let n): { return "text \(s) \(n)" }
+        case .pair(let p): { return "pair \(p.small) \(p.big)" }
+        case .nested(let i, let k): { return "nested \(inner(i)) \(k)" }
+        case .owned(let s): { return "owned \(s)" }
+    }
+}
+
+func main() using Log, Alloc -> Int32 {
+    var huge: Int128 = 9223372036854775807
+    huge *= 1000000000
+    var m = Mixed.wide(huge, true)
+    println(show(m))
+    m = .flag(false)
+    println(show(m))
+    m = .ratio(0.5)
+    println(show(m))
+    m = .text("abc", 65535)
+    println(show(m))
+    m = .pair(Pair(small: -128, big: 9223372036854775807))
+    println(show(m))
+    m = .nested(.wide(-9000000000000), 7)
+    println(show(m))
+    m = .nested(.flag(true), -1)
+    println(show(m))
+    m = .owned("heap")
+    let c = copy m
+    m = .none
+    println("\(show(m)) \(show(c))")
+    var all: Vec[Mixed] = Vec.new()
+    all.push(.flag(true))
+    all.push(.wide(huge / 7, false))
+    all.push(c)
+    all.push(.pair(Pair(small: 1, big: 2)))
+    var out: String = ""
+    for x in all {
+        out = "\(out)\(show(x)); "
+    }
+    println(out)
+    return 0
+}

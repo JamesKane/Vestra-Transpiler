@@ -281,10 +281,9 @@ struct StructDef {
     std::vector<Ty> fields;
 };
 
-// An enum's cases, each with its payload's types. Provisional layout: the
-// i32 tag, then every case's payload side by side (no overlap, so no size
-// or alignment arithmetic); a union layout and the `T?` niche wait for a
-// layout calculator. A value's inactive payloads are zero.
+// An enum's cases, each with its payload's types. Laid out as a tagged
+// union: the i32 tag, then one region the cases' payloads share (the
+// printer's layout calculator sizes it; a checked build verifies it).
 struct EnumDef {
     std::string name;
     std::vector<std::vector<Ty>> cases;

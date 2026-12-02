@@ -5869,7 +5869,9 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
             "ll_opt_panic|debug|vestra panic: force-unwrap of nil Optional"
             "ll_opt_panic|release|vestra panic: force-unwrap of nil Optional"
             "ll_throws|debug|-1 -100"
-            "ll_throws|release|-1 -100")
+            "ll_throws|release|-1 -100"
+            "ll_enum_layout|debug|none owned heap"
+            "ll_enum_layout|release|none owned heap")
         string(REPLACE "|" ";" parts "${spec}")
         list(GET parts 0 prog)
         list(GET parts 1 profile)

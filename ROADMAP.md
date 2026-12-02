@@ -113,12 +113,13 @@ the pointer niche waits for a pointer-like type (`Ptr`, `Box`) to lower.
 (to the innermost `do`'s handler, or out of the function, dropping what is
 open), `try?`, `try!`, and `do { … } catch e { … }` with a `where` guard
 that passes the error on; methods throw too.
-An enum's layout is provisional: the tag, then every case's payload side
-by side; a union layout and the `T?` niche wait for a layout calculator.
+An enum is a tagged union: the i32 tag, then one region its cases'
+payloads share, sized by the emitter's layout calculator (a checked build
+checks each case fits by LLVM's own numbers before `main`).
 Anything else, and any build with imports or `--no-libc`, is reported as
-not lowered yet. Next in 3.2: the tagged
-union's overlapping layout; a struct across the C ABI, `@repr`,
-`deinit` and `derive` are reported. Next in 3.1:
+not lowered yet. 3.2 is done (the `T?` pointer niche lands with the first pointer-like
+type); a struct across the C ABI and `@repr` (3.1), `deinit` (3.3) and
+`derive` are reported. Next in 3.1:
 a Vec of Vecs, `for` over an iterator, a
 float splice (printf can't match std::format's shortest form), 128-bit constants past the Int64 range, `for` over a `Vec` or an
 iterator, and the hosted runtime's entry (`args()`) and `@panic_handler`.

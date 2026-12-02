@@ -12,6 +12,7 @@
 
 #include "vestra/codegen/llvm_backend.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <cstdint>
 #include <format>
@@ -572,18 +573,23 @@ public:
             os_ << std::format("%vstr.s{} = type {{ {} }}  ; {}\n", i, fields,
                                m_.structs[i].name);
         }
-        // §6 each enum: the tag, then each case's payload as its own type.
+        // §6 each enum, a tagged union: the i32 tag, then one region every
+        // case's payload (its own struct type) shares, as large as the
+        // largest and aligned as the strictest (an array of an integer that
+        // aligned; none when no case has a payload).
         for (std::size_t i = 0; i < m_.enums.size(); ++i) {
-            std::string all = "i32";
             for (std::size_t c = 0; c < m_.enums[i].cases.size(); ++c) {
                 std::string fields;
                 for (const auto& t : m_.enums[i].cases[c]) {
                     fields += (fields.empty() ? "" : ", ") + ty_name(t);
                 }
                 os_ << std::format("%vstr.e{}.c{} = type {{ {} }}\n", i, c, fields);
-                all += std::format(", %vstr.e{}.c{}", i, c);
             }
-            os_ << std::format("%vstr.e{} = type {{ {} }}  ; {}\n", i, all, m_.enums[i].name);
+            const auto [size, align] = region(static_cast<std::uint32_t>(i));
+            os_ << std::format("%vstr.e{} = type {{ i32{} }}  ; {}\n", i,
+                               size == 0 ? std::string{}
+                                         : std::format(", [{} x i{}]", size / align, align * 8),
+                               m_.enums[i].name);
         }
         for (std::size_t i = 0; i < m_.panic_messages.size(); ++i) {
             const auto text = panic_text(i);
@@ -643,6 +649,7 @@ public:
                    "}\n";
         }
         if (!m_.panic_messages.empty() || uses_panic_str_) {
+            declared_write_ = true;
             if (!symbols_.contains("write")) {
                 os_ << "\ndeclare i64 @write(i32, ptr, i64)\n";
             }
@@ -651,6 +658,8 @@ public:
             }
         }
         emit_runtime();
+        emit_layout_check();
+        emit_ctors();
         // `%.*s` prints exactly the view's bytes (up to a NUL inside it).
         if (uses_print_[0]) {
             os_ << "\n@.vstr.fmt.0 = private unnamed_addr constant [5 x i8] c\"%.*s\\00\"\n";
@@ -682,6 +691,72 @@ public:
 private:
     const mir::Module& m_;
     std::ostringstream os_;
+
+    // §6 a value's size and alignment as LLVM lays it out on the 64-bit
+    // targets the backend builds for (C's rules for a struct; i1 takes a
+    // byte; i128 aligns to 16). A checked build verifies each enum's region
+    // against LLVM's own numbers when it starts (layout_check).
+    struct Layout {
+        std::int64_t size = 0;
+        std::int64_t align = 1;
+    };
+    static std::int64_t round_up(std::int64_t n, std::int64_t a) { return (n + a - 1) / a * a; }
+    Layout layout(Ty t) const {
+        switch (t.kind) {
+        case Ty::Kind::Bool:
+            return {1, 1};
+        case Ty::Kind::Int:
+        case Ty::Kind::Float:
+            return {t.bits / 8, t.bits / 8};
+        case Ty::Kind::Str:
+            return {16, 8};
+        case Ty::Kind::String:
+        case Ty::Kind::Vec:
+            return {24, 8};
+        case Ty::Kind::Ptr:
+            return {8, 8};
+        case Ty::Kind::Struct: {
+            const auto& fields = m_.structs[t.elem].fields;
+            if (fields.empty()) {
+                return {1, 1};  // `{ i8 }`
+            }
+            return aggregate(fields);
+        }
+        case Ty::Kind::Enum: {
+            const auto [size, align] = region(t.elem);
+            const std::int64_t a = std::max<std::int64_t>(4, align);
+            return {round_up(round_up(4, align) + size, a), a};
+        }
+        case Ty::Kind::Void:
+            break;
+        }
+        return {0, 1};
+    }
+    Layout aggregate(const std::vector<Ty>& fields) const {
+        Layout out;
+        for (const Ty f : fields) {
+            const Layout l = layout(f);
+            out.size = round_up(out.size, l.align) + l.size;
+            out.align = std::max(out.align, l.align);
+        }
+        out.size = round_up(out.size, out.align);
+        return out;
+    }
+    // An enum's payload region: the largest case's size (rounded to the
+    // region's alignment), the strictest case's alignment.
+    Layout region(std::uint32_t e) const {
+        Layout out;
+        for (const auto& c : m_.enums[e].cases) {
+            if (c.empty()) {
+                continue;
+            }
+            const Layout l = aggregate(c);
+            out.size = std::max(out.size, l.size);
+            out.align = std::max(out.align, l.align);
+        }
+        out.size = round_up(out.size, out.align);
+        return out;
+    }
     std::set<std::string> symbols_;
     std::set<std::string> intrinsics_;  // declarations, printed sorted
     bool uses_print_[2] = {false, false};  // the `%.*s` and `%.*s\n` formats
@@ -693,6 +768,76 @@ private:
     bool uses_memcmp_ = false;
     bool saves_args_ = false;  // `main` takes argc / argv for args()
     std::set<std::string> runtime_used_;  // runtime helpers called
+    std::vector<std::string> ctors_;       // a checked build's constructors
+    bool declared_write_ = false;
+    bool declared_exit_ = false;
+
+    void emit_ctors() {
+        if (ctors_.empty()) {
+            return;
+        }
+        os_ << std::format("\n@llvm.global_ctors = appending global [{} x {{ i32, ptr, ptr }}] [",
+                           ctors_.size());
+        for (std::size_t i = 0; i < ctors_.size(); ++i) {
+            os_ << (i > 0 ? ", " : "")
+                << std::format("{{ i32, ptr, ptr }} {{ i32 65535, ptr @{}, ptr null }}", ctors_[i]);
+        }
+        os_ << "]\n";
+    }
+
+    // A checked build checks, before main, that every enum case's payload
+    // fits its region by LLVM's own size and alignment (`gep null, 1` and
+    // the offset after an i8), so the layout calculator can't silently
+    // under-allocate: it exits 98 with "vestra: enum layout mismatch".
+    void emit_layout_check() {
+        if (!m_.checked
+            || std::ranges::all_of(m_.enums, [](const auto& e) {
+                   return std::ranges::all_of(e.cases, [](const auto& c) { return c.empty(); });
+               })) {
+            return;
+        }
+        ctors_.emplace_back("__vstr_layout_check");
+        if (!symbols_.contains("write") && !declared_write_) {
+            os_ << "\ndeclare i64 @write(i32, ptr, i64)\n";
+        }
+        if (!symbols_.contains("_exit") && !declared_exit_) {
+            os_ << "\ndeclare void @_exit(i32) noreturn\n";
+        }
+        os_ << "\n@.vstr.layout = private unnamed_addr constant [29 x i8] c\"vestra: enum "
+               "layout mismatch\\0A\"\n"
+               "\ndefine internal void @__vstr_layout_check() {\n"
+               "entry:\n";
+        std::string ok = "true";
+        int n = 0;
+        for (std::uint32_t i = 0; i < m_.enums.size(); ++i) {
+            const Layout r = region(i);
+            for (std::size_t c = 0; c < m_.enums[i].cases.size(); ++c) {
+                if (m_.enums[i].cases[c].empty()) {
+                    continue;
+                }
+                const auto ty = std::format("%vstr.e{}.c{}", i, c);
+                os_ << std::format("  %sp{0} = getelementptr {1}, ptr null, i64 1\n"
+                                   "  %s{0} = ptrtoint ptr %sp{0} to i64\n"
+                                   "  %ap{0} = getelementptr {{ i8, {1} }}, ptr null, i32 0, i32 1\n"
+                                   "  %a{0} = ptrtoint ptr %ap{0} to i64\n"
+                                   "  %fs{0} = icmp ule i64 %s{0}, {2}\n"
+                                   "  %fa{0} = icmp ule i64 %a{0}, {3}\n"
+                                   "  %f{0} = and i1 %fs{0}, %fa{0}\n"
+                                   "  %ok{0} = and i1 {4}, %f{0}\n",
+                                   n, ty, r.size, r.align, ok);
+                ok = std::format("%ok{}", n);
+                ++n;
+            }
+        }
+        os_ << std::format("  br i1 {}, label %done, label %bad\n", ok)
+            << "bad:\n"
+               "  %w = call i64 @write(i32 2, ptr @.vstr.layout, i64 29)\n"
+               "  call void @_exit(i32 98)\n"
+               "  unreachable\n"
+               "done:\n"
+               "  ret void\n"
+               "}\n";
+    }
 
     // The runtime helpers used, with what they use, then the libc and LLVM
     // declarations they need, and the checked build's leak check.
@@ -762,8 +907,6 @@ private:
                    "leaked\\0A\"\n"
                    // Registered with atexit from a constructor: Mach-O doesn't
                    // run a module's global_dtors.
-                   "@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } "
-                   "{ i32 65535, ptr @__vstr_leak_register, ptr null }]\n"
                    "\ndefine internal void @__vstr_leak_register() {\n"
                    "entry:\n"
                    "  %r = call i32 @atexit(ptr @__vstr_leak_check)\n"
@@ -783,9 +926,12 @@ private:
                    "}\n"
                    "\ndeclare void @_exit(i32) noreturn\n"
                    "\ndeclare i32 @atexit(ptr)\n";
+            ctors_.emplace_back("__vstr_leak_register");
+            declared_exit_ = true;
             if (m_.panic_messages.empty() && !uses_panic_str_ && !symbols_.contains("write")) {
                 os_ << "\ndeclare i64 @write(i32, ptr, i64)\n";
             }
+            declared_write_ = true;
         }
     }
 
@@ -991,9 +1137,12 @@ private:
         os_ << std::format("  %t{} = getelementptr inbounds %vstr.e{}, {}, i32 0, i32 0\n", i.dst,
                            i.enumeration, typed(i.base));
     }
+    // The shared payload region, then the field in the case's own type.
     void print(const mir::Function&, const mir::PayloadAddr& i) {
-        os_ << std::format("  %t{} = getelementptr inbounds %vstr.e{}, {}, i32 0, i32 {}, i32 {}\n",
-                           i.dst, i.enumeration, typed(i.base), i.which + 1, i.field);
+        os_ << std::format("  %t{}.u = getelementptr inbounds %vstr.e{}, {}, i32 0, i32 1\n", i.dst,
+                           i.enumeration, typed(i.base));
+        os_ << std::format("  %t{} = getelementptr inbounds %vstr.e{}.c{}, ptr %t{}.u, i32 0, i32 {}\n",
+                           i.dst, i.enumeration, i.which, i.dst, i.field);
     }
     void print(const mir::Function&, const mir::SizeOf& i) {
         os_ << std::format("  %t{}.p = getelementptr {}, ptr null, i64 1\n", i.dst, ty_name(i.ty));
