@@ -420,6 +420,14 @@ void Resolver::collect_top_level() {
     }
 }
 
+// §6 a builtin capability a struct field can store (not the
+// `InterruptsOff` region, which is no value).
+bool Resolver::is_stored_capability(std::string_view name) {
+    return name == "Alloc" || name == "Log" || name == "Async" || name == "Net"
+           || name == "Clock" || name == "Rand" || name == "Fs" || name == "Mmio" || name == "Asm"
+           || name == "RawMemory" || name == "Extern";
+}
+
 void Resolver::synthesize_deinits() {
     for (const auto& d : unit_->decls) {
         if (d->kind != ast::NodeKind::Struct) {
@@ -437,6 +445,16 @@ void Resolver::synthesize_deinits() {
         fn->name = "deinit";
         fn->is_deinit = true;
         fn->recv_mode = ast::FuncDecl::RecvMode::Inout;
+        // §6 it runs with the capabilities the type stores: a field whose
+        // type is a capability puts it in the method's `using` row.
+        for (const auto& f : s.fields) {
+            if (f.type != nullptr && f.type->kind == ast::NodeKind::NamedType) {
+                const auto& nt = static_cast<const ast::NamedType&>(*f.type);
+                if (nt.path.size() == 1 && nt.type_args.empty() && is_stored_capability(nt.path[0])) {
+                    fn->effects.using_caps.push_back(ast::clone(*f.type));
+                }
+            }
+        }
         fn->body = ast::clone(*s.deinit_body);
         fn->range = s.deinit_body->range;
         s.methods.push_back(std::move(fn));

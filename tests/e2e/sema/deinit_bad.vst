@@ -1,5 +1,5 @@
-// §6 a `deinit` runs with no capabilities, so it can't print or allocate
-// (the bootstrap checked nothing in a deinit body before).
+// §6 a `deinit` runs with only the capabilities its type stores, so one
+// whose type stores none can't print or allocate.
 
 struct Res {
     var id: Int32

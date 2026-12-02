@@ -1,0 +1,20 @@
+// §6 a `deinit` runs with the capabilities its type stores: a field of a capability type puts that capability in the `deinit`'s `using` row, so this one may print (Log) and allocate (Alloc, for the interpolation); a `with` and a `match` in a `deinit` are fine too.
+
+struct Noisy {
+    var id: Int32
+    var log: Log
+    var mem: Alloc
+    deinit {
+        let kind = match self.id {
+            case 1: "one"
+            default: "other"
+        }
+        with Extern {
+            println("bye \(self.id) \(kind)")
+        }
+    }
+}
+
+func main() -> Int32 {
+    return 0
+}

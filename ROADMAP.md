@@ -279,10 +279,7 @@ not keep chasing the C++ output.
 Roughly in order of how much existing or kernel code wants them (details in
 SPEC_GAPS):
 
-1. **`deinit`:** checked and emitted, with its no-capability rule and
-   reverse-order destruction. This lands naturally with drops in the new IR
-   (Gaps §6).
-2. **Protocols for real:**
+1. **Protocols for real:**
    - conformance checking, and protocol methods on a bounded `T`;
    - extensions on primitive types;
    - associated types, `some P`, `dyn P`;
@@ -290,11 +287,11 @@ SPEC_GAPS):
    - `@retroactive`.
 
    (Gaps §7)
-3. **Functions:** default arguments; explicit type arguments on calls; const
+2. **Functions:** default arguments; explicit type arguments on calls; const
    generics as values and in array lengths (`[N + 1]T`) (Gaps §7, §17).
-4. **Errors and optionals:** `.none`; several `catch` clauses and pattern
+3. **Errors and optionals:** `.none`; several `catch` clauses and pattern
    catches (Gaps §9).
-2. **Comptime and reflection:**
+4. **Comptime and reflection:**
    - `comptime if` / `comptime match`;
    - `Type` as a value and `Type.structOf`;
    - reflection of enum cases, signatures and attributes;
@@ -302,24 +299,24 @@ SPEC_GAPS):
    - macro hygiene, the builder API, `error(at:)`, statement quotes.
 
    (Gaps §12)
-6. **Patterns:** slice patterns and struct patterns; a bare identifier that
+5. **Patterns:** slice patterns and struct patterns; a bare identifier that
    matches an existing value, `case k:` (Gaps §6, §17.6).
-7. **Structs:** `embed` construction and promotion; `@repr(wire)` byte order;
+6. **Structs:** `embed` construction and promotion; `@repr(wire)` byte order;
    `@padding`, anonymous `embed _:`, flexible array members (Gaps §6, Annex
    §6.8).
-8. **Lexical:** `'\u{...}'` escapes, `b'x'` byte chars, Unicode identifiers
+7. **Lexical:** `'\u{...}'` escapes, `b'x'` byte chars, Unicode identifiers
    (Gaps §3).
-9. ~~**Conversions:** `x.to[T]()` / `x.toWrapping[T]()`, `addingChecked` and
+8. ~~**Conversions:** `x.to[T]()` / `x.toWrapping[T]()`, `addingChecked` and
    friends, `Enum.from(raw)` (Gaps §4).~~ Done; `from` reads a case by its
    declaration index, since the draft gives enums no discriminants.
-10. **Modules and packages:** a package manifest, `package` / `internal` /
+9. **Modules and packages:** a package manifest, `package` / `internal` /
     `private` visibility, the panic-behaviour setting (Gaps §15, §9).
-11. **Concurrency:** a real multi-threaded runtime, bounded channels, `send`
+10. **Concurrency:** a real multi-threaded runtime, bounded channels, `send`
     by `sink`, `select` send arms, `parallel` as the spec's library function
     (Gaps §11).
-12. **SIMD:** `%`, bitwise ops and shifts, scalar broadcast, masks, swizzles,
+11. **SIMD:** `%`, bitwise ops and shifts, scalar broadcast, masks, swizzles,
     reductions, `shuffle` (Gaps §13).
-13. **C interop:** `import c` synthesizing declarations, with `T*` as
+12. **C interop:** `import c` synthesizing declarations, with `T*` as
     `Ptr[T]?` (Gaps §14.6).
 
 ## Standard library (§18)

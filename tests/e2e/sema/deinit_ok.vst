@@ -1,6 +1,6 @@
 // §6 a `deinit` body is checked as a method that may change `self`, with
-// no capabilities: reading and writing fields, and calling a function that
-// needs none, are fine.
+// only the capabilities its type stores (here none): reading and writing
+// fields, and calling a function that needs none, are fine.
 
 func bump(_ x: Int32) -> Int32 { return x + 1 }
 

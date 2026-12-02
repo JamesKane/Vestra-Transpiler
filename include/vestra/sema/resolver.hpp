@@ -634,6 +634,7 @@ private:
     // §6 `deinit { … }` becomes an `inout` method with an empty `using` row
     // (so a deinit has no capabilities), checked by every pass like a method.
     void synthesize_deinits();
+    static bool is_stored_capability(std::string_view name);
     // §17.2 default arguments. A default resolves where its function is
     // defined: every name in it is marked definition-site (and, for an
     // imported function, given its module), as a macro template's names are.

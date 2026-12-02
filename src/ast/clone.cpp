@@ -315,6 +315,64 @@ ExprPtr clone(const Expr& e) {
         n->inner = cl(static_cast<const SpliceExpr&>(e).inner);
         return with_range(std::move(n), e);
     }
+    case NodeKind::MatchExpr: {
+        const auto& m = static_cast<const MatchExpr&>(e);
+        auto n = std::make_unique<MatchExpr>();
+        n->scrutinee = cl(m.scrutinee);
+        for (const auto& arm : m.arms) {
+            MatchArm c;
+            c.pattern = clp(arm.pattern);
+            c.guard = cl(arm.guard);
+            c.body = cl(arm.body);
+            c.is_default = arm.is_default;
+            n->arms.push_back(std::move(c));
+        }
+        return with_range(std::move(n), e);
+    }
+    case NodeKind::InterpStringExpr: {
+        auto n = std::make_unique<InterpStringExpr>();
+        for (const auto& seg : static_cast<const InterpStringExpr&>(e).segments) {
+            n->segments.push_back({seg.literal, cl(seg.expr)});
+        }
+        return with_range(std::move(n), e);
+    }
+    case NodeKind::AsExpr: {
+        const auto& a = static_cast<const AsExpr&>(e);
+        auto n = std::make_unique<AsExpr>();
+        n->value = cl(a.value);
+        n->target = clt(a.target);
+        n->is_optional = a.is_optional;
+        return with_range(std::move(n), e);
+    }
+    case NodeKind::DoCatchExpr: {
+        const auto& d = static_cast<const DoCatchExpr&>(e);
+        auto n = std::make_unique<DoCatchExpr>();
+        n->do_body = cl(d.do_body);
+        n->error_name = d.error_name;
+        n->error_type = clt(d.error_type);
+        n->guard = cl(d.guard);
+        n->catch_body = cl(d.catch_body);
+        return with_range(std::move(n), e);
+    }
+    case NodeKind::AddressOfExpr: {
+        auto n = std::make_unique<AddressOfExpr>();
+        n->inner = cl(static_cast<const AddressOfExpr&>(e).inner);
+        return with_range(std::move(n), e);
+    }
+    case NodeKind::ComptimeExpr: {
+        auto n = std::make_unique<ComptimeExpr>();
+        n->inner = cl(static_cast<const ComptimeExpr&>(e).inner);
+        return with_range(std::move(n), e);
+    }
+    case NodeKind::ClosureExpr: {
+        const auto& c = static_cast<const ClosureExpr&>(e);
+        auto n = std::make_unique<ClosureExpr>();
+        n->params = c.params;
+        for (const auto& st : c.body) {
+            n->body.push_back(st ? clone(*st) : nullptr);
+        }
+        return with_range(std::move(n), e);
+    }
     default:
         return unsupported_expr(e);
     }

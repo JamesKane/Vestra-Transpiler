@@ -15227,9 +15227,41 @@ func withDeinitMethod(_ d: Nd) using Alloc -> Nd {
 func structWithDeinit(_ vis: String, _ name: String, _ fl: Vec[Nd], _ m: Vec[Nd], _ dn: Vec[Nd], _ lin: Bool, _ g: Vec[Nd]) using Alloc -> Nd {
     var ms = ndsCopyO(m)
     if dn.len() > 0 {
-        ms.push(Nd.funcD(own(""), own("inout "), own("deinit"), Vec.new(), Vec.new(), Vec.new(), Vec.new(), Vec.new(), ndsCopyO(dn)))
+        ms.push(Nd.funcD(own(""), own("inout "), own("deinit"), Vec.new(), Vec.new(), deinitCaps(fl), Vec.new(), Vec.new(), ndsCopyO(dn)))
     }
     return Nd.structD(own(vis), own(name), ndsCopyO(fl), ms, ndsCopyO(dn), lin, ndsCopyO(g))
+}
+
+// §6 a `deinit` runs with the capabilities the type stores: each field
+// whose type is a builtin capability joins its `using` row.
+func deinitCaps(_ fl: Vec[Nd]) using Alloc -> Vec[Nd] {
+    var out: Vec[Nd] = Vec.new()
+    var i: Int = 0
+    while i < fl.len() {
+        match fl.get(i) ?? Nd.wildcard {
+            case .field(let k, let n, let ty): deinitCapOf(ty, &out)
+            default: noop()
+        }
+        i = i + 1
+    }
+    return out
+}
+
+func deinitCapOf(_ ty: Vec[Nd], _ out: inout Vec[Nd]) using Alloc {
+    if let t = ty.get(0) {
+        match t {
+            case .named(let path, let g, let args): {
+                if args.len() == 0 && isStoredCap(path) { out.push(copy t) }
+            }
+            default: { }
+        }
+    }
+}
+
+func isStoredCap(_ p: String) -> Bool {
+    return streq(p, "Alloc") || streq(p, "Log") || streq(p, "Async") || streq(p, "Net")
+        || streq(p, "Clock") || streq(p, "Rand") || streq(p, "Fs") || streq(p, "Mmio")
+        || streq(p, "Asm") || streq(p, "RawMemory") || streq(p, "Extern")
 }
 
 func isDeclMacro(_ d: Nd) -> Bool {
