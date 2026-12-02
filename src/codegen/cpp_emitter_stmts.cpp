@@ -34,6 +34,7 @@ void CppEmitter::emit_block(std::ostream& os, const ast::BlockExpr& b, int inden
         labeled_bodies_.erase(it);
     }
     os << (label.empty() ? "{\n" : "{ {\n");
+    os << std::exchange(block_prologue_, std::string{});
     for (const auto& s : b.stmts) {
         emit_stmt(os, *s, indent + 1);
     }

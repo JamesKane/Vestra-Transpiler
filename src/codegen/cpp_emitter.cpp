@@ -1400,6 +1400,9 @@ void CppEmitter::emit_func(std::ostream& hdr, std::ostream& src, const ast::Func
         if (p.pattern != nullptr) {
             return std::format("__vstr_arg{}", i);
         }
+        if (p.mode == ast::ParamMode::Sink && runs_deinit(p.type.get())) {
+            return "__vstr_sink_" + p.name;
+        }
         return p.name;
     };
 
@@ -1617,6 +1620,7 @@ void CppEmitter::emit_func(std::ostream& hdr, std::ostream& src, const ast::Func
         }
         hdr << " {\n";
         emit_tuple_param_prologue(hdr);
+        emit_sink_prologue(hdr, f.params, 1);
         if (f.body->kind == ast::NodeKind::BlockExpr) {
             const auto& blk = static_cast<const ast::BlockExpr&>(*f.body);
             for (const auto& s : blk.stmts) {
@@ -1657,6 +1661,7 @@ void CppEmitter::emit_func(std::ostream& hdr, std::ostream& src, const ast::Func
         src << "    __vstr::args_init(argc, argv);\n";
     }
     emit_tuple_param_prologue(src);
+    emit_sink_prologue(src, f.params, 1);
     if (f.body->kind == ast::NodeKind::BlockExpr) {
         const auto& blk = static_cast<const ast::BlockExpr&>(*f.body);
         for (const auto& s : blk.stmts) {
@@ -2403,10 +2408,12 @@ void CppEmitter::emit_struct(std::ostream& hdr, const ast::StructDecl& s) {
                 if (p.type) {
                     emit_type(hdr, *p.type);
                 }
-                hdr << "&& " << p.name;
+                hdr << "&& " << (runs_deinit(p.type.get()) ? "__vstr_sink_" : "") << p.name;
                 break;
             }
         }
+        std::ostringstream sink_pro;
+        emit_sink_prologue(sink_pro, fn.params, 2);
         // §5 a plain method reads its receiver: `const`, so it can be called
         // on a `read` value. `inout func` mutates it; `sink func` consumes it.
         hdr << (fn.recv_mode == ast::FuncDecl::RecvMode::None ? ") const " : ") ");
@@ -2417,7 +2424,7 @@ void CppEmitter::emit_struct(std::ostream& hdr, const ast::StructDecl& s) {
                 // still needs one to be a coroutine.
                 const bool prev_async = current_func_is_async_;
                 current_func_is_async_ = true;
-                hdr << "{\n";
+                hdr << "{\n" << sink_pro.str();
                 for (const auto& st : blk.stmts) {
                     emit_stmt(hdr, *st, 2);
                 }
@@ -2431,6 +2438,7 @@ void CppEmitter::emit_struct(std::ostream& hdr, const ast::StructDecl& s) {
                 hdr << "}";
                 current_func_is_async_ = prev_async;
             } else {
+                block_prologue_ = sink_pro.str();
                 emit_block(hdr, blk, 1);
             }
         } else {
@@ -5727,6 +5735,51 @@ bool CppEmitter::effect_scan(const ast::Expr& e, bool& effect) {
         }
     };
     return walk(walk, e);
+}
+
+}  // namespace vestra::codegen
+
+namespace vestra::codegen {
+
+bool CppEmitter::runs_deinit(const ast::Type* t, int depth) const {
+    if (t == nullptr || depth > 16 || t->kind != ast::NodeKind::NamedType) {
+        return false;
+    }
+    const auto& n = static_cast<const ast::NamedType&>(*t);
+    if (n.path.size() != 1) {
+        return false;
+    }
+    if (const auto it = structs_by_name_.find(n.path[0]); it != structs_by_name_.end()) {
+        if (it->second->deinit_body != nullptr) {
+            return true;
+        }
+        return std::ranges::any_of(it->second->fields, [&](const ast::StructDecl::Field& f) {
+            return runs_deinit(f.type.get(), depth + 1);
+        });
+    }
+    if (const auto it = enums_by_name_.find(n.path[0]); it != enums_by_name_.end()) {
+        for (const auto& c : it->second->cases) {
+            for (const auto& [label, pt] : c.payload) {
+                if (runs_deinit(pt.get(), depth + 1)) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+void CppEmitter::emit_sink_prologue(std::ostream& os,
+                                    const std::vector<ast::Param>& params,
+                                    int indent) {
+    for (const auto& p : params) {
+        if (p.pattern != nullptr || p.mode != ast::ParamMode::Sink || !runs_deinit(p.type.get())) {
+            continue;
+        }
+        write_indent(os, indent);
+        emit_type(os, *p.type);
+        os << " " << p.name << " = std::move(__vstr_sink_" << p.name << ");\n";
+    }
 }
 
 }  // namespace vestra::codegen

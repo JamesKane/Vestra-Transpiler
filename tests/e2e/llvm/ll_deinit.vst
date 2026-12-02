@@ -1,4 +1,4 @@
-// §6, §19 a struct's `deinit` runs once per value, when the value is destroyed: at its scope's exit in reverse declaration order, then its fields in reverse declaration order; not for a value moved out (a local, a field, a match binding's part), and not for one whose construction a `try` abandoned. Each `deinit` prints its id through putchar, so the order shows: prints "21 scope", "3 sink", "4 assign", "76 nested", "98 vec", "a enum", " field 11", "bc binding 13", "df try" (the `try` that leaves runs no deinit; the one that doesn't, f), then "5" at exit. Both backends; run_diff.sh's checked build catches a leak or a double free.
+// §6, §19 a struct's `deinit` runs once per value, when the value is destroyed: at its scope's exit in reverse declaration order, then its fields in reverse declaration order; not for a value moved out (a local, a field, a match binding's part), and not for one whose construction a `try` abandoned. Each `deinit` prints its id through putchar, so the order shows: prints "21 scope", "3 sink", "4 assign", "76 nested", "98 vec", "a enum", "b field 11" (the callee destroys what it takes), "cd binding 13", "f try" (the `try` that leaves runs no deinit; the one that doesn't, f), then "5" at exit. Both backends; run_diff.sh's checked build catches a leak or a double free.
 
 @extern("C")
 func putchar(_ c: Int32) -> Int32
@@ -23,11 +23,14 @@ struct Res {
 }
 
 // Its own deinit, then its fields in reverse: `inner` before nothing else.
+// (This deinit opens the capability itself.)
 struct Outer {
     var inner: Res
     var id: Int32
     deinit {
-        mark(self.id)
+        with Extern {
+            let r = putchar(48 + self.id)
+        }
     }
 }
 
@@ -82,23 +85,17 @@ func payload() using Alloc {
     let t = Slot.empty
 }
 
-// Moved into locals, not to `sink`: the C++ backend passes a `sink`
-// argument as T&&, so a place's deinit runs where the place dies rather
-// than in the callee (SPEC_GAPS §6).
+// A field and a binding moved to `sink`: the callee destroys them.
 func field() using Alloc, Log {
     let p = Pair(a: make(11), b: make(12))
     let kept = p.b
-    let got = p.a
-    println(" field \(got.id)")
+    println(" field \(consume(p.a))")
 }
 
 func binding() using Alloc, Log {
     let s = Slot.full(make(13))
     match s {
-        case .full(let r): {
-            let got = r
-            println(" binding \(got.id)")
-        }
+        case .full(let r): println(" binding \(consume(r))")
         case .empty: println("none")
     }
 }

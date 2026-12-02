@@ -143,6 +143,14 @@ private:
                                 std::string_view qual_prefix);
 
     void emit_block(std::ostream& os, const ast::BlockExpr& b, int indent);
+    // §19 a `sink` parameter whose destruction runs a `deinit` (a struct
+    // with one, or a struct or enum holding one): the callee owns it, so it
+    // moves into a local at the top of the body (the parameter itself is a
+    // T&& named __vstr_sink_<name>), and is destroyed when the callee ends.
+    [[nodiscard]] bool runs_deinit(const ast::Type* t, int depth = 0) const;
+    void emit_sink_prologue(std::ostream& os, const std::vector<ast::Param>& params, int indent);
+    // Written by emit_block right after its `{` (a method's sink prologue).
+    std::string block_prologue_;
     void emit_stmt(std::ostream& os, const ast::Stmt& s, int indent);
     void emit_expr(std::ostream& os, const ast::Expr& e);
     // §10 move-on-consume: emit `e`, wrapping it in std::move when `e` is a

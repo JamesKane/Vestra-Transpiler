@@ -403,6 +403,21 @@ StmtPtr clone(const Stmt& s) {
         n->label = static_cast<const ContinueStmt&>(s).label;
         return with_range(std::move(n), s);
     }
+    case NodeKind::WithStmt: {
+        // §14 `with Cap { … }` (a `deinit` body is cloned into its method).
+        const auto& w = static_cast<const WithStmt&>(s);
+        auto n = std::make_unique<WithStmt>();
+        for (const auto& b : w.bindings) {
+            WithBinding c;
+            c.name = b.name;
+            c.cap_type = clt(b.cap_type);
+            c.type_annotation = clt(b.type_annotation);
+            c.value = cl(b.value);
+            n->bindings.push_back(std::move(c));
+        }
+        n->body = cl(w.body);
+        return with_range(std::move(n), s);
+    }
     default: {
         // Best-effort: wrap a placeholder so the tree stays well-formed.
         auto n = std::make_unique<ExprStmt>();
