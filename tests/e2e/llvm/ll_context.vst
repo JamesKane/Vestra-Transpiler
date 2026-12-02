@@ -1,0 +1,24 @@
+// §14.14 hosted, a Context is the C++ prelude's 256 bytes: Context.start records the task's entry and its stack top in the first two words, and Scheduler.swapContext does nothing (there is no switching to do on a host). Prints "entry true", "stack 4096", "swapped". Both backends.
+
+@noinit static slot: Context
+@noinit static other: Context
+
+func task() -> Never {
+    while true { }
+}
+
+func word(_ off: UInt64) using RawMemory -> UInt64 {
+    let p: Ptr[UInt64] = Ptr.unchecked(fromAddress: (&slot).address + off)
+    return p.value
+}
+
+func main() using Log, Alloc, Asm, RawMemory -> Int32 {
+    let s: MutPtr[Context] = MutPtr.unchecked(fromAddress: (&slot).address)
+    s.value = Context.start(entry: task, stack: 4096)
+    println("entry \(word(0) != 0)")
+    println("stack \(word(8))")
+    let o: MutPtr[Context] = MutPtr.unchecked(fromAddress: (&other).address)
+    Scheduler.swapContext(saving: o, loading: s)
+    println("swapped")
+    return 0
+}

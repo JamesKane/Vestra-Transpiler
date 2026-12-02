@@ -1,0 +1,19 @@
+// §14.14 Context and Scheduler.swapContext in the freestanding profile: a task's register image made by Context.start (its entry, its 16-aligned stack top, interrupts unmasked) and swapped in and out of `@noinit` slots by the target's naked save / restore. Built for aarch64, x86_64 and riscv64, not run.
+
+@noinit static mainTask: Context
+@noinit static workerTask: Context
+@noinit static workerStack: [512]UInt64
+
+func worker() using Asm, RawMemory -> Never {
+    let me: MutPtr[Context] = MutPtr.unchecked(fromAddress: (&workerTask).address)
+    let main: Ptr[Context] = &mainTask
+    Scheduler.swapContext(saving: me, loading: main)
+    while true { }
+}
+
+public func startWorker() using Asm, RawMemory {
+    let w: MutPtr[Context] = MutPtr.unchecked(fromAddress: (&workerTask).address)
+    w.value = Context.start(entry: worker, stack: (&workerStack).address + 4096)
+    let m: MutPtr[Context] = MutPtr.unchecked(fromAddress: (&mainTask).address)
+    Scheduler.swapContext(saving: m, loading: w)
+}

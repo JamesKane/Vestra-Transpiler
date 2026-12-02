@@ -5871,6 +5871,8 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
             "ll_atomic|debug|handled"
             "ll_machine|debug|filled 7 7 2 3"
             "ll_sysreg|debug|5 7 9 0"
+            "ll_context|debug|swapped"
+            "ll_context|release|swapped"
             "ll_sysreg|release|5 7 9 0"
             "ll_machine|release|filled 7 7 2 3"
             "ll_atomic|release|handled"
@@ -6032,6 +6034,12 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
             NAME    e2e_llvm_fs_machine_${fsa}
             COMMAND sh ${e2e_llvm_src}/fs_build.sh $<TARGET_FILE:vestra> ${CMAKE_CXX_COMPILER}
                     ${e2e_llvm_src}/fs_machine.vst ${e2e_llvm_dir}/fs_machine_${fsa}
+                    ${fstriple} ${fs_mode_${fstriple}} "${fsextra}" --target=${fsa})
+        # §14.14 Context.start and the naked context switch, per target.
+        add_test(
+            NAME    e2e_llvm_fs_context_${fsa}
+            COMMAND sh ${e2e_llvm_src}/fs_build.sh $<TARGET_FILE:vestra> ${CMAKE_CXX_COMPILER}
+                    ${e2e_llvm_src}/fs_context.vst ${e2e_llvm_dir}/fs_context_${fsa}
                     ${fstriple} ${fs_mode_${fstriple}} "${fsextra}" --target=${fsa})
     endforeach()
 

@@ -192,7 +192,11 @@ gated register is followed by the post-write barrier (`isb`,
 `sfence.vma`, a fence) outside a `@no_auto_barrier` function. Functions
 take `@inline`, `@section`, `@weak`, `@visibility`, `@kernel_init` (a
 sema rule) and `@stack_protector` (as the C++ backend: no per-function
-canary).
+canary). `Context` is 256 bytes (16-aligned as a static);
+`Scheduler.swapContext` is a no-op hosted and, freestanding, a naked
+function with the C++ prelude's save / restore (fs_build.sh diffs the
+two disassemblies instruction for instruction); `Context.start` builds
+the register image. A function used as a value is its address.
 Anything else, and any build with imports, is reported as not lowered
 yet. 3.2 is done; a struct across the C ABI and `@repr` (3.1)
 and `derive` are reported. Next in 3.1:

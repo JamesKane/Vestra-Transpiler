@@ -102,6 +102,9 @@ std::string operand(const Operand& o) {
     if (o.kind == Operand::Kind::GlobalAddr) {
         return std::format("@\"{}\"", g_module->globals[o.temp].symbol);
     }
+    if (o.kind == Operand::Kind::FuncAddr) {
+        return std::format("@\"{}\"", g_module->functions[o.temp].symbol);
+    }
     if (o.kind == Operand::Kind::Temp) {
         return std::format("%t{}", o.temp);
     }
@@ -1451,6 +1454,90 @@ private:
         }
     }
 
+    // §14.14 Context (256 bytes) and Scheduler.swapContext, as the C++
+    // preludes: hosted, swapping does nothing and Context.start records the
+    // entry and the stack in the first two words; freestanding, a naked
+    // function saves the callee-saved registers, the stack pointer, the
+    // resume PC and the interrupt mask into *save and loads them from
+    // *load (the same asm), and Context.start builds the register image
+    // that starts `entry` on the 16-aligned stack top, interrupts unmasked.
+    static constexpr std::string_view kSwapA64 =
+        "stp x19, x20, [x0, #0]\\0Astp x21, x22, [x0, #16]\\0Astp x23, x24, [x0, #32]\\0A"
+        "stp x25, x26, [x0, #48]\\0Astp x27, x28, [x0, #64]\\0Astp x29, x30, [x0, #80]\\0A"
+        "mov x9, sp\\0Amrs x10, daif\\0Astp x9, x10, [x0, #96]\\0Aldp x19, x20, [x1, #0]\\0A"
+        "ldp x21, x22, [x1, #16]\\0Aldp x23, x24, [x1, #32]\\0Aldp x25, x26, [x1, #48]\\0A"
+        "ldp x27, x28, [x1, #64]\\0Aldp x29, x30, [x1, #80]\\0Aldp x9, x10, [x1, #96]\\0A"
+        "mov sp, x9\\0Amsr daif, x10\\0Aret";
+    static constexpr std::string_view kSwapX86 =
+        "mov %rbx, 0(%rdi)\\0Amov %rbp, 8(%rdi)\\0Amov %r12, 16(%rdi)\\0Amov %r13, 24(%rdi)\\0A"
+        "mov %r14, 32(%rdi)\\0Amov %r15, 40(%rdi)\\0Alea 8(%rsp), %rax\\0Amov %rax, 48(%rdi)\\0A"
+        "mov (%rsp), %rax\\0Amov %rax, 56(%rdi)\\0Apushfq\\0Apop %rax\\0Amov %rax, 64(%rdi)\\0A"
+        "mov 0(%rsi), %rbx\\0Amov 8(%rsi), %rbp\\0Amov 16(%rsi), %r12\\0Amov 24(%rsi), %r13\\0A"
+        "mov 32(%rsi), %r14\\0Amov 40(%rsi), %r15\\0Amov 64(%rsi), %rax\\0Apush %rax\\0Apopfq\\0A"
+        "mov 48(%rsi), %rsp\\0Ajmp *56(%rsi)";
+    static constexpr std::string_view kSwapRv =
+        "sd ra, 0(a0)\\0Asd sp, 8(a0)\\0Asd s0, 16(a0)\\0Asd s1, 24(a0)\\0Asd s2, 32(a0)\\0A"
+        "sd s3, 40(a0)\\0Asd s4, 48(a0)\\0Asd s5, 56(a0)\\0Asd s6, 64(a0)\\0Asd s7, 72(a0)\\0A"
+        "sd s8, 80(a0)\\0Asd s9, 88(a0)\\0Asd s10, 96(a0)\\0Asd s11, 104(a0)\\0A"
+        "csrr t0, sstatus\\0Aandi t0, t0, 2\\0Asd t0, 112(a0)\\0Ald ra, 0(a1)\\0Ald sp, 8(a1)\\0A"
+        "ld s0, 16(a1)\\0Ald s1, 24(a1)\\0Ald s2, 32(a1)\\0Ald s3, 40(a1)\\0Ald s4, 48(a1)\\0A"
+        "ld s5, 56(a1)\\0Ald s6, 64(a1)\\0Ald s7, 72(a1)\\0Ald s8, 80(a1)\\0Ald s9, 88(a1)\\0A"
+        "ld s10, 96(a1)\\0Ald s11, 104(a1)\\0Acsrci sstatus, 2\\0Ald t0, 112(a1)\\0A"
+        "csrs sstatus, t0\\0Aret";
+    void emit_context() {
+        if (runtime_used_.contains("__vstr_swap_context")) {
+            const std::string_view text = !m_.freestanding         ? ""
+                                          : m_.arch == "aarch64"   ? kSwapA64
+                                          : m_.arch == "x86_64"    ? kSwapX86
+                                          : m_.arch == "riscv64"   ? kSwapRv
+                                                                   : "";
+            if (text.empty()) {
+                os_ << "\ndefine internal void @__vstr_swap_context(ptr %save, ptr %load) {\n"
+                       "entry:\n  ret void\n}\n";
+            } else {
+                os_ << "\ndefine internal void @__vstr_swap_context(ptr %save, ptr %load) naked "
+                       "noinline {\nentry:\n"
+                    << std::format("  call void asm sideeffect \"{}\", \"\"()\n", text)
+                    << "  unreachable\n}\n";
+            }
+        }
+        if (runtime_used_.contains("__vstr_context_start")) {
+            // (word offset, value) pairs into the 256-byte image.
+            std::string puts;
+            auto put = [&](int off, std::string_view v) {
+                puts += std::format("  %w{0} = getelementptr i8, ptr %c, i64 {0}\n"
+                                    "  store i64 {1}, ptr %w{0}, align 1\n",
+                                    off, v);
+            };
+            std::string pre = "  %pc = ptrtoint ptr %fn to i64\n"
+                              "  %top = and i64 %stack, -16\n";
+            if (!m_.freestanding) {
+                put(0, "%pc");
+                put(8, "%stack");
+            } else if (m_.arch == "aarch64") {
+                put(88, "%pc");
+                put(96, "%top");
+                put(104, "0");
+            } else if (m_.arch == "x86_64") {
+                pre += "  %ret = sub i64 %top, 8\n";
+                put(48, "%ret");
+                put(56, "%pc");
+                put(64, "514");
+            } else if (m_.arch == "riscv64") {
+                put(0, "%pc");
+                put(8, "%top");
+                put(112, "2");
+            }
+            os_ << "\ndefine internal [256 x i8] @__vstr_context_start(ptr %fn, i64 %stack) {\n"
+                   "entry:\n"
+                   "  %c = alloca [256 x i8], align 16\n"
+                   "  store [256 x i8] zeroinitializer, ptr %c\n"
+                << pre << puts
+                << "  %v = load [256 x i8], ptr %c\n"
+                   "  ret [256 x i8] %v\n}\n";
+        }
+    }
+
     void emit_machine() {
         static constexpr std::string_view names[] = {
             "__vstr_nop",      "__vstr_cfence",   "__vstr_mbar",     "__vstr_sbar",
@@ -1472,6 +1559,7 @@ private:
             os_ << "\n" << machine_body(n);
         }
         emit_sysregs();
+        emit_context();
         for (std::size_t k = 0; k < machine_msgs_.size(); ++k) {
             os_ << std::format("\n@.vstr.mm.{} = private unnamed_addr constant [{} x i8] c\"{}\"\n", k,
                                machine_msgs_[k].size(), c_string(machine_msgs_[k]));

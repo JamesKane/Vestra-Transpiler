@@ -76,4 +76,20 @@ if [ -n "$insns" ]; then
         exit 1
     fi
 fi
+# §14.14 the context switch, instruction for instruction, where both have one.
+csym=$(nm "$dir/cpp/$stem.o" | awk '/scheduler_swap_context/ {print $NF; exit}')
+if [ -n "$csym" ] && nm "$dir/ll/$stem.O0.o" | grep -q __vstr_swap_context; then
+    swap_text() {
+        objdump -d --no-show-raw-insn --disassemble-symbols="$2" "$1" \
+            | grep -E '^[[:space:]]+[0-9a-f]+:' \
+            | sed -E 's/^[[:space:]]*[0-9a-f]+:[[:space:]]*//; s/[[:space:]]+/ /g' \
+            | grep -vE '^nop'  # alignment padding after the function
+    }
+    swap_text "$dir/cpp/$stem.o" "$csym" >"$dir/swap.cpp"
+    swap_text "$dir/ll/$stem.O0.o" __vstr_swap_context >"$dir/swap.ll"
+    if [ ! -s "$dir/swap.cpp" ] || ! diff "$dir/swap.cpp" "$dir/swap.ll"; then
+        echo "fs_build: swapContext differs from the C++ freestanding object's"
+        exit 1
+    fi
+fi
 exit 0

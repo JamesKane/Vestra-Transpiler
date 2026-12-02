@@ -1491,6 +1491,9 @@ private:
         }
         if (t->kind() == sema::TypeKind::Struct) {
             const auto* d = t->nominal_decl();
+            if (const auto c = builtin_context(d)) {
+                return c;
+            }
             auto it = d != nullptr && d->kind == ast::NodeKind::Struct && t->parts().empty()
                           ? struct_index_.find(static_cast<const ast::StructDecl*>(d))
                           : struct_index_.end();
@@ -1560,6 +1563,11 @@ private:
             if (n.path.size() == 1 && n.path[0] == "Box" && n.type_args.size() == 1) {
                 const auto e = ty_of_sig(n.type_args[0].get());
                 return e ? box_of(*e) : std::nullopt;
+            }
+            // §14.14 the builtin `Context`, when the unit names none.
+            if (n.path.size() == 1 && n.path[0] == "Context" && n.type_args.empty()
+                && !struct_names_.contains("Context")) {
+                return Ty::array(intern(Ty::integer(8, false)), 256, false);
             }
             // §A4 `Atomic[T]`, as ty_of_type maps it.
             if (n.path.size() == 1 && n.path[0] == "Atomic" && n.type_args.size() == 1) {
@@ -2736,6 +2744,17 @@ private:
                                          : std::nullopt;
     }
 
+    // §14.14 the builtin `Context` (no user struct of that name): an opaque
+    // 256-byte register image, as both C++ preludes size it.
+    std::optional<Ty> builtin_context(const ast::Decl* d) {
+        if (d == nullptr || d->kind != ast::NodeKind::Struct
+            || static_cast<const ast::StructDecl*>(d)->name != "Context"
+            || struct_index_.contains(static_cast<const ast::StructDecl*>(d))) {
+            return std::nullopt;
+        }
+        return Ty::array(intern(Ty::integer(8, false)), 256, false);
+    }
+
     // §A4 a builtin enum with no payloads (`MemoryOrder`, `TlbScope`, ...),
     // named outside the unit: an enum of tags like any other.
     std::optional<Ty> builtin_enum(const ast::EnumDecl& d) {
@@ -2804,6 +2823,13 @@ private:
                 return;
             }
             g.align = static_cast<std::uint32_t>(*n);
+        }
+        // §14.14 a Context slot is 16-aligned (its saved stack pointer).
+        if (sd.type != nullptr && sd.type->kind == ast::NodeKind::NamedType
+            && static_cast<const ast::NamedType&>(*sd.type).path.size() == 1
+            && static_cast<const ast::NamedType&>(*sd.type).path[0] == "Context"
+            && !struct_names_.contains("Context")) {
+            g.align = std::max<std::uint32_t>(g.align, 16);
         }
         if (!sd.noinit && sd.value != nullptr) {
             const auto init = static_init(*sd.value, *t);
@@ -2994,6 +3020,17 @@ private:
             return Operand::imm_of(static_cast<const ast::BoolLit&>(e).value ? 1 : 0,
                                    Ty::boolean());
         case ast::NodeKind::IdentExpr:
+            {
+                // §7 a function used as a value: its address.
+                const auto* sym = res_.symbol_of(&e);
+                if (sym != nullptr && sym->kind == sema::SymbolKind::Func && sym->decl != nullptr
+                    && sym->decl->kind == ast::NodeKind::Func) {
+                    if (const auto it = func_index_.find(static_cast<const ast::FuncDecl*>(sym->decl));
+                        it != func_index_.end()) {
+                        return Operand::func_addr(it->second);
+                    }
+                }
+            }
             return lower_name(res_.symbol_of(&e), e.range);
         case ast::NodeKind::SelfExpr: {
             const auto t = sema_ty(e);
@@ -4056,6 +4093,9 @@ private:
             if (auto r = sysreg_call(c, static_cast<const ast::MemberExpr&>(callee))) {
                 return *r;
             }
+            if (auto r = context_call(c, static_cast<const ast::MemberExpr&>(callee))) {
+                return *r;
+            }
             if (auto r = box_new(c, static_cast<const ast::MemberExpr&>(callee))) {
                 return *r;
             }
@@ -4257,6 +4297,37 @@ private:
             return load(r);
         }
         return unsupported(c.range, std::format("the atomic operation `{}`", name));
+    }
+
+    // §14.14 `Context.start(entry: f, stack: top)` and
+    // `Scheduler.swapContext(saving: s, loading: l)`: calls to the module
+    // functions the emitter defines for the build. Nothing otherwise.
+    std::optional<Operand> context_call(const ast::CallExpr& c, const ast::MemberExpr& m) {
+        if (m.base->kind != ast::NodeKind::IdentExpr) {
+            return std::nullopt;
+        }
+        const auto& base = static_cast<const ast::IdentExpr&>(*m.base);
+        if (base.name == "Context" && m.member == "start" && c.args.size() == 2
+            && !struct_names_.contains("Context")) {
+            const Operand entry = lower_expr(*c.args[0].value, std::nullopt);
+            if (entry.kind != Operand::Kind::FuncAddr) {
+                return unsupported(c.args[0].value->range, "a task entry that isn't a function");
+            }
+            const Operand stack = lower_as(*c.args[1].value, Ty::integer(64, false));
+            return rt("__vstr_context_start", Ty::array(intern(Ty::integer(8, false)), 256, false),
+                      {entry, stack});
+        }
+        if (base.name == "Scheduler" && m.member == "swapContext" && c.args.size() == 2) {
+            const Operand save = lower_as(*c.args[0].value, Ty::ptr());
+            const Operand load = lower_as(*c.args[1].value, Ty::ptr());
+            if (mod_.freestanding && mod_.arch != "aarch64" && mod_.arch != "x86_64"
+                && mod_.arch != "riscv64") {
+                return unsupported(c.range, "swapContext for this target");
+            }
+            rt("__vstr_swap_context", Ty::void_(), {save, load});
+            return Operand::imm_of(0, Ty::void_());
+        }
+        return std::nullopt;
     }
 
     // §14.12 `Sysreg.X.read()` / `Sysreg.X.write(v)`: a call to the

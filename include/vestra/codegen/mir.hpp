@@ -102,8 +102,9 @@ using BlockId = std::uint32_t;
 
 // An instruction operand: a temporary or an immediate of type `ty`.
 struct Operand {
-    // GlobalAddr: the address of Module::globals[temp].
-    enum class Kind : std::uint8_t { Temp, Imm, SlotAddr, GlobalAddr };
+    // GlobalAddr: the address of Module::globals[temp]; FuncAddr: of
+    // Module::functions[temp] (a function used as a value).
+    enum class Kind : std::uint8_t { Temp, Imm, SlotAddr, GlobalAddr, FuncAddr };
     Kind kind = Kind::Imm;
     Temp temp = 0;
     std::int64_t imm = 0;  // two's complement in `ty`'s width; a Str: Module::strings index
@@ -115,6 +116,7 @@ struct Operand {
     static Operand imm_of(std::int64_t v, Ty ty) { return {Kind::Imm, 0, v, ty, 0}; }
     static Operand addr_of(Slot s) { return {Kind::SlotAddr, s, 0, Ty::ptr()}; }
     static Operand global_addr(std::uint32_t g) { return {Kind::GlobalAddr, g, 0, Ty::ptr()}; }
+    static Operand func_addr(std::uint32_t f) { return {Kind::FuncAddr, f, 0, Ty::ptr()}; }
     static Operand str_of(std::uint32_t index, std::uint64_t len) {
         return {Kind::Imm, 0, index, Ty::str(), 0, len};
     }
