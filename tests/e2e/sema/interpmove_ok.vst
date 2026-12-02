@@ -1,0 +1,16 @@
+// §19.2 an interpolation's splices are operands like any other: a splice that only reads, a `copy` spliced and moved, and a value moved in its last splice are all fine.
+
+func take(_ s: sink String) -> Int64 { return s.len() }
+
+func main() using Alloc, Log -> Int32 {
+    let a: String = "hi"
+    println("\(a) \(take(copy a))")
+    println(a)
+    let b: String = "yo"
+    println("\(b.len()) \(take(b))")
+    var c: String = "c"
+    println("\(take(c))")
+    c = "again"
+    println("\(c)")
+    return 0
+}

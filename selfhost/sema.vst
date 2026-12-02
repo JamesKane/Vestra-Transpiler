@@ -6227,7 +6227,17 @@ func ownExpr(_ env: inout OwnEnv, _ e: Nd) using Alloc {
         case .addrOf(let x): ownBoxed(env, x)
         case .arg(let l, let io, let v): ownBoxed(env, v)
         case .doCatchE(let db, let en, let et, let cb): ownDoCatch(env, db, cb)
+        case .interpE(let parts, let xs): ownInterp(env, xs)
         default: noop()
+    }
+}
+
+// §19.2 an interpolation's splices are evaluated like any other operands.
+func ownInterp(_ env: inout OwnEnv, _ xs: Vec[Nd]) using Alloc {
+    var i: Int = 0
+    while i < xs.len() {
+        ownExpr(env, xs.get(i) ?? Nd.wildcard)
+        i += 1
     }
 }
 

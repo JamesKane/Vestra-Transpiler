@@ -50,7 +50,7 @@ func main() using Log, Alloc -> Int32 {
     var v: Vec[Ptr[UInt32]?] = Vec.new()
     v.push(a)
     v.push(nil)
-    v.push(n.next)
+    v.push(copy n.next)
     var count: Int32 = 0
     for x in v {
         count += held(x)

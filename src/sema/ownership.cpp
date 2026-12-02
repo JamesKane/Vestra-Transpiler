@@ -527,6 +527,15 @@ void OwnershipChecker::check_expr(const ast::Expr& e) {
     case ast::NodeKind::ClosureExpr:
         check_closure(static_cast<const ast::ClosureExpr&>(e));
         break;
+    case ast::NodeKind::InterpStringExpr:
+        // §19.2 a splice is evaluated like any other operand: a move in it
+        // moves, and a moved value can't be spliced.
+        for (const auto& seg : static_cast<const ast::InterpStringExpr&>(e).segments) {
+            if (seg.expr) {
+                check_expr(*seg.expr);
+            }
+        }
+        break;
     default:
         // Literals / SelfExpr / LeadingDotExpr / etc. have no
         // binding uses we model in phase 1.

@@ -1,0 +1,41 @@
+// §19.2 an interpolation's splices are operands like any other: a move inside one moves the value, and a moved value or an ended binding can't be spliced.
+
+func take(_ s: sink String) -> Int64 { return s.len() }
+
+enum Msg {
+    case text(String)
+    case none
+}
+
+func movedInSplice() using Alloc, Log {
+    let a: String = "hi"
+    println("\(take(a))")
+    println(a)
+}
+
+func splicedAfterMove() using Alloc, Log {
+    let b: String = "yo"
+    let n = take(b)
+    println("\(b) \(n)")
+}
+
+func twiceInOne() using Alloc, Log {
+    let c: String = "c"
+    println("\(take(c)) \(take(c))")
+}
+
+func endedBinding(_ m: inout Msg) using Alloc, Log {
+    match m {
+        case .text(let s): {
+            m = .none
+            println("got \(s)")
+        }
+        default: { }
+    }
+}
+
+func main() using Alloc, Log -> Int32 {
+    var m = Msg.text("x")
+    endedBinding(&m)
+    return 0
+}
