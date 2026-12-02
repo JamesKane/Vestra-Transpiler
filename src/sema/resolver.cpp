@@ -158,6 +158,12 @@ void Resolution::set_pattern_type(const ast::Pattern* p, TypePtr t) {
 bool Resolution::needs_string_coercion(const ast::Expr* e) const {
     return string_coercions_.contains(e);
 }
+bool Resolution::is_move(const ast::Expr* e) const {
+    return moves_.contains(e);
+}
+void Resolution::set_moves(std::unordered_set<const ast::Expr*> moves) {
+    moves_ = std::move(moves);
+}
 void Resolution::mark_string_coercion(const ast::Expr* e) {
     string_coercions_.insert(e);
 }

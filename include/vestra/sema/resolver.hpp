@@ -49,6 +49,13 @@ public:
     [[nodiscard]] bool needs_string_coercion(const ast::Expr* e) const;
     void mark_string_coercion(const ast::Expr* e);
 
+    // §19.2 the places the ownership checker found moved (a non-trivial
+    // binding passed to `sink`, returned, bound by `let` / `var`, put into a
+    // constructor), parentheses stripped. The LLVM backend moves an owned
+    // local's value out at these and copies at every other by-value use.
+    [[nodiscard]] bool is_move(const ast::Expr* e) const;
+    void set_moves(std::unordered_set<const ast::Expr*> moves);
+
     // §14.9.1 an ordering held in a variable can't be judged at compile
     // time, so codegen checks it where it's used: a load's ordering (which
     // can't release), a store's (which can't acquire), and a CAS call with a
@@ -119,6 +126,7 @@ private:
     std::unordered_map<const ast::Expr*, std::string> qualified_names_;
     std::unordered_map<const ast::Expr*, std::vector<const Symbol*>> view_captures_;
     std::unordered_set<const ast::Expr*> string_coercions_;
+    std::unordered_set<const ast::Expr*> moves_;
     std::unordered_map<const ast::Expr*, OrderingGuard> ordering_guards_;
     std::unordered_set<const ast::CallExpr*> cas_guarded_;
     std::unordered_set<const ast::Pattern*> optional_patterns_;
@@ -190,6 +198,8 @@ public:
     [[nodiscard]] ExportMap public_exports();
 
     [[nodiscard]] const Resolution& resolution() const noexcept { return resolution_; }
+    // For the checkers that run after resolution and leave facts for codegen.
+    [[nodiscard]] Resolution& resolution_mut() noexcept { return resolution_; }
 
     // §4 `x.to[T]()` / `x.toWrapping[T]()`: the callee's `x.to` member
     // expression, or nullptr when `c` is not one.

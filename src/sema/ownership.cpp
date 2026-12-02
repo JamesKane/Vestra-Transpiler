@@ -677,6 +677,11 @@ void OwnershipChecker::consume_place(const ast::Expr& e, diag::SourceRange site)
     }
     it->second.state = State::Consumed;
     it->second.consume_site = site;
+    const ast::Expr* moved = &e;
+    while (moved->kind == ast::NodeKind::ParenExpr) {
+        moved = static_cast<const ast::ParenExpr&>(*moved).inner.get();
+    }
+    moves_.insert(moved);
 }
 
 std::optional<std::string> OwnershipChecker::field_path(const ast::Expr& e,

@@ -52,6 +52,8 @@ public:
     OwnershipChecker& operator=(const OwnershipChecker&) = delete;
 
     void check();
+    // §19.2 the places check() found moved, for Resolution::set_moves.
+    [[nodiscard]] std::unordered_set<const ast::Expr*> take_moves() { return std::move(moves_); }
 
 private:
     // NOLINTNEXTLINE(performance-enum-size)
@@ -239,6 +241,7 @@ private:
     // itself adds nothing on the way back in (without this a recursive enum
     // with many self-referencing payloads branches exponentially).
     mutable std::vector<const ast::Decl*> nc_seen_;
+    std::unordered_set<const ast::Expr*> moves_;
     struct SeenGuard {
         std::vector<const ast::Decl*>& seen;
         SeenGuard(std::vector<const ast::Decl*>& s, const ast::Decl* d) : seen(s) { seen.push_back(d); }

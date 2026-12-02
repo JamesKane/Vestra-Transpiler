@@ -1335,6 +1335,21 @@ private:
         return sym != nullptr && locals_.contains(sym);
     }
 
+    // The slot of a named local that an open scope drops (a `let` / `var`,
+    // a `sink` parameter), or nothing.
+    std::optional<Slot> owned_slot(const ast::Expr& e) {
+        const auto s = slot_of(e);
+        if (!s) {
+            return std::nullopt;
+        }
+        for (const auto& scope : scopes_) {
+            if (std::ranges::find(scope, *s) != scope.end()) {
+                return s;
+            }
+        }
+        return std::nullopt;
+    }
+
     // The slot of a named local, or nothing.
     std::optional<Slot> slot_of(const ast::Expr& e) {
         const auto& x = strip_parens(e);
@@ -2069,9 +2084,16 @@ private:
                 }
                 return rt("__vstr_string_from_view", Ty::string(), {view});
             }
-            // A named String used by value is copied, as the C++ backend's
-            // std::string is (a moved-from one is never read again).
+            // §19.2 a local this function owns, where sema found it moved,
+            // is moved out: its slot is left empty, so whatever drops it
+            // later (its scope's end, an assignment) drops nothing. Any
+            // other named value used by value is copied: a read parameter,
+            // `self`, a field, an element, and a binding, which aliases its
+            // scrutinee's bits.
             if (is_place(e)) {
+                if (const auto s = owned_slot(e); s && res_.is_move(&strip_parens(e))) {
+                    return take(*s);
+                }
                 return copy_of(lower_borrow(e));
             }
         }

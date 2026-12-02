@@ -734,6 +734,7 @@ int run_build(const BuildOptions& opts, std::ostream& out, std::ostream& err) {
             }
             sema::OwnershipChecker ownership(unit, resolver.resolution(), rep);
             ownership.check();
+            resolver.resolution_mut().set_moves(ownership.take_moves());
             sema::ExclusivityChecker exclusivity(unit, resolver.resolution(), rep);
             exclusivity.check();
             sema::CapabilityChecker capability(unit, resolver.resolution(), rep);
@@ -869,6 +870,7 @@ int run_check(const std::filesystem::path& input,
         if (!rep.has_errors()) {
             sema::OwnershipChecker ownership(unit, resolver.resolution(), rep);
             ownership.check();
+            resolver.resolution_mut().set_moves(ownership.take_moves());
             sema::ExclusivityChecker exclusivity(unit, resolver.resolution(), rep);
             exclusivity.check();
             sema::CapabilityChecker capability(unit, resolver.resolution(), rep);

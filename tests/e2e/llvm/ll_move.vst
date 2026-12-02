@@ -1,0 +1,91 @@
+// §19.2 an owned local that sema finds moved (passed to `sink`, returned, bound by `let`, put into a constructor) is moved out, not copied: the LLVM backend leaves its slot empty, so its scope's drop (or an assignment's) frees nothing, on a path that moved it and one that didn't alike. Uses sema doesn't count as moves (an `if` branch's value, a match binding) still copy. Both backends; run_diff.sh's checked build catches a leak or a double free.
+
+enum Err {
+    case bad
+}
+
+struct Pair {
+    var a: String
+    var b: String
+}
+
+enum Msg {
+    case two(String, String)
+    case none
+}
+
+func take(_ s: sink String) -> Int64 { return s.len() }
+
+func pass(_ s: sink String) -> String { return s }
+
+func word(_ n: Int32) using Alloc throws(Err) -> String {
+    if n < 0 {
+        throw .bad
+    }
+    return "w\(n)"
+}
+
+func both(_ a: sink String, _ b: sink String) -> Int64 { return a.len() + b.len() }
+
+// A move before a `try` that leaves in the same call: the moved value is
+// the callee's argument, held until the call, and dropped once on the way out.
+func early(_ n: Int32) using Alloc throws(Err) -> Int64 {
+    let s: String = "early"
+    return both(s, try word(n))
+}
+
+func branchy(_ c: Bool) using Alloc -> Int64 {
+    let s: String = "branch"
+    if c {
+        return take(s)
+    }
+    return 0
+}
+
+func main() using Alloc, Log -> Int32 {
+    // Moved on one path only, then the scope ends.
+    println("\(branchy(true)) \(branchy(false))")
+    // Moved, assigned again, read.
+    var a: String = "first"
+    let n = take(a)
+    a = "second"
+    println("\(n) \(a)")
+    // A `sink` parameter passed on, and a `let` move.
+    let p = pass(pass("relay"))
+    let q = p
+    println(q)
+    // A local made and moved in each turn of a loop.
+    var total: Int64 = 0
+    var i: Int32 = 0
+    while i < 3 {
+        let w: String = "loop\(i)"
+        total += take(w)
+        i += 1
+    }
+    println("\(total)")
+    // A move, then a `try` in the same call that leaves.
+    let e = try? early(1)
+    let f = try? early(-1)
+    println("\(e ?? -1) \(f ?? -1)")
+    // A struct, an enum and a Vec of owned elements, moved.
+    let x: String = "x"
+    let y: String = "y"
+    let pr = Pair(a: x, b: y)
+    let pr2 = pr
+    var v: Vec[Pair] = Vec.new()
+    v.push(pr2)
+    let v2 = v
+    let m = Msg.two("left", "right")
+    let m2 = m
+    println("\(v2.len()) \(v2[0].a)\(v2[0].b)")
+    // A binding of an owned local's payload, moved: the local is moved
+    // with it (sema), and the backend copies the binding, dropping m2 whole.
+    match m2 {
+        case .two(let l, let r): println("\(take(l)) \(r)")
+        case .none: println("none")
+    }
+    // A move inside an interpolation's splice.
+    let z: String = "splice"
+    println("moved \(take(z))")
+    return 0
+}

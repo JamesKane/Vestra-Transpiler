@@ -133,13 +133,18 @@ third, `--llvm-checks` build runs under ASan with a leak count, so a
 double free, a use after free or a leak fails it).
 
 A named owned value (a `String`, a `Vec`, a struct or enum that owns
-memory) used by value is **copied** in the LLVM backend, as the C++
-backend's `std::string` is. That is a stand-in: sema already treats such a
-use as a move, so a moved-from value is never read again and the copy is
-only wasted work. It can't carry over to `Box`, a type with `deinit`, or a
-`linear` type, which can't be copied; those need moves driven by sema's
-consumption facts, with a drop flag where a value is moved on some paths
-only. An owned value made partway through an expression sits in a
+memory) that sema finds moved (the ownership checker's consumption facts,
+`Resolution::is_move`) is **moved** when it is a local the function owns
+(a `let` / `var`, a `sink` parameter): its slot is left empty, and an
+empty slot is the drop flag, so a scope that moved it on some paths only
+drops nothing on those. Any other use by value still **copies**: a field
+(`take(u.name)`), a `match` / `if let` binding (it aliases its
+scrutinee's bits, so the scrutinee drops whole), an element, and the
+uses sema doesn't count as moves (`if c { a } else { b }`). That is
+enough for the types the backend has; `Box`, a type with `deinit` and a
+`linear` type (3.3) can't be copied, so they need field and binding
+moves too: zeroing the part in place, which an all-zero enum or struct
+already drops as nothing. An owned value made partway through an expression sits in a
 statement temporary until its consumer takes it, so a `try` that leaves
 later in the expression drops it (the only way out mid-expression today:
 sema types a branch that returns, breaks or continues as Unit, so such a
