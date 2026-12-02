@@ -148,6 +148,7 @@ void OwnershipChecker::check_stmt(const ast::Stmt& s) {
             break;
         }
         if (l.value) {
+            used_tail_ = branchy(*l.value);
             check_expr(*l.value);
             // §5 — `let c = b` moves a non-trivial place: ownership transfers
             // to the new binding, so `b` is consumed (use `copy b` to keep
@@ -161,6 +162,7 @@ void OwnershipChecker::check_stmt(const ast::Stmt& s) {
     case ast::NodeKind::VarStmt: {
         const auto& v = static_cast<const ast::VarStmt&>(s);
         if (v.value) {
+            used_tail_ = branchy(*v.value);
             check_expr(*v.value);
             reject_move_out(*v.value, v.value->range);
             consume_place(*v.value, v.value->range);
@@ -175,6 +177,7 @@ void OwnershipChecker::check_stmt(const ast::Stmt& s) {
     case ast::NodeKind::ReturnStmt: {
         const auto& r = static_cast<const ast::ReturnStmt&>(s);
         if (r.value) {
+            used_tail_ = branchy(*r.value);
             check_expr(*r.value);
             // `return x` for a non-trivial place consumes the binding — the
             // function is handing ownership out to the caller.
@@ -342,6 +345,7 @@ void OwnershipChecker::check_expr(const ast::Expr& e) {
         break;
     case ast::NodeKind::IfExpr: {
         const auto& i = static_cast<const ast::IfExpr&>(e);
+        const bool used = std::exchange(used_tail_, false);
         std::vector<PlaceKey> then_facts;
         std::vector<PlaceKey> else_facts;
         // §9 / §19.6 an `if let` over a linear payload: on a storage place it
@@ -390,7 +394,9 @@ void OwnershipChecker::check_expr(const ast::Expr& e) {
             lend({let_sym});
         }
         if (i.then_branch) {
+            used_tail_ = used;
             check_expr(*i.then_branch);
+            used_tail_ = false;
         }
         unlend(lent_mark);
         if (let_owned) {
@@ -412,7 +418,9 @@ void OwnershipChecker::check_expr(const ast::Expr& e) {
         empty_places_ = pre_facts;
         empty_places_.insert(empty_places_.end(), else_facts.begin(), else_facts.end());
         if (i.else_branch) {
+            used_tail_ = used;
             check_expr(*i.else_branch);
+            used_tail_ = false;
         }
         BindingMap else_state = bindings_;
         // Facts after the if: a branch that can't fall through contributes
@@ -461,6 +469,7 @@ void OwnershipChecker::check_expr(const ast::Expr& e) {
     }
     case ast::NodeKind::MatchExpr: {
         const auto& m = static_cast<const ast::MatchExpr&>(e);
+        const bool used = std::exchange(used_tail_, false);
         check_expr(*m.scrutinee);
         std::vector<std::vector<const Symbol*>> arm_binds(m.arms.size());
         {
@@ -487,7 +496,9 @@ void OwnershipChecker::check_expr(const ast::Expr& e) {
                 bindings_ = pre;
                 const auto mark = lent_.size();
                 lend(arm_binds[a]);
+                used_tail_ = used;
                 check_expr(*arm.body);
+                used_tail_ = false;
                 unlend(mark);
                 // §19.5 an arm that panics never reaches the join.
                 if (stops(arm.body.get())) {
@@ -512,8 +523,18 @@ void OwnershipChecker::check_expr(const ast::Expr& e) {
     }
     case ast::NodeKind::BlockExpr: {
         const auto& b = static_cast<const ast::BlockExpr&>(e);
-        for (const auto& s : b.stmts) {
-            check_stmt(*s);
+        const bool used = std::exchange(used_tail_, false);
+        for (std::size_t k = 0; k < b.stmts.size(); ++k) {
+            const auto& s = *b.stmts[k];
+            // §19.6 the block's value, when it is used, isn't a dropped one.
+            if (used && k + 1 == b.stmts.size() && s.kind == ast::NodeKind::ExprStmt) {
+                const auto& x = *static_cast<const ast::ExprStmt&>(s).expr;
+                used_tail_ = branchy(x);
+                check_expr(x);
+                used_tail_ = false;
+                continue;
+            }
+            check_stmt(s);
         }
         break;
     }
@@ -666,6 +687,16 @@ const Symbol* OwnershipChecker::place_symbol(const ast::Expr& e) const {
         return nullptr;
     }
     return sym;
+}
+
+// An `if`, a `match` or a block: a value its branches yield.
+bool OwnershipChecker::branchy(const ast::Expr& e) {
+    const ast::Expr* x = &e;
+    while (x->kind == ast::NodeKind::ParenExpr) {
+        x = static_cast<const ast::ParenExpr&>(*x).inner.get();
+    }
+    return x->kind == ast::NodeKind::IfExpr || x->kind == ast::NodeKind::MatchExpr
+           || x->kind == ast::NodeKind::BlockExpr;
 }
 
 // The value a branch body produces: a block's last expression statement,
@@ -1206,6 +1237,8 @@ void OwnershipChecker::register_linear_binding(const ast::Stmt& s) {
 void OwnershipChecker::report_linear_divergence(const BindingMap& pre,
                                                 const std::vector<const BindingMap*>& branches,
                                                 diag::SourceRange site) {
+    // In declaration order, not the map's (hashed by address).
+    std::vector<const Symbol*> order;
     for (const auto& [sym, info] : pre) {
         // Only bindings live going into the branch can leak on a path; one
         // already consumed before the branch is fine.
@@ -1213,6 +1246,12 @@ void OwnershipChecker::report_linear_divergence(const BindingMap& pre,
             || !is_linear_type(sym->type)) {
             continue;
         }
+        order.push_back(sym);
+    }
+    std::ranges::sort(order, [](const Symbol* x, const Symbol* y) {
+        return x->definition_range.begin.offset < y->definition_range.begin.offset;
+    });
+    for (const auto* sym : order) {
         bool any = false;
         bool all = true;
         for (const auto* b : branches) {
@@ -1789,6 +1828,7 @@ void OwnershipChecker::reject_move_out(const ast::Expr& e, diag::SourceRange sit
 }
 
 void OwnershipChecker::check_place_assign(const ast::AssignStmt& a) {
+    used_tail_ = branchy(*a.value);
     check_expr(*a.value);
     const bool value_is_nil = strip_parens(*a.value).kind == ast::NodeKind::NilLit;
     // `x = y` moves a linear `y`.

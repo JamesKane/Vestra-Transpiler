@@ -66,6 +66,11 @@ func linearBranch(_ k: Bool) -> Int32 {
     return n
 }
 
+// As a statement, an `if`'s branch values are dropped.
+func discarded(_ k: Bool) {
+    if k { Handle(id: 1) } else { Handle(id: 2) }
+}
+
 func main() -> Int32 {
     return 0
 }

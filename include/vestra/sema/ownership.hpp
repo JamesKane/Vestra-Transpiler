@@ -244,6 +244,11 @@ private:
     std::unordered_set<const ast::Expr*> moves_;
     void note_move(const ast::Expr& e);
     const ast::FuncDecl* method_decl(const ast::MemberExpr& m) const;
+    // §19.6 the `if` / `match` / block about to be checked yields a value
+    // that is used (a `let`, `var`, `return` or assignment's), so its
+    // branches' last expressions aren't dropped values.
+    bool used_tail_ = false;
+    static bool branchy(const ast::Expr& e);
     struct SeenGuard {
         std::vector<const ast::Decl*>& seen;
         SeenGuard(std::vector<const ast::Decl*>& s, const ast::Decl* d) : seen(s) { seen.push_back(d); }

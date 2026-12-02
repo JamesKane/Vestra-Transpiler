@@ -5548,6 +5548,7 @@ struct OwnEnv {
     var mName: Vec[String]      // ... method name ...
     var mInout: Vec[Bool]       // ... and whether its receiver is `inout`
     var mSink: Vec[Bool]        // ... or `sink` (its signature is in sig* as "Owner.name")
+    var usedTail: Bool          // the `if` / `match` / block about to be checked yields a used value
 }
 
 // §6, §19.2 where a binding's value lives (the bootstrap's BoundFrom).
@@ -7138,6 +7139,8 @@ func ownLastNotLoopJump(_ stmts: Vec[Nd]) -> Bool {
 // An `if let` over a linear local moves it into the binding, which the
 // then-branch must move on.
 func ownIf(_ env: inout OwnEnv, _ ln: String, _ li: Vec[Nd], _ cond: Vec[Nd], _ thenB: Vec[Nd], _ els: Vec[Nd]) using Alloc {
+    let used = env.usedTail
+    env.usedTail = false
     var letOwned: Bool = false
     var borrowed: Bool = false
     var bound: Bool = false
@@ -7172,7 +7175,9 @@ func ownIf(_ env: inout OwnEnv, _ ln: String, _ li: Vec[Nd], _ cond: Vec[Nd], _ 
     var lnames: Vec[String] = Vec.new()
     if bound { lnames.push(copy ln) }
     ownLend(env, lnames)
+    env.usedTail = used
     ownBoxed(env, thenB)
+    env.usedTail = false
     ownUnlend(env, lm, lnames)
     if letOwned { ownEndIfLet(env, ln, thenB) }
     if bound {
@@ -7187,7 +7192,9 @@ func ownIf(_ env: inout OwnEnv, _ ln: String, _ li: Vec[Nd], _ cond: Vec[Nd], _ 
     ownLoad(env, pre)
     ownFactsLoad(env, preF)
     ownFactsAdd(env, elseF)
+    env.usedTail = used
     ownBoxed(env, els)
+    env.usedTail = false
     let elseSt = ownSnap(env)
     let thenOut = ownDiverges(env, thenB)
     let elseOut = els.len() > 0 && ownDiverges(env, els)
@@ -7255,6 +7262,8 @@ func ownRemoveAt(_ env: inout OwnEnv, _ idx: Int) using Alloc {
 // `match`: guards first (assume each ran), then every arm from that state,
 // merged at the join; a linear binding is consumed in every arm or none.
 func ownMatch(_ env: inout OwnEnv, _ scr: Vec[Nd], _ arms: Vec[Nd]) using Alloc {
+    let used = env.usedTail
+    env.usedTail = false
     ownBoxed(env, scr)
     let mark = env.bndName.len()
     let src = ownBndSrc(env, scr)
@@ -7281,7 +7290,9 @@ func ownMatch(_ env: inout OwnEnv, _ scr: Vec[Nd], _ arms: Vec[Nd]) using Alloc 
             ownPushAll(env, names)
             let lm = env.lentName.len()
             ownLend(env, names)
+            env.usedTail = used
             ownBoxed(env, body)
+            env.usedTail = false
             ownUnlend(env, lm, names)
             ownDropAll(env, names)
             if !ownStops(env, body) {   // §19.5 an arm that panics never reaches the join
@@ -7727,20 +7738,61 @@ func ownMergeSt(_ dst: inout OwnSt, _ br: OwnSt) using Alloc {
 }
 
 func ownBlock(_ env: inout OwnEnv, _ stmts: Vec[Nd]) using Alloc {
+    let used = env.usedTail
+    env.usedTail = false
     var i: Int = 0
     while i < stmts.len() {
-        ownStmt(env, stmts.get(i) ?? Nd.wildcard)
-        i = i + 1
+        let s = stmts.get(i) ?? Nd.wildcard
+        if used && i == stmts.len() - 1 && ownTailStmt(env, s) { i = i + 1 }
+        else {
+            ownStmt(env, s)
+            i = i + 1
+        }
     }
+}
+
+// §19.6 a block's last expression, when the block's value is used: checked,
+// but not a dropped value. False when the statement isn't an expression.
+func ownTailStmt(_ env: inout OwnEnv, _ s: Nd) using Alloc -> Bool {
+    return match s {
+        case .exprS(let e): ownTailExpr(env, e)
+        default: false
+    }
+}
+
+func ownTailExpr(_ env: inout OwnEnv, _ e: Vec[Nd]) using Alloc -> Bool {
+    env.usedTail = ownBranchy(e)
+    ownBoxed(env, e)
+    env.usedTail = false
+    return true
+}
+
+// The value a `let` / `var` binds (not `_`) is used.
+func ownUseTail(_ env: inout OwnEnv, _ p: Vec[Nd], _ v: Vec[Nd]) using Alloc {
+    env.usedTail = !patIsWildcard(p) && ownBranchy(v)
+}
+
+// An `if`, a `match` or a block: a value its branches yield.
+func ownBranchy(_ v: Vec[Nd]) -> Bool {
+    if let x = v.get(0) {
+        return match x {
+            case .ifE(let ln, let li, let cond, let thenB, let els): true
+            case .matchE(let scr, let arms): true
+            case .block(let stmts): true
+            case .paren(let y): ownBranchy(y)
+            default: false
+        }
+    }
+    return false
 }
 
 func ownStmt(_ env: inout OwnEnv, _ s: Nd) using Alloc {
     match s {
-        case .letS(let p, let ty, let v): ownLet(env, p, ty, v)
-        case .varS(let p, let ty, let v): ownLet(env, p, ty, v)
+        case .letS(let p, let ty, let v): { ownUseTail(env, p, v); ownLet(env, p, ty, v) }
+        case .varS(let p, let ty, let v): { ownUseTail(env, p, v); ownLet(env, p, ty, v) }
         case .exprS(let e): ownExprStmt(env, e)
-        case .retS(let v): ownRet(env, v)
-        case .assignS(let op, let t, let v): ownAssignS(env, t, v)
+        case .retS(let v): { env.usedTail = ownBranchy(v); ownRet(env, v) }
+        case .assignS(let op, let t, let v): { env.usedTail = ownBranchy(v); ownAssignS(env, t, v) }
         case .whileS(let c, let b, let wLbl): ownLoop(env, c, b, false)
         case .repeatS(let c, let b, let wLbl): ownRepeat(env, c, b)
         case .forS(let pp, let it, let b, let wLbl): ownLoop(env, it, b, true)
@@ -15626,7 +15678,7 @@ func main() -> Int32 {
                                       bndInfo: Vec.new(), selfSink: false, bndRoot: Vec.new(), bndTy: Vec.new(),
                                       lentName: Vec.new(), lentRoot: Vec.new(), staleName: Vec.new(),
                                       staleRoot: Vec.new(), mOwner: Vec.new(), mName: Vec.new(), mInout: Vec.new(),
-                                      mSink: Vec.new())
+                                      mSink: Vec.new(), usedTail: false)
                     ownCheck(&oenv, u)
                     var o: Int = 0
                     while o < oenv.bad.len() {

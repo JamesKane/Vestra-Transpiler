@@ -1,4 +1,4 @@
-// §7, §19.2 a `sink` method takes its receiver, a method's `sink` parameter takes its argument, and an `if` or `match` used as a value moves the place each branch yields: a copy taken first keeps the original, a temporary moves freely, and a value assigned again is live.
+// §7, §19.2 a `sink` method takes its receiver, a method's `sink` parameter takes its argument, and an `if` or `match` used as a value moves the place each branch yields: a copy taken first keeps the original, a temporary moves freely, a value assigned again is live, and a linear value a branch makes is the branch's value.
 
 struct Tok {
     var name: String
@@ -40,6 +40,26 @@ func branches(_ k: Bool, _ r: String) using Alloc -> Int64 {
         default: copy a
     }
     return a.len() + b.len() + c.len() + d.len()
+}
+
+// A linear value each branch makes is the `if`'s or `match`'s value, not
+// a dropped one.
+linear struct Handle {
+    var id: Int32
+}
+
+func open(_ i: Int32) -> Handle { return Handle(id: i) }
+
+func close(_ h: sink Handle) { }
+
+func linearBranches(_ k: Bool) {
+    let h: Handle = if k { open(1) } else { open(2) }
+    close(h)
+    let g: Handle = match k {
+        case true: { open(3) }
+        default: { open(4) }
+    }
+    close(g)
 }
 
 func main() using Alloc -> Int32 {
