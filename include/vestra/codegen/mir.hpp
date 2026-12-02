@@ -30,8 +30,21 @@ struct Ty {
     // Vec: an owned `{ data, len, cap }` of elements of type
     // Module::types[elem] (§18). Struct: the fields of Module::structs[elem]
     // in declaration order (§6). Enum: a tag and the payloads of
-    // Module::enums[elem] (§6).
-    enum class Kind : std::uint8_t { Void, Bool, Int, Float, Str, String, Ptr, Vec, Struct, Enum };
+    // Module::enums[elem] (§6). Box: §18.3 the address of a heap cell
+    // holding a Module::types[elem], owned (null when empty).
+    enum class Kind : std::uint8_t {
+        Void,
+        Bool,
+        Int,
+        Float,
+        Str,
+        String,
+        Ptr,
+        Vec,
+        Struct,
+        Enum,
+        Box
+    };
     Kind kind = Kind::Void;
     std::uint8_t bits = 0;
     bool is_signed = false;
@@ -51,6 +64,7 @@ struct Ty {
     static Ty string() { return {Kind::String, 0, false}; }
     static Ty ptr() { return {Kind::Ptr, 0, false}; }
     static Ty vec(std::uint32_t elem) { return {Kind::Vec, 0, false, elem}; }
+    static Ty box(std::uint32_t elem) { return {Kind::Box, 0, false, elem}; }
     static Ty structure(std::uint32_t index, bool owns) {
         return {Kind::Struct, 0, false, index, owns};
     }
@@ -60,7 +74,7 @@ struct Ty {
     // Owns heap memory: copied when a place is used by value, dropped at
     // the end of its owner's scope.
     [[nodiscard]] bool is_owned() const {
-        return kind == Kind::String || kind == Kind::Vec
+        return kind == Kind::String || kind == Kind::Vec || kind == Kind::Box
                || ((kind == Kind::Struct || kind == Kind::Enum) && owns);
     }
     [[nodiscard]] bool is_float() const { return kind == Kind::Float; }

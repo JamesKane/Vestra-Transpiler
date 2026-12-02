@@ -44,6 +44,7 @@ std::string ty_name(Ty t) {
     case Ty::Kind::Vec:
         return "{ ptr, i64, i64 }";
     case Ty::Kind::Ptr:
+    case Ty::Kind::Box:
         return "ptr";
     case Ty::Kind::Struct:
         return std::format("%vstr.s{}", t.elem);
@@ -717,6 +718,7 @@ private:
         case Ty::Kind::Vec:
             return {24, 8};
         case Ty::Kind::Ptr:
+        case Ty::Kind::Box:
             return {8, 8};
         case Ty::Kind::Struct: {
             const auto& fields = m_.structs[t.elem].fields;

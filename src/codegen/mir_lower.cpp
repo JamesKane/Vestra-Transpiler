@@ -142,6 +142,8 @@ std::string ty_spelling(Ty t) {
         return "a pointer";
     case Ty::Kind::Vec:
         return "Vec";
+    case Ty::Kind::Box:
+        return "Box";
     case Ty::Kind::Struct:
         return "a struct";
     case Ty::Kind::Enum:
@@ -310,6 +312,9 @@ private:
     std::vector<bool> struct_nocopy_;
     std::vector<bool> enum_nocopy_;
     bool no_copy(Ty t) const {
+        if (t.kind == Ty::Kind::Box) {
+            return true;  // §5 a resource-owning type is never duplicated
+        }
         if (t.kind == Ty::Kind::Vec) {
             return t.elem < mod_.types.size() && no_copy(mod_.types[t.elem]);
         }
@@ -501,6 +506,7 @@ private:
         enum_owns_.assign(mod_.enums.size(), false);
         auto owned_part = [&](Ty t) {
             return t.kind == Ty::Kind::String || t.kind == Ty::Kind::Vec
+                   || t.kind == Ty::Kind::Box
                    || (t.kind == Ty::Kind::Struct && struct_owns_[t.elem])
                    || (t.kind == Ty::Kind::Enum && enum_owns_[t.elem]);
         };
@@ -1046,6 +1052,24 @@ private:
     // Drops the owned value at `at` and leaves it empty. A struct or enum
     // drops through its glue function.
     void drop_at(Operand at, Ty t) {
+        if (t.kind == Ty::Kind::Box) {
+            // §18.3 the pointee drops, then its cell is freed.
+            const Operand p = load_ptr(at, t);
+            const BlockId full = new_block();
+            const BlockId done = new_block();
+            terminate(mir::CondBr{cmp(mir::CmpOp::Ne, p, Operand::imm_of(0, Ty::ptr())), full,
+                                  done});
+            switch_to(full);
+            const Ty e = mod_.types[t.elem];
+            if (e.is_owned()) {
+                drop_at(p, e);
+            }
+            rt("__vstr_free", Ty::void_(), {p});
+            emit(mir::StorePtr{at, Operand::imm_of(0, t)});
+            terminate(mir::Br{done});
+            switch_to(done);
+            return;
+        }
         if (t.kind == Ty::Kind::Struct || t.kind == Ty::Kind::Enum) {
             emit(mir::Call{std::nullopt, glue(t, false), {at}});
             return;
@@ -1281,15 +1305,26 @@ private:
         if (elem.is_void() || elem.kind == Ty::Kind::Vec) {
             return std::nullopt;
         }
+        return Ty::vec(intern(elem));
+    }
+    // §18.3 `Box[T]`, T interned likewise (a type may hold itself through
+    // a Box: it is named before it is laid out).
+    std::optional<Ty> box_of(Ty elem) {
+        if (elem.is_void()) {
+            return std::nullopt;
+        }
+        return Ty::box(intern(elem));
+    }
+    std::uint32_t intern(Ty elem) {
         for (std::size_t i = 0; i < mod_.types.size(); ++i) {
             Ty known = mod_.types[i];
             known.owns = elem.owns;
             if (known == elem) {
-                return Ty::vec(static_cast<std::uint32_t>(i));
+                return static_cast<std::uint32_t>(i);
             }
         }
         mod_.types.push_back(elem);
-        return Ty::vec(static_cast<std::uint32_t>(mod_.types.size() - 1));
+        return static_cast<std::uint32_t>(mod_.types.size() - 1);
     }
 
     std::optional<Ty> ty_of_type(sema::TypePtr t) {
@@ -1299,6 +1334,10 @@ private:
         if (t->kind() == sema::TypeKind::Vec) {
             const auto e = ty_of_type(t->inner());
             return e ? vec_of(*e) : std::nullopt;
+        }
+        if (t->kind() == sema::TypeKind::Box) {
+            const auto e = ty_of_type(t->inner());
+            return e ? box_of(*e) : std::nullopt;
         }
         if (t->kind() == sema::TypeKind::Struct) {
             const auto* d = t->nominal_decl();
@@ -1341,6 +1380,10 @@ private:
             if (n.path.size() == 1 && n.path[0] == "Vec" && n.type_args.size() == 1) {
                 const auto e = ty_of_sig(n.type_args[0].get());
                 return e ? vec_of(*e) : std::nullopt;
+            }
+            if (n.path.size() == 1 && n.path[0] == "Box" && n.type_args.size() == 1) {
+                const auto e = ty_of_sig(n.type_args[0].get());
+                return e ? box_of(*e) : std::nullopt;
             }
             if (n.path.size() == 1 && (n.path[0] == "Ptr" || n.path[0] == "MutPtr")
                 && n.type_args.size() == 1) {
@@ -1400,7 +1443,8 @@ private:
         // A field is read where it lies (in a temporary, for a made
         // struct), and `self` is the caller's: both are borrowed.
         if (x.kind == ast::NodeKind::MemberExpr) {
-            return field_of(static_cast<const ast::MemberExpr&>(x)).has_value();
+            const auto& m = static_cast<const ast::MemberExpr&>(x);
+            return field_of(m).has_value() || box_pointee(m).has_value();
         }
         if (x.kind == ast::NodeKind::SelfExpr) {
             return has_self_;
@@ -1507,6 +1551,12 @@ private:
             if (pointee_of(m)) {
                 return lower_as(*m.base, Ty::ptr());
             }
+            // §18.3 a Box's cell, through the Box where it lies.
+            if (const auto bt = box_pointee(m)) {
+                const auto base = place_addr(*m.base);
+                return base ? std::optional<Operand>{load_ptr(*base, *sema_ty(*m.base))}
+                            : std::nullopt;
+            }
             const auto f = field_of(m);
             if (!f) {
                 return std::nullopt;
@@ -1530,6 +1580,18 @@ private:
 
     // §A3 `p.value` on a `Ptr[T]` / `MutPtr[T]`: T, when it is a type the
     // backend lowers and owns nothing (a raw pointer carries no ownership).
+    // §18.3 `b.value` on a `Box[T]`: T.
+    std::optional<Ty> box_pointee(const ast::MemberExpr& m) {
+        if (m.member != "value" || m.is_optional_chain) {
+            return std::nullopt;
+        }
+        const auto bt = sema_ty(*m.base);
+        if (!bt || bt->kind != Ty::Kind::Box) {
+            return std::nullopt;
+        }
+        return mod_.types[bt->elem];
+    }
+
     std::optional<Ty> pointee_of(const ast::MemberExpr& m) {
         const auto* bt = res_.type_of(m.base.get());
         if (m.member != "value" || m.is_optional_chain || bt == nullptr
@@ -2355,6 +2417,11 @@ private:
             }
             if (const auto pt = pointee_of(m)) {
                 return load_ptr(lower_as(*m.base, Ty::ptr()), *pt);
+            }
+            // §18.3 read in its cell (a made Box is a statement temporary).
+            if (const auto pt = box_pointee(m)) {
+                const Ty bt = *sema_ty(*m.base);
+                return load_ptr(load_ptr(addr_of_value(*m.base, bt), bt), *pt);
             }
             const auto f = field_of(m);
             const auto t = sema_ty(e);
@@ -3268,6 +3335,9 @@ private:
             }
         }
         if (callee.kind == ast::NodeKind::MemberExpr) {
+            if (auto r = box_new(c, static_cast<const ast::MemberExpr&>(callee))) {
+                return *r;
+            }
             if (auto r = method_call(c, static_cast<const ast::MemberExpr&>(callee))) {
                 return *r;
             }
@@ -3368,6 +3438,30 @@ private:
                                Operand::imm_of(1, Ty::boolean())});
         }
         return t->is_owned() ? take(s) : load(s);
+    }
+
+    // §18.3 `Box.new(v)`: v is made, then a cell sized for it is allocated
+    // and v moved in. Nothing when the call isn't that.
+    std::optional<Operand> box_new(const ast::CallExpr& c, const ast::MemberExpr& m) {
+        const auto t = sema_ty(c);
+        if (m.member != "new" || !t || t->kind != Ty::Kind::Box || m.base->kind != ast::NodeKind::IdentExpr
+            || static_cast<const ast::IdentExpr&>(*m.base).name != "Box") {
+            return std::nullopt;
+        }
+        if (c.args.size() != 1 || c.args[0].is_inout) {
+            return unsupported(c.range, "this `Box.new`");
+        }
+        const Ty e = mod_.types[t->elem];
+        const Operand v = lower_as(*c.args[0].value, e);
+        if (terminated()) {
+            return v;
+        }
+        const Operand size = e.kind == Ty::Kind::Struct || e.kind == Ty::Kind::Enum
+                                 ? elem_size(e)
+                                 : Operand::imm_of(size_of(e), Ty::integer(64, true));
+        const Operand p = rt("__vstr_alloc", Ty::ptr(), {size});
+        emit(mir::StorePtr{p, v});
+        return Operand{p.kind, p.temp, p.imm, *t};
     }
 
     // An owned value made for a consumer that a later operand may leave

@@ -122,9 +122,12 @@ checks each case fits by LLVM's own numbers before `main`).
 From 3.3: a struct's `deinit` (sema's synthesized `inout` method) runs
 from the drop glue once per value, while a hidden live flag (the struct's
 last field: set by the initializer, cleared by a move or a drop) says the
-value is live; then the fields drop in reverse declaration order. A value
-holding one is never copied: a use sema doesn't count as a move is
-reported (SPEC_GAPS §19.2).
+value is live; then the fields drop in reverse declaration order.
+`Box[T]` is one pointer to a heap cell (null when empty): `Box.new(v)`,
+`b.value` read and written in place, as a field, a payload (a type may
+hold itself through it) or a Vec element; dropping it drops the pointee
+and frees the cell. A value holding a `deinit` type or a Box is never
+copied: a use sema doesn't count as a move is reported (SPEC_GAPS §19.2).
 Anything else, and any build with imports or `--no-libc`, is reported as
 not lowered yet. 3.2 is done; a struct across the C ABI and `@repr` (3.1)
 and `derive` are reported. Next in 3.1:

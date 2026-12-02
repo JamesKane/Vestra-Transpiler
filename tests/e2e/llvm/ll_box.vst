@@ -1,0 +1,87 @@
+// §18.3 `Box[T]` is a unique heap cell: `Box.new(v)` moves v in, `b.value` reads and writes it in place (a field of it too; a whole write drops the old value), and dropping the Box drops the pointee (its `deinit` runs) and frees the cell, once: a moved Box is empty, and an assigned one drops its old cell first. A Box may be a field, an enum payload (a tree that holds itself through it) and a Vec element. Prints "3 4 hi", "7", "10", "1 moved", "2 assign", "boxes 2", "9 whole", then "5" at exit. Both backends; run_diff.sh's checked build catches a leak or a double free.
+
+@extern("C")
+func putchar(_ c: Int32) -> Int32
+
+func mark(_ id: Int32) {
+    with Extern {
+        let r = putchar(48 + id)
+    }
+}
+
+struct Res {
+    var id: Int32
+    deinit {
+        mark(self.id)
+    }
+}
+
+struct Named {
+    var n: Int32
+    var label: String
+}
+
+struct Cell {
+    var inner: Box[Named]
+}
+
+enum Tree {
+    case leaf(Int32)
+    case node(Box[Tree], Box[Tree])
+}
+
+func boxed(_ x: Int32) using Alloc -> Box[Int32] {
+    return Box.new(x)
+}
+
+func unbox(_ b: Box[Int32]) -> Int32 {
+    return b.value
+}
+
+func leaf(_ v: Int32) using Alloc -> Tree {
+    return .leaf(v)
+}
+
+func pair(_ a: sink Tree, _ b: sink Tree) using Alloc -> Tree {
+    return Tree.node(Box.new(a), Box.new(b))
+}
+
+func total(_ t: Tree) -> Int32 {
+    return match t {
+        case .leaf(let v): v
+        case .node(let l, let r): total(l.value) + total(r.value)
+    }
+}
+
+func hold(_ b: sink Box[Res]) -> Int32 {
+    return b.value.id
+}
+
+func moved() using Alloc {
+    let a = Box.new(Res(id: 1))
+    let b = a
+}
+
+func main() using Log, Alloc -> Int32 {
+    let b = boxed(3)
+    let c = Cell(inner: Box.new(Named(n: 4, label: "hi")))
+    println("\(unbox(b)) \(c.inner.value.n) \(c.inner.value.label)")
+    let t = pair(pair(leaf(1), leaf(2)), leaf(4))
+    println("\(total(t))")
+    println("\(Box.new(Named(n: 10, label: "temp")).value.n)")
+    moved()
+    println(" moved")
+    var r = Box.new(Res(id: 2))
+    r = Box.new(Res(id: 5))
+    println(" assign")
+    var v: Vec[Box[Int32]] = Vec.new()
+    v.push(boxed(7))
+    v.push(boxed(8))
+    println("boxes \(v.len())")
+    var w = Box.new(Named(n: 1, label: "a"))
+    w.value.n = 5
+    w.value.label = "changed"
+    w.value = Named(n: 9, label: "whole")
+    println("\(w.value.n) \(w.value.label)")
+    return 0
+}
