@@ -167,7 +167,16 @@ and then parks the CPU (`wfe` / `hlt` / `wfi`), `abort()` parks it, and
 string equality compares in the module rather than through memcmp.
 `tests/e2e/llvm/fs_build.sh` assembles such a build for the target and
 fails if its object needs a symbol the C++ backend's freestanding object
-doesn't.
+doesn't. Statics are module globals (never `constant`): a folded
+initializer, `@noinit` zero storage, `@section` / `@align` / `@symbol`,
+read by name and written through `&s` (a `Ptr`) and `.address`.
+`Atomic[T]` (an integer, a Bool in a byte, 128 bits) lowers to LLVM's
+atomic load, store, atomicrmw and cmpxchg (weak too); `CASResult` is a
+`{ succeeded, actual }` struct. A literal ordering reaches LLVM as
+written; one held in a variable gets the C++ backend's run-time checks
+(the same panics) and then runs `seq_cst`, which is never weaker. The
+builtin payload-less enums (`MemoryOrder`, `TlbScope`, ...) are tag
+enums.
 Anything else, and any build with imports, is reported as not lowered
 yet. 3.2 is done; a struct across the C ABI and `@repr` (3.1)
 and `derive` are reported. Next in 3.1:

@@ -76,6 +76,7 @@ std::optional<Ty> ty_of_kind(sema::TypeKind k) {
     case K::Bool:
         return Ty::boolean();
     case K::Unit:
+    case K::Never:  // a function that never returns: no value
         return Ty::void_();
     default:
         return std::nullopt;
@@ -110,6 +111,7 @@ std::optional<Ty> ty_of_ast(const ast::Type* t) {
         {"UInt128", K::UInt128},
         {"Bool", K::Bool},
         {"Unit", K::Unit},
+        {"Never", K::Never},
         {"Float32", K::Float32},
         {"Float64", K::Float64},
         {"Str", K::Str},
@@ -626,6 +628,9 @@ private:
             case ast::NodeKind::Const:
                 // Uses read the folded value; nothing to emit.
                 break;
+            case ast::NodeKind::Static:
+                declare_static(static_cast<const ast::StaticDecl&>(*d), prefix);
+                break;
             default:
                 unsupported(d->range, "this declaration");
                 break;
@@ -833,6 +838,15 @@ private:
                 return;
             }
             auto t = ty_of_sig(p.type.get());
+            // A type named outside the unit (a builtin enum, `MemoryOrder`):
+            // the one sema gave the parameter.
+            if (!t) {
+                const auto syms = res_.param_symbols(&f);
+                const auto k = fn.params.size() - (method ? 1 : 0);
+                if (k < syms.size() && syms[k] != nullptr) {
+                    t = ty_of_type(syms[k]->type);
+                }
+            }
             if (!t || t->is_void()) {
                 unsupported(p.range, "a parameter of this type");
                 return;
@@ -1477,9 +1491,27 @@ private:
             auto it = d != nullptr && d->kind == ast::NodeKind::Enum && t->parts().empty()
                           ? enum_index_.find(static_cast<const ast::EnumDecl*>(d))
                           : enum_index_.end();
+            if (it == enum_index_.end() && d != nullptr && d->kind == ast::NodeKind::Enum
+                && t->parts().empty()) {
+                return builtin_enum(static_cast<const ast::EnumDecl&>(*d));
+            }
             return it != enum_index_.end() && !enum_bad_[it->second]
                        ? std::optional<Ty>{enum_ty(it->second)}
                        : std::nullopt;
+        }
+        // §A4 `Atomic[T]` is T's storage (a Bool in a byte: LLVM's atomics
+        // need a whole number of bytes); its methods are atomic operations.
+        if (t->kind() == sema::TypeKind::Atomic) {
+            const auto e = ty_of_type(t->inner());
+            if (!e || (e->kind != Ty::Kind::Int && e->kind != Ty::Kind::Bool)) {
+                return std::nullopt;
+            }
+            return e->kind == Ty::Kind::Bool ? Ty::integer(8, false) : *e;
+        }
+        // §A4 `CASResult[T]`: `{ succeeded, actual }`.
+        if (t->kind() == sema::TypeKind::CasResult) {
+            const auto e = ty_of_type(t->inner());
+            return e ? std::optional<Ty>{cas_result_of(*e)} : std::nullopt;
         }
         return ty_of_kind(t->kind());
     }
@@ -1507,6 +1539,14 @@ private:
             if (n.path.size() == 1 && n.path[0] == "Box" && n.type_args.size() == 1) {
                 const auto e = ty_of_sig(n.type_args[0].get());
                 return e ? box_of(*e) : std::nullopt;
+            }
+            // §A4 `Atomic[T]`, as ty_of_type maps it.
+            if (n.path.size() == 1 && n.path[0] == "Atomic" && n.type_args.size() == 1) {
+                const auto e = ty_of_sig(n.type_args[0].get());
+                if (!e || (e->kind != Ty::Kind::Int && e->kind != Ty::Kind::Bool)) {
+                    return std::nullopt;
+                }
+                return e->kind == Ty::Kind::Bool ? Ty::integer(8, false) : *e;
             }
             if (n.path.size() == 1 && (n.path[0] == "Span" || n.path[0] == "MutSpan")
                 && n.type_args.size() == 1) {
@@ -1654,6 +1694,14 @@ private:
         if (!bt || bt->kind != Ty::Kind::Struct) {
             return std::nullopt;
         }
+        // §A4 CASResult's two fields.
+        if (const auto* st = res_.type_of(m.base.get());
+            st != nullptr && st->kind() == sema::TypeKind::CasResult) {
+            if (m.member == "succeeded" || m.member == "actual") {
+                return std::pair{bt->elem, m.member == "succeeded" ? 0U : 1U};
+            }
+            return std::nullopt;
+        }
         const auto* d = res_.type_of(m.base.get())->nominal_decl();
         const auto& fields = static_cast<const ast::StructDecl&>(*d).fields;
         for (std::size_t i = 0; i < fields.size(); ++i) {
@@ -1673,6 +1721,12 @@ private:
         }
         if (x.kind == ast::NodeKind::IdentExpr) {
             const auto s = slot_of(x);
+            if (!s) {
+                // §4.5 a static lies in its global.
+                if (const auto g = static_of(res_.symbol_of(&x))) {
+                    return Operand::global_addr(*g);
+                }
+            }
             return s ? std::optional<Operand>{Operand::addr_of(*s)} : std::nullopt;
         }
         if (x.kind == ast::NodeKind::MemberExpr) {
@@ -2650,10 +2704,169 @@ private:
                                        ty_spelling(want)));
     }
 
+    // §4.5 the global a static symbol names, or nothing.
+    std::optional<std::uint32_t> static_of(const sema::Symbol* sym) const {
+        if (sym == nullptr || sym->kind != sema::SymbolKind::Static || sym->decl == nullptr
+            || sym->decl->kind != ast::NodeKind::Static) {
+            return std::nullopt;
+        }
+        const auto it = static_index_.find(static_cast<const ast::StaticDecl*>(sym->decl));
+        return it != static_index_.end() ? std::optional<std::uint32_t>{it->second}
+                                         : std::nullopt;
+    }
+
+    // §A4 a builtin enum with no payloads (`MemoryOrder`, `TlbScope`, ...),
+    // named outside the unit: an enum of tags like any other.
+    std::optional<Ty> builtin_enum(const ast::EnumDecl& d) {
+        if (std::ranges::any_of(d.cases, [](const auto& c) { return !c.payload.empty(); })) {
+            return std::nullopt;
+        }
+        std::vector<std::vector<Ty>> cases(d.cases.size());
+        const auto index = synth_enum(d.name, std::move(cases));
+        enum_decls_[index] = &d;
+        enum_index_[&d] = index;
+        if (owns_settled_ && enum_nocopy_.size() == index) {
+            enum_nocopy_.push_back(false);
+        }
+        return enum_ty(index);
+    }
+
+    // §A4 `CASResult[T]` as a struct `{ succeeded: Bool, actual: T }`, one
+    // per T.
+    std::unordered_map<std::uint32_t, std::uint32_t> cas_results_;  // intern(T) -> struct
+    Ty cas_result_of(Ty e) {
+        const auto key = intern(e);
+        if (const auto it = cas_results_.find(key); it != cas_results_.end()) {
+            return struct_ty(it->second);
+        }
+        const auto index = static_cast<std::uint32_t>(mod_.structs.size());
+        mod_.structs.push_back({"CASResult", {Ty::boolean(), e}});
+        struct_bad_.push_back(false);
+        struct_owns_.push_back(false);
+        struct_nocopy_.push_back(false);
+        struct_deinit_.push_back(nullptr);
+        struct_linear_.push_back(false);
+        deinit_fn_.push_back(kNoFn);
+        cas_results_[key] = index;
+        return struct_ty(index);
+    }
+
+    // §4.5, §A1 a static: a module global. Its initializer must have
+    // folded (a constant); `@noinit` storage is zero. `@section`, `@align`
+    // and `@symbol` place it.
+    std::unordered_map<const ast::StaticDecl*, std::uint32_t> static_index_;
+    void declare_static(const ast::StaticDecl& sd, const std::string& prefix) {
+        for (const auto& a : sd.attributes) {
+            if (a.name != "noinit" && a.name != "section" && a.name != "align"
+                && a.name != "symbol" && a.name != "when") {
+                unsupported(a.range, std::format("the attribute @{} on a static", a.name));
+                return;
+            }
+        }
+        const auto t = ty_of_sig(sd.type.get());
+        if (!t || t->is_void() || t->is_owned()) {
+            unsupported(sd.range, "a static of this type");
+            return;
+        }
+        mir::Global g;
+        g.ty = *t;
+        const std::string symbol = string_arg(find_static_attr(sd, "symbol"));
+        g.symbol = symbol.empty() ? prefix + sd.name : symbol;
+        g.external = !symbol.empty() || sd.visibility == ast::Visibility::Public;
+        g.section = string_arg(find_static_attr(sd, "section"));
+        if (const auto* al = find_static_attr(sd, "align"); al != nullptr) {
+            const auto n = al->predicate != nullptr && al->predicate->kind == ast::NodeKind::IntLit
+                               ? parse_int_literal(static_cast<const ast::IntLit&>(*al->predicate).text)
+                               : std::nullopt;
+            if (!n) {
+                unsupported(al->range, "an @align of this shape");
+                return;
+            }
+            g.align = static_cast<std::uint32_t>(*n);
+        }
+        if (!sd.noinit && sd.value != nullptr) {
+            const auto init = static_init(*sd.value, *t);
+            if (!init) {
+                unsupported(sd.value->range, "a static whose initializer isn't a constant");
+                return;
+            }
+            g.init = *init;
+        }
+        static_index_[&sd] = static_cast<std::uint32_t>(mod_.globals.size());
+        mod_.globals.push_back(std::move(g));
+    }
+    static const ast::Attribute* find_static_attr(const ast::StaticDecl& sd, std::string_view n) {
+        for (const auto& a : sd.attributes) {
+            if (a.name == n) {
+                return &a;
+            }
+        }
+        return nullptr;
+    }
+    // A folded initializer as constant operands (one, or an array's).
+    std::optional<std::vector<Operand>> static_init(const ast::Expr& e, Ty t) {
+        const auto* fv = res_.folded_value(&e);
+        using CK = sema::ComptimeValue::Kind;
+        auto scalar = [&](const sema::ComptimeValue& x, Ty et) -> std::optional<Operand> {
+            if (et.kind == Ty::Kind::Float && x.kind == CK::Float) {
+                return Operand::fimm_of(x.f, et);
+            }
+            if (et.kind != Ty::Kind::Int && et.kind != Ty::Kind::Bool) {
+                return std::nullopt;
+            }
+            if (x.kind == CK::Int) {
+                return Operand::imm_of(x.i, et);
+            }
+            if (x.kind == CK::UInt) {
+                return Operand::imm_of(static_cast<std::int64_t>(x.u), et);
+            }
+            if (x.kind == CK::Bool) {
+                return Operand::imm_of(x.b ? 1 : 0, et);
+            }
+            return std::nullopt;
+        };
+        if (fv == nullptr) {
+            // A literal the folder left alone: `false`, `0`.
+            const auto& x = strip_parens(e);
+            if (x.kind == ast::NodeKind::BoolLit && (t.kind == Ty::Kind::Bool || t.kind == Ty::Kind::Int)) {
+                return std::vector<Operand>{
+                    Operand::imm_of(static_cast<const ast::BoolLit&>(x).value ? 1 : 0, t)};
+            }
+            if (x.kind == ast::NodeKind::IntLit && t.kind == Ty::Kind::Int) {
+                if (const auto v = parse_int_literal(static_cast<const ast::IntLit&>(x).text)) {
+                    return std::vector<Operand>{Operand::imm_of(static_cast<std::int64_t>(*v), t)};
+                }
+            }
+            return std::nullopt;
+        }
+        if (fv->kind == CK::Vector) {
+            if (t.kind != Ty::Kind::Array || fv->elements.size() != t.count) {
+                return std::nullopt;
+            }
+            std::vector<Operand> out;
+            for (const auto& x : fv->elements) {
+                const auto v = scalar(x, mod_.types[t.elem]);
+                if (!v) {
+                    return std::nullopt;
+                }
+                out.push_back(*v);
+            }
+            return out;
+        }
+        if (const auto v = scalar(*fv, t)) {
+            return std::vector<Operand>{*v};
+        }
+        return std::nullopt;
+    }
+
     // The value of a named local, parameter or `const`.
     Operand lower_name(const sema::Symbol* sym, diag::SourceRange r) {
         if (auto it = sym != nullptr ? locals_.find(sym) : locals_.end(); it != locals_.end()) {
             return load(it->second);
+        }
+        // §4.5 a static's value, read from its storage.
+        if (const auto g = static_of(sym)) {
+            return load_ptr(Operand::global_addr(*g), mod_.globals[*g].ty);
         }
         // A `const` lowers to the value the folder computed for its
         // initializer.
@@ -2821,6 +3034,18 @@ private:
             if (const auto pt = pointee_of(m)) {
                 return load_ptr(lower_as(*m.base, Ty::ptr()), *pt);
             }
+            // §A3 a raw pointer's address, as an integer.
+            if (const auto* pt = res_.type_of(m.base.get());
+                pt != nullptr && m.member == "address" && !m.is_optional_chain
+                && (pt->kind() == sema::TypeKind::Ptr || pt->kind() == sema::TypeKind::MutPtr)) {
+                const auto it = sema_ty(e);
+                if (!it || it->kind != Ty::Kind::Int) {
+                    return unsupported(e.range, "this address");
+                }
+                const Temp d = temp();
+                emit(mir::Cast{d, lower_as(*m.base, Ty::ptr()), *it});
+                return Operand::of(d, *it);
+            }
             // §18.4 how many chunks there are.
             if (const auto ct = sema_ty(*m.base);
                 ct && ct->kind == Ty::Kind::Chunks && m.member == "count" && !m.is_optional_chain) {
@@ -2848,6 +3073,17 @@ private:
             }
             const Operand base = addr_of_value(*m.base, struct_ty(f->first));
             return load_ptr(field_addr(base, *f), *t);
+        }
+        case ast::NodeKind::AddressOfExpr: {
+            // §A3 `&place` as a value: a `Ptr[T]` / `MutPtr[T]` to it.
+            const auto t = sema_ty(e);
+            const auto at = t && t->kind == Ty::Kind::Ptr
+                                ? place_addr(*static_cast<const ast::AddressOfExpr&>(e).inner)
+                                : std::nullopt;
+            if (!at) {
+                return unsupported(e.range, "the address of this");
+            }
+            return Operand{at->kind, at->temp, at->imm, Ty::ptr()};
         }
         case ast::NodeKind::UnaryExpr:
             return lower_unary(static_cast<const ast::UnaryExpr&>(e), hint);
@@ -3773,6 +4009,9 @@ private:
             }
         }
         if (callee.kind == ast::NodeKind::MemberExpr) {
+            if (auto r = atomic_call(c, static_cast<const ast::MemberExpr&>(callee))) {
+                return *r;
+            }
             if (auto r = box_new(c, static_cast<const ast::MemberExpr&>(callee))) {
                 return *r;
             }
@@ -3879,6 +4118,183 @@ private:
                                Operand::imm_of(1, Ty::boolean())});
         }
         return t->is_owned() ? take(s) : load(s);
+    }
+
+    // §A4 (§14.9) an operation on an `Atomic[T]` place: load, store,
+    // exchange, the fetch operations, and strong or weak compareExchange.
+    // A literal ordering is the LLVM one; one held in a variable is checked
+    // where it runs, as the C++ backend's load_order / store_order /
+    // cas_failure_order do (the same panics), and the operation then runs
+    // seq_cst, which is always at least as strong. Nothing when the call
+    // isn't on an atomic.
+    std::optional<Operand> atomic_call(const ast::CallExpr& c, const ast::MemberExpr& m) {
+        const auto* st = res_.type_of(m.base.get());
+        if (st == nullptr || st->kind() != sema::TypeKind::Atomic || m.is_optional_chain) {
+            return std::nullopt;
+        }
+        const auto vt = ty_of_type(st->inner());  // T: Bool or an integer
+        const auto store_t = sema_ty(*m.base);   // its storage
+        if (!vt || !store_t) {
+            return unsupported(c.range, "this atomic");
+        }
+        const auto at = place_addr(*m.base);
+        if (!at) {
+            return unsupported(m.base->range, "an atomic that isn't a place");
+        }
+        const bool is_bool = vt->kind == Ty::Kind::Bool;
+        auto arg = [&](std::size_t i) -> const ast::Expr& { return *c.args[i].value; };
+        // A T as stored (a Bool widened to its byte) and back.
+        auto to_store = [&](Operand v) {
+            if (!is_bool) {
+                return v;
+            }
+            const Temp d = temp();
+            emit(mir::Cast{d, v, *store_t});
+            return Operand::of(d, *store_t);
+        };
+        auto from_store = [&](Operand v) {
+            if (!is_bool) {
+                return v;
+            }
+            return cmp(mir::CmpOp::Ne, v, Operand::imm_of(0, *store_t));
+        };
+        const auto& name = m.member;
+        const std::size_t n = c.args.size();
+        if (name == "load" && n == 1) {
+            const auto o = ordering(arg(0), OrderUse::Load);
+            const Temp d = temp();
+            emit(mir::AtomicLoad{d, *at, *store_t, o});
+            return from_store(Operand::of(d, *store_t));
+        }
+        if (name == "store" && n == 2) {
+            const Operand v = to_store(lower_as(arg(0), *vt));
+            emit(mir::AtomicStore{*at, v, ordering(arg(1), OrderUse::Store)});
+            return Operand::imm_of(0, Ty::void_());
+        }
+        static constexpr std::pair<std::string_view, std::string_view> rmw[] = {
+            {"exchange", "xchg"}, {"swap", "xchg"}, {"fetchAdd", "add"}, {"fetchSub", "sub"},
+            {"fetchAnd", "and"},  {"fetchOr", "or"},  {"fetchXor", "xor"}};
+        for (const auto& [vn, op] : rmw) {
+            if (name == vn && n == 2) {
+                if (is_bool && op != "xchg" && op != "and" && op != "or" && op != "xor") {
+                    return unsupported(c.range, "this operation on an Atomic[Bool]");
+                }
+                const Operand v = to_store(lower_as(arg(0), *vt));
+                const auto o = ordering(arg(1), OrderUse::Any);
+                const Temp d = temp();
+                emit(mir::AtomicRmw{d, std::string{op}, *at, v, o});
+                return from_store(Operand::of(d, *store_t));
+            }
+        }
+        if ((name == "compareExchange" || name == "compareExchangeWeak") && n == 4) {
+            const auto rt_ty = sema_ty(c);  // CASResult[T]
+            if (!rt_ty || rt_ty->kind != Ty::Kind::Struct) {
+                return unsupported(c.range, "this compareExchange");
+            }
+            const Operand expected = to_store(lower_as(arg(0), *vt));
+            const Operand desired = to_store(lower_as(arg(1), *vt));
+            auto success = ordering(arg(2), OrderUse::Any);
+            auto failure = ordering(arg(3), OrderUse::Failure, &arg(2));
+            if (success == "seq_cst" || failure == "seq_cst") {
+                // A variable ordering on either side: both seq_cst.
+                if (!literal_order(arg(2)) || !literal_order(arg(3))) {
+                    success = failure = "seq_cst";
+                }
+            }
+            const Temp found = temp();
+            const Temp ok = temp();
+            emit(mir::CmpXchg{found, ok, *at, expected, desired, success, failure,
+                              name == "compareExchangeWeak"});
+            const Slot r = new_slot(*rt_ty);
+            emit(mir::StorePtr{field_addr(Operand::addr_of(r), {rt_ty->elem, 0}),
+                               Operand::of(ok, Ty::boolean())});
+            emit(mir::StorePtr{field_addr(Operand::addr_of(r), {rt_ty->elem, 1}),
+                               from_store(Operand::of(found, *store_t))});
+            return load(r);
+        }
+        return unsupported(c.range, std::format("the atomic operation `{}`", name));
+    }
+
+    // §A4 an ordering argument: the LLVM ordering a literal names, or (held
+    // in a variable) "seq_cst" after the run-time check its use needs.
+    enum class OrderUse : std::uint8_t { Load, Store, Failure, Any };
+    static std::optional<std::string> literal_order_name(std::string_view n) {
+        if (n == "relaxed") { return "monotonic"; }
+        if (n == "acquire") { return "acquire"; }
+        if (n == "release") { return "release"; }
+        if (n == "acqRel") { return "acq_rel"; }
+        if (n == "seqCst") { return "seq_cst"; }
+        return std::nullopt;
+    }
+    std::optional<std::string> literal_order(const ast::Expr& e) {
+        const auto& x = strip_parens(e);
+        if (x.kind == ast::NodeKind::LeadingDotExpr) {
+            return literal_order_name(static_cast<const ast::LeadingDotExpr&>(x).name);
+        }
+        if (x.kind == ast::NodeKind::MemberExpr) {
+            const auto& mm = static_cast<const ast::MemberExpr&>(x);
+            if (mm.base->kind == ast::NodeKind::IdentExpr
+                && static_cast<const ast::IdentExpr&>(*mm.base).name == "MemoryOrder") {
+                return literal_order_name(mm.member);
+            }
+        }
+        return std::nullopt;
+    }
+    std::string ordering(const ast::Expr& e, OrderUse use, const ast::Expr* success = nullptr) {
+        if (const auto o = literal_order(e)) {
+            return *o;
+        }
+        // Held in a variable: MemoryOrder's tag (relaxed 0, acquire 1,
+        // release 2, acqRel 3, seqCst 4), checked as the C++ backend does.
+        const Operand v = lower_expr(e, std::nullopt);
+        const auto tag_of = [&](Operand ord) {
+            const Slot s = new_slot(ord.ty);
+            store(s, ord);
+            const Temp t = temp();
+            emit(mir::TagAddr{t, Operand::addr_of(s), ord.ty.elem});
+            return load_ptr(Operand::of(t, Ty::ptr()), Ty::integer(32, true));
+        };
+        if (v.ty.kind != Ty::Kind::Enum) {
+            unsupported(e.range, "an ordering of this kind");
+            return "seq_cst";
+        }
+        const Operand tag = tag_of(v);
+        auto is = [&](std::int64_t k) {
+            return cmp(mir::CmpOp::Eq, tag, Operand::imm_of(k, Ty::integer(32, true)));
+        };
+        if (use == OrderUse::Load) {
+            panic_if(is(2), "an atomic load can't carry the ordering '.release'");
+            panic_if(is(3), "an atomic load can't carry the ordering '.acqRel'");
+        } else if (use == OrderUse::Store) {
+            panic_if(is(1), "an atomic store can't carry the ordering '.acquire'");
+            panic_if(is(3), "an atomic store can't carry the ordering '.acqRel'");
+        } else if (use == OrderUse::Failure) {
+            panic_if(is(2), "a CAS failure ordering can't be '.release'");
+            panic_if(is(3), "a CAS failure ordering can't be '.acqRel'");
+            if (success != nullptr) {
+                // Stronger than its success ordering: seqCst without a
+                // seqCst success, or acquire without an acquiring one.
+                Operand stag;
+                if (const auto so = literal_order(*success)) {
+                    const std::int64_t k = *so == "monotonic" ? 0 : *so == "acquire" ? 1
+                                           : *so == "release"   ? 2 : *so == "acq_rel" ? 3 : 4;
+                    stag = Operand::imm_of(k, Ty::integer(32, true));
+                } else {
+                    stag = tag_of(lower_expr(*success, std::nullopt));
+                }
+                auto s_is = [&](std::int64_t k) {
+                    return cmp(mir::CmpOp::Eq, stag, Operand::imm_of(k, Ty::integer(32, true)));
+                };
+                const Operand s_acq = bin(mir::BinOp::Or, s_is(1), bin(mir::BinOp::Or, s_is(3), s_is(4)));
+                const Operand bad1 = bin(mir::BinOp::And, is(4),
+                                         cmp(mir::CmpOp::Eq, s_is(4), Operand::imm_of(0, Ty::boolean())));
+                const Operand bad2 = bin(mir::BinOp::And, is(1),
+                                         cmp(mir::CmpOp::Eq, s_acq, Operand::imm_of(0, Ty::boolean())));
+                panic_if(bin(mir::BinOp::Or, bad1, bad2),
+                         "the CAS failure ordering is stronger than its success ordering");
+            }
+        }
+        return "seq_cst";
     }
 
     // §A3 `Span.raw(at: p, count: n)` / `MutSpan.raw(...)`: a view of n

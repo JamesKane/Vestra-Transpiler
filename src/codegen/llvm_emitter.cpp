@@ -98,6 +98,9 @@ std::string operand(const Operand& o) {
     if (o.kind == Operand::Kind::SlotAddr) {
         return std::format("%s{}", o.temp);
     }
+    if (o.kind == Operand::Kind::GlobalAddr) {
+        return std::format("@\"{}\"", g_module->globals[o.temp].symbol);
+    }
     if (o.kind == Operand::Kind::Temp) {
         return std::format("%t{}", o.temp);
     }
@@ -704,6 +707,28 @@ public:
                     }
                 }
             }
+        }
+        // §4.5 the statics.
+        for (const auto& g : m_.globals) {
+            std::string init = "zeroinitializer";
+            if (g.init.size() == 1 && g.ty.kind != Ty::Kind::Array) {
+                init = operand(g.init[0]);
+            } else if (!g.init.empty()) {
+                init = "[";
+                for (std::size_t k = 0; k < g.init.size(); ++k) {
+                    init += (k == 0 ? "" : ", ") + typed(g.init[k]);
+                }
+                init += "]";
+            }
+            os_ << std::format("\n@\"{}\" = {}global {} {}", g.symbol,
+                               g.external ? "" : "internal ", ty_name(g.ty), init);
+            if (!g.section.empty()) {
+                os_ << std::format(", section \"{}\"", g.section);
+            }
+            if (g.align != 0) {
+                os_ << std::format(", align {}", g.align);
+            }
+            os_ << "\n";
         }
         for (const auto& f : m_.functions) {
             os_ << "\n";
@@ -1352,7 +1377,36 @@ private:
     void print(const mir::Function&, const mir::FNeg& i) {
         os_ << std::format("  %t{} = fneg {}\n", i.dst, typed(i.a));
     }
+    void print(const mir::Function&, const mir::AtomicLoad& i) {
+        os_ << std::format("  %t{} = load atomic {}, {} {}, align {}\n", i.dst, ty_name(i.ty),
+                           typed(i.ptr), i.order, layout(i.ty).size);
+    }
+    void print(const mir::Function&, const mir::AtomicStore& i) {
+        os_ << std::format("  store atomic {}, {} {}, align {}\n", typed(i.value), typed(i.ptr),
+                           i.order, layout(i.value.ty).size);
+    }
+    void print(const mir::Function&, const mir::AtomicRmw& i) {
+        os_ << std::format("  %t{} = atomicrmw {} {}, {} {}, align {}\n", i.dst, i.op,
+                           typed(i.ptr), typed(i.value), i.order, layout(i.value.ty).size);
+    }
+    void print(const mir::Function&, const mir::CmpXchg& i) {
+        const auto t = ty_name(i.expected.ty);
+        os_ << std::format("  %t{}.r = cmpxchg {}{}, {}, {} {} {}, align {}\n", i.found,
+                           i.weak ? "weak " : "", typed(i.ptr), typed(i.expected),
+                           typed(i.desired), i.success, i.failure, layout(i.expected.ty).size);
+        os_ << std::format("  %t{} = extractvalue {{ {}, i1 }} %t{}.r, 0\n", i.found, t, i.found);
+        os_ << std::format("  %t{} = extractvalue {{ {}, i1 }} %t{}.r, 1\n", i.ok, t, i.found);
+    }
+    void print(const mir::Function&, const mir::Fence& i) {
+        os_ << std::format("  fence {}{}\n", i.single_thread ? "syncscope(\"singlethread\") " : "",
+                           i.order);
+    }
     void print(const mir::Function&, const mir::Cast& i) {
+        // §A3 a pointer's address as an integer.
+        if (i.a.ty.kind == Ty::Kind::Ptr && i.to.kind == Ty::Kind::Int) {
+            os_ << std::format("  %t{} = ptrtoint {} to {}\n", i.dst, typed(i.a), ty_name(i.to));
+            return;
+        }
         // §A3 an integer address minted as a pointer.
         if (i.to.kind == Ty::Kind::Ptr) {
             os_ << std::format("  %t{} = inttoptr {} to ptr\n", i.dst, typed(i.a));

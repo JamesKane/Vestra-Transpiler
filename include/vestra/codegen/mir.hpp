@@ -102,7 +102,8 @@ using BlockId = std::uint32_t;
 
 // An instruction operand: a temporary or an immediate of type `ty`.
 struct Operand {
-    enum class Kind : std::uint8_t { Temp, Imm, SlotAddr };
+    // GlobalAddr: the address of Module::globals[temp].
+    enum class Kind : std::uint8_t { Temp, Imm, SlotAddr, GlobalAddr };
     Kind kind = Kind::Imm;
     Temp temp = 0;
     std::int64_t imm = 0;  // two's complement in `ty`'s width; a Str: Module::strings index
@@ -113,6 +114,7 @@ struct Operand {
     static Operand of(Temp t, Ty ty) { return {Kind::Temp, t, 0, ty, 0}; }
     static Operand imm_of(std::int64_t v, Ty ty) { return {Kind::Imm, 0, v, ty, 0}; }
     static Operand addr_of(Slot s) { return {Kind::SlotAddr, s, 0, Ty::ptr()}; }
+    static Operand global_addr(std::uint32_t g) { return {Kind::GlobalAddr, g, 0, Ty::ptr()}; }
     static Operand str_of(std::uint32_t index, std::uint64_t len) {
         return {Kind::Imm, 0, index, Ty::str(), 0, len};
     }
@@ -271,9 +273,47 @@ struct StorePtr {
     Operand ptr;
     Operand value;
 };
+// §A4 (§14.9) atomic operations on the integer at `ptr`, each with an LLVM
+// ordering ("monotonic", "acquire", "release", "acq_rel", "seq_cst").
+struct AtomicLoad {
+    Temp dst = 0;
+    Operand ptr;
+    Ty ty;
+    std::string order;
+};
+struct AtomicStore {
+    Operand ptr;
+    Operand value;
+    std::string order;
+};
+// `op` is an atomicrmw operation: xchg, add, sub, and, or, xor.
+struct AtomicRmw {
+    Temp dst = 0;
+    std::string op;
+    Operand ptr;
+    Operand value;
+    std::string order;
+};
+// The value found, and whether it was `expected` (and `desired` stored).
+struct CmpXchg {
+    Temp found = 0;
+    Temp ok = 0;
+    Operand ptr;
+    Operand expected;
+    Operand desired;
+    std::string success;
+    std::string failure;
+    bool weak = false;
+};
+// A fence; `single_thread` is a compiler fence (it orders nothing between
+// CPUs, only what the compiler may move).
+struct Fence {
+    std::string order;
+    bool single_thread = false;
+};
 using Inst = std::variant<Load, Store, Bin, Overflow, Cmp, Call, Cast, FNeg, Print, PrintInt, StrEq,
                           RtCall, ElemAddr, ArrayElemAddr, FieldAddr, TagAddr, PayloadAddr, SizeOf,
-                          LoadPtr, StorePtr>;
+                          LoadPtr, StorePtr, AtomicLoad, AtomicStore, AtomicRmw, CmpXchg, Fence>;
 
 struct Br {
     BlockId target = 0;
@@ -329,8 +369,22 @@ struct EnumDef {
     std::vector<std::vector<Ty>> cases;
 };
 
+// §4.5, §A1 a static: storage for the program's lifetime, never a
+// `constant` (`@noinit` storage and atomics are written through its
+// address). `init` empty is all zero; one operand is a scalar's value; N
+// are an array's elements.
+struct Global {
+    std::string symbol;
+    Ty ty;
+    std::vector<Operand> init;
+    bool external = false;  // `@symbol`: visible to the linker by that name
+    std::string section;    // `@section`
+    std::uint32_t align = 0;  // `@align`, or the type's own
+};
+
 struct Module {
     std::vector<Function> functions;
+    std::vector<Global> globals;
     std::vector<StructDef> structs;
     std::vector<EnumDef> enums;
     std::vector<std::string> panic_messages;

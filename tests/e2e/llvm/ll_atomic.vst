@@ -1,0 +1,78 @@
+// §4.5, §A4 (§14.9), §15.5 statics and atomics: a static holds a folded value, `@noinit` storage starts zero and is written through its address (`&s`, `.address`, a `MutPtr`), and an `Atomic[T]` static (T an integer, a Bool or 128 bits wide) is loaded, stored, exchanged, fetch-operated and compare-exchanged (strong and weak, succeeding and failing) with literal orderings or ones held in variables, which are checked where they run. The unit's `@panic_handler` runs on a panic before it aborts. Prints "7 0 49", "11 7 0", "1 true", "240 255 254 270", "0 9 9 1 3 ok", "1 2 3 11", "wide 5 9", then the store with `.acquire` panics into the handler, which prints "handled" and aborts. Both backends.
+
+static base: UInt32 = 7
+@noinit static scratch: [4]UInt32
+static counter: Atomic[UInt32] = 0
+static flag: Atomic[Bool] = false
+static bits: Atomic[UInt32] = 0
+static cas: Atomic[UInt32] = 0
+static wide: Atomic[UInt128] = 0
+static hits: Atomic[UInt32] = 0
+
+@extern("C")
+func putchar(_ c: Int32) -> Int32
+
+@panic_handler
+func onPanic(_ message: Str, _ file: StrConst, _ line: Int) -> Never {
+    let n = hits.fetchAdd(1, .seqCst)
+    with Extern {
+        let r = putchar(104) + putchar(97) + putchar(110) + putchar(100) + putchar(108)
+            + putchar(101) + putchar(100) + putchar(10)
+    }
+    abort()
+}
+
+func cell(_ i: UInt64) using RawMemory -> MutPtr[UInt32] {
+    return MutPtr.unchecked(fromAddress: (&scratch).address + i * 4)
+}
+
+func fill() using RawMemory {
+    cell(0).value = base * 7
+}
+
+func keep(_ st: MemoryOrder, _ ld: MemoryOrder) -> UInt32 {
+    counter.store(3, st)
+    return counter.load(ld)
+}
+
+func swapIn(_ s: MemoryOrder, _ f: MemoryOrder) -> UInt32 {
+    let r = cas.compareExchange(1, 2, s, f)
+    return r.actual + (if r.succeeded { 10 } else { 0 })
+}
+
+func main() using Log, Alloc -> Int32 {
+    var s0: UInt32 = 0
+    var s1: UInt32 = 0
+    with RawMemory {
+        fill()
+        s0 = cell(0).value
+        s1 = cell(1).value
+    }
+    println("\(base) \(s1) \(s0)")
+    counter.store(4, .release)
+    let prev = counter.fetchAdd(7, .acqRel)
+    let now = counter.load(.acquire)
+    let drained = counter.fetchSub(11, .release)
+    println("\(now) \(prev - drained + 14) \(counter.load(.relaxed))")
+    let was = flag.exchange(true, .seqCst)
+    println("\(UInt32(if was { 0 } else { 1 })) \(flag.load(.acquire))")
+    bits.store(0xF0, .release)
+    let a = bits.fetchOr(0x0F, .acqRel)
+    let b = bits.fetchAnd(0xFE, .acqRel)
+    let c = bits.fetchXor(0x01, .acqRel)
+    println("\(a) \(b) \(c) \(a + b + c + bits.load(.acquire) - 0x2DE)")
+    let miss = cas.compareExchange(5, 9, .seqCst, .acquire)
+    let hit = cas.compareExchange(0, 9, .seqCst, .acquire)
+    var weak = cas.compareExchange(9, 1, .acqRel, .relaxed)
+    while !weak.succeeded {
+        weak = cas.compareExchangeWeak(weak.actual, 1, .acqRel, .relaxed)
+    }
+    let tag = if !miss.succeeded && hit.succeeded { "ok" } else { "bad" }
+    println("\(miss.actual) \(hit.actual + 9) \(weak.actual) \(cas.load(.seqCst)) \(keep(.seqCst, .seqCst)) \(tag)")
+    println("\(keep(.relaxed, .relaxed) - 2) \(keep(.release, .acquire) - 1) \(keep(.seqCst, .relaxed)) \(swapIn(.acqRel, .acquire))")
+    wide.store(0, .release)
+    let wp = wide.fetchAdd(5, .acqRel)
+    println("wide \(UInt64(wp + wide.load(.acquire))) \(UInt64(wide.exchange(9, .seqCst) + 4))")
+    let bad = keep(.acquire, .acquire)
+    return Int32(bad)
+}

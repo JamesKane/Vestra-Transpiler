@@ -5868,6 +5868,8 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
             "ll_array|debug|vestra panic: index out of range"
             "ll_array_own|debug|21 scope"
             "ll_vec_vec|debug|ab c"
+            "ll_atomic|debug|handled"
+            "ll_atomic|release|handled"
             "ll_vec_vec|release|ab c"
             "ll_array_own|release|21 scope"
             "ll_array|release|vestra panic: index out of range"
@@ -5991,7 +5993,8 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
                    "examples/match" "examples/optional" "examples/chunks_demo"
                    "tests/e2e/freestanding/fs_wrap" "tests/e2e/freestanding/fs_div"
                    "tests/e2e/freestanding/fs_index" "tests/e2e/freestanding/fs_coalesce"
-                   "tests/e2e/freestanding/fs_enumfrom")
+                   "tests/e2e/freestanding/fs_enumfrom" "examples/panic_handler"
+                   "examples/addr_of" "tests/e2e/llvm/fs_atomic")
         get_filename_component(fsstem ${fsprog} NAME)
         add_test(
             NAME    e2e_llvm_fs_${fsstem}
@@ -5999,6 +6002,12 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
                     ${CMAKE_SOURCE_DIR}/${fsprog}.vst ${e2e_llvm_dir}/fs_${fsstem}
                     aarch64-none-elf -c)
     endforeach()
+    # §A4 each literal ordering reaches LLVM as written; a variable one runs
+    # seq_cst after its check (a single-threaded run can't tell them apart).
+    add_test(
+        NAME    e2e_llvm_atomic_orders
+        COMMAND sh -c "f=${e2e_llvm_dir}/atomic_orders.ll && $<TARGET_FILE:vestra> build --backend=llvm --no-libc --emit-only ${e2e_llvm_src}/fs_atomic.vst > $f && grep -q 'atomicrmw add ptr @.vestra.counter., i32 2 acq_rel' $f && grep -q 'atomicrmw sub ptr @.vestra.counter., i32 1 release' $f && grep -q 'atomicrmw and ptr @.vestra.counter., i32 255 monotonic' $f && grep -q 'atomicrmw or ptr @.vestra.counter., i32 1 acquire' $f && grep -q 'atomicrmw xor ptr @.vestra.counter., i32 2 seq_cst' $f && grep -q 'atomicrmw xchg ptr @.vestra.flag., i8 .* seq_cst' $f && grep -q 'cmpxchg weak ptr @.vestra.counter.' $f && grep -q 'i32 11 acq_rel acquire' $f && grep -q 'store atomic i128 1, ptr @.vestra.wide. release' $f && grep -q 'atomicrmw add ptr @.vestra.wide., i128 .* acq_rel' $f && grep -q 'store atomic i32 5, ptr @.vestra.counter. seq_cst' $f && grep -q 'an atomic store can.t carry the ordering' $f")
+
     # --llvm-checks (ASan, the leak count) needs libc.
     add_test(
         NAME    e2e_llvm_fs_checks_refused

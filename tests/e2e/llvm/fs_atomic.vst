@@ -1,0 +1,33 @@
+// §A4 (§14.9), §15.5 atomics in the freestanding profile: every operation, on 32-bit, Bool and 128-bit statics, with literal orderings and ones held in variables (their run-time checks panic the freestanding way). Built and assembled for bare metal, not run; its object must need no libc or libatomic symbol the C++ backend's doesn't.
+
+static counter: Atomic[UInt32] = 0
+static flag: Atomic[Bool] = false
+static wide: Atomic[UInt128] = 0
+@noinit @section("__DATA,__vestra") @align(64) static slab: [8]UInt64
+@symbol("vestra_ticks") static ticks: UInt64 = 1
+
+public func bump(_ ld: MemoryOrder, _ st: MemoryOrder) -> UInt32 {
+    counter.store(5, st)
+    let p = counter.fetchAdd(2, .acqRel) + counter.fetchSub(1, .release)
+    let q = counter.fetchAnd(0xFF, .relaxed) | counter.fetchOr(1, .acquire) ^ counter.fetchXor(2, .seqCst)
+    return p + q + counter.exchange(9, .seqCst) + counter.load(ld)
+}
+
+public func cas(_ s: MemoryOrder, _ f: MemoryOrder) -> Bool {
+    let r = counter.compareExchange(9, 10, s, f)
+    var w = counter.compareExchange(10, 11, .acqRel, .acquire)
+    while !w.succeeded {
+        w = counter.compareExchangeWeak(w.actual, 11, .acqRel, .acquire)
+    }
+    return r.succeeded && flag.exchange(true, .seqCst)
+}
+
+public func wideBump(_ d: UInt128) -> UInt128 {
+    wide.store(1, .release)
+    let r = wide.compareExchange(1, 2, .seqCst, .seqCst)
+    return wide.fetchAdd(d, .acqRel) + wide.load(.acquire) + r.actual
+}
+
+public func slot() using RawMemory -> UInt64 {
+    return (&slab).address + ticks
+}
