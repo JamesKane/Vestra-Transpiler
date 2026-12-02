@@ -64,12 +64,30 @@ spec assumes.
    3. Ownership: moves, drops, `deinit`, `Box`, `Vec`, `String`, `Span`
       (done in the LLVM backend; "Where it stands" says how).
    4. The runtime: panic, the hosted entry point, the freestanding profile,
-      and the Annex A intrinsics as LLVM intrinsics or inline asm
-      (`Sysreg`, barriers, cache and TLB ops, `Atomic[T]` with real
-      orderings, `swapContext`, vector tables, `@section` / `@align` /
-      `@symbol`).
+      and the Annex A intrinsics as LLVM intrinsics or inline asm. Done
+      when the LLVM backend lowers each of these, hosted and with
+      `--no-libc` (where the C++ backend's freestanding tests build them):
+      - `panic` and `@panic_handler`; the hosted entry point (done);
+      - the freestanding profile: `--no-libc` with `--target`, a target
+        triple, no libc symbol in the object;
+      - statics: initialized, `@noinit`, written through their address
+        (`&s`, `.address`), with `@section` / `@align` / `@symbol`;
+      - `Atomic[T]` with real orderings (load, store, exchange, the
+        `fetch` operations, strong and weak compareExchange, 128-bit);
+      - barriers, cache and TLB maintenance, and the pipeline hints
+        (`memoryBarrier`, `syncBarrier`, `instructionBarrier`,
+        `compilerFence`, `cleanData` …, `tlbInvalidate…`,
+        `waitForInterrupt` / `waitForEvent` / `signalEvent`, `relax`,
+        `nop`), and the memory intrinsics;
+      - `Sysreg` reads and writes;
+      - `Context` and `Scheduler.swapContext`;
+      - vector tables and `@interrupt` handlers;
+      - the function attributes `@inline`, `@stack_protector` and
+        `@kernel_init`.
    5. Generics by monomorphization, closures, `async` / `spawn` /
       `Channel` / `parallel`.
+   6. The rest of Annex A's types: MMIO views and `Volatile`,
+      `PerCpu`, `AtomicTaggedPointer`, `with InterruptsOff`.
 4. **Retire the C++ backend** once the spike kernel and the example corpus
    build and run through LLVM. Until then both backends stay green.
 
@@ -145,7 +163,8 @@ copied through the element glue).
 Anything else, and any build with imports or `--no-libc`, is reported as
 not lowered yet. 3.2 is done; a struct across the C ABI and `@repr` (3.1)
 and `derive` are reported. Next in 3.1:
-a struct across the C ABI and `@repr(C)`, tuples, `Char`,
+a struct across the C ABI and `@repr(C)` (and the other layout
+attributes), `inout` parameters, imports, `derive`, tuples, `Char`,
 `for` over an iterator, a float splice (printf can't match std::format's
 shortest form), 128-bit constants past the Int64 range, and
 `@panic_handler`.
@@ -191,7 +210,8 @@ lowering to C++. They are fixed by the new backend, not patched in the C++
 emitter, unless a patch is a few lines and closes an unsoundness the spike can
 hit:
 
-- Integer overflow traps in debug (Gaps §4).
+- ~~Integer overflow traps in debug (Gaps §4).~~ Done in the LLVM backend
+  (checked `+ - *`, shifts, conversions; wrapping in release).
 - ~~Division by zero traps (Gaps §4).~~ Done in the C++ emitter: `/`, `%`,
   `/=` and `%=` go through the prelude's `idiv` / `irem` unless the divisor
   is a nonzero literal.
@@ -199,11 +219,14 @@ hit:
   helpers.
 - ~~Bounds-checked `[N]T` and `Span` indexing (Gaps §19.10).~~ Done in the C++
   emitter: a single index lowers to the prelude's `__vstr::at`.
-- Left-to-right evaluation of arguments and operands (Gaps §19.9).
+- ~~Left-to-right evaluation of arguments and operands (Gaps §19.9).~~ Done
+  in the LLVM backend, which evaluates in written order (struct
+  constructor arguments too).
 - ~~`??` evaluates its right side lazily (Gaps §19.9).~~ Done in the C++
   emitter for any default with an effect; a global's initializer and a
   default holding `try` / `await` / `if` / `match` stay eager.
-- `Ptr[T]?` is one word (Gaps §9).
+- ~~`Ptr[T]?` is one word (Gaps §9).~~ Done in the LLVM backend (the
+  pointer niche).
 - The `@deterministic` FP contract (Gaps §13).
 - Tier V ABI: capabilities as parameters, editions, the link-time check
   (Gaps §15); lowered calling conventions such as `hvc64` / `win64`
