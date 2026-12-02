@@ -307,10 +307,12 @@ private:
                && struct_deinit_[t.elem] != nullptr;
     }
     // §5 a value that can't be duplicated (a `deinit` would run twice): a
-    // struct with a `deinit`, or anything holding one. The backend never
+    // struct with a `deinit`, a linear struct, a Box, or anything holding
+    // one. The backend never
     // copies one; a use sema doesn't count as a move is reported.
     std::vector<bool> struct_nocopy_;
     std::vector<bool> enum_nocopy_;
+    std::vector<bool> struct_linear_;  // §19.6 never copied either
     bool no_copy(Ty t) const {
         if (t.kind == Ty::Kind::Box) {
             return true;  // §5 a resource-owning type is never duplicated
@@ -486,6 +488,7 @@ private:
         struct_bad_.assign(mod_.structs.size(), false);
         enum_bad_.assign(mod_.enums.size(), false);
         struct_deinit_.assign(mod_.structs.size(), nullptr);
+        struct_linear_.assign(mod_.structs.size(), false);
         deinit_fn_.assign(mod_.structs.size(), kNoFn);
         for (const auto& d : unit_.decls) {
             if (res_.is_gated_out(d.get())) {
@@ -532,7 +535,7 @@ private:
             changed = false;
             auto part = [&](Ty t) { return no_copy(t); };
             for (std::size_t i = 0; i < mod_.structs.size(); ++i) {
-                const bool nc = struct_deinit_[i] != nullptr
+                const bool nc = struct_deinit_[i] != nullptr || struct_linear_[i]
                                 || std::ranges::any_of(mod_.structs[i].fields, part);
                 changed = changed || nc != struct_nocopy_[i];
                 struct_nocopy_[i] = nc;
@@ -561,6 +564,11 @@ private:
             }
         }
         std::ranges::for_each(mod_.types, refresh);
+        for (auto& o : enum_opt_) {
+            if (o) {
+                refresh(*o);
+            }
+        }
         owns_settled_ = true;
         for (const auto& d : unit_.decls) {
             if (res_.is_gated_out(d.get())) {
@@ -748,10 +756,9 @@ private:
             unsupported(sd.range, "a generic struct");
             return false;
         }
-        if (sd.is_linear) {
-            unsupported(sd.range, "a linear struct");
-            return false;
-        }
+        // §19.6 a linear struct lowers as any struct; sema has proved each
+        // value consumed (its module's own `sink` consumers drop it).
+        struct_linear_[struct_index_.at(&sd)] = sd.is_linear;
         auto& fields = mod_.structs[struct_index_.at(&sd)].fields;
         for (const auto& f : sd.fields) {
             if (!f.attributes.empty()) {

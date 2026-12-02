@@ -5864,6 +5864,8 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
             "ll_deinit|release|df try"
             "ll_box|debug|9 whole"
             "ll_box|release|9 whole"
+            "ll_linear|debug|closed b 2"
+            "ll_linear|release|closed b 2"
             "ll_enum_or|debug|got ed"
             "ll_enum_or|release|got ed"
             "ll_match_scalar|debug|two bc"

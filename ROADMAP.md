@@ -126,8 +126,10 @@ value is live; then the fields drop in reverse declaration order.
 `Box[T]` is one pointer to a heap cell (null when empty): `Box.new(v)`,
 `b.value` read and written in place, as a field, a payload (a type may
 hold itself through it) or a Vec element; dropping it drops the pointee
-and frees the cell. A value holding a `deinit` type or a Box is never
-copied: a use sema doesn't count as a move is reported (SPEC_GAPS §19.2).
+and frees the cell. A `linear` struct lowers as any struct: sema has
+proved each value consumed, and its module's consumers drop it. A value
+holding a `deinit` type, a Box or a linear struct is never copied: a use
+sema doesn't count as a move is reported (SPEC_GAPS §19.2).
 Anything else, and any build with imports or `--no-libc`, is reported as
 not lowered yet. 3.2 is done; a struct across the C ABI and `@repr` (3.1)
 and `derive` are reported. Next in 3.1:
