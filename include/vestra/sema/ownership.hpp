@@ -217,10 +217,35 @@ private:
         enum class Kind : std::uint8_t { Owned, Param, Self, Place } kind = Kind::Owned;
         const Symbol* root = nullptr;  // Owned: the scrutinee to consume
         std::string place;             // Param / Place: as written
+        std::string root_name;         // the name a change to it goes through ("" for a temporary)
     };
     std::unordered_map<const Symbol*, BoundFrom> bound_from_;
     [[nodiscard]] BoundFrom bound_source(const ast::Expr& scrutinee) const;
-    void note_bindings(const ast::Pattern* p, const BoundFrom& src);
+    void note_bindings(const ast::Pattern* p,
+                       const BoundFrom& src,
+                       std::vector<const Symbol*>* out = nullptr);
+    // §6, §19.3 while an arm or `if let` runs, its bindings read their
+    // scrutinee in place: a change to it (or a move of it) ends them, and a
+    // later use of one is reported.
+    std::vector<std::pair<std::string, const Symbol*>> lent_;
+    std::unordered_map<const Symbol*, std::string> stale_;
+    void lend(const std::vector<const Symbol*>& syms);
+    void unlend(std::size_t n);
+    void note_change(const ast::Expr& place);
+    void note_call_changes(const ast::CallExpr& c);
+    bool report_stale(const Symbol* sym, diag::SourceRange site);
+    void check_call_args(const ast::CallExpr& c);
+    // The structs and enums non_copyable_reason is inside: a type that holds
+    // itself adds nothing on the way back in (without this a recursive enum
+    // with many self-referencing payloads branches exponentially).
+    mutable std::vector<const ast::Decl*> nc_seen_;
+    struct SeenGuard {
+        std::vector<const ast::Decl*>& seen;
+        SeenGuard(std::vector<const ast::Decl*>& s, const ast::Decl* d) : seen(s) { seen.push_back(d); }
+        ~SeenGuard() { seen.pop_back(); }
+        SeenGuard(const SeenGuard&) = delete;
+        SeenGuard& operator=(const SeenGuard&) = delete;
+    };
     // Moving `sym`, a binding from a scrutinee: true when that is reported.
     bool consume_bound(const Symbol* sym, diag::SourceRange site);
     // Bindings already reported as leaking, so one leak is one error.

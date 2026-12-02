@@ -1,11 +1,11 @@
-// §9 an `if let` binding reads an owned value where it lies, so changing the optional while the branch runs would leave the binding dangling: reported, not lowered.
+// §9 an `if let` binding reads an owned value where it lies. Sema reports a use after a change to the optional; the LLVM backend still refuses any change while the branch runs (here after the last use): reported, not lowered.
 
 func main() using Log, Alloc -> Int32 {
     var g: String? = nil
     g.put("hi")
     if let s = g {
-        g = nil
         println(s)
+        g = nil
     }
     return 0
 }

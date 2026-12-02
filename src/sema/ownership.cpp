@@ -78,6 +78,8 @@ void OwnershipChecker::check_func(const ast::FuncDecl& f) {
     empty_places_.clear();
     borrows_.clear();
     bound_from_.clear();
+    lent_.clear();
+    stale_.clear();
     leak_reported_.clear();
     owed_params_.clear();
     current_func_ = &f;
@@ -183,6 +185,7 @@ void OwnershipChecker::check_stmt(const ast::Stmt& s) {
     }
     case ast::NodeKind::AssignStmt:
         check_place_assign(static_cast<const ast::AssignStmt&>(s));
+        note_change(*static_cast<const ast::AssignStmt&>(s).target);
         break;
     case ast::NodeKind::WhileStmt: {
         const auto& w = static_cast<const ast::WhileStmt&>(s);
@@ -346,6 +349,7 @@ void OwnershipChecker::check_expr(const ast::Expr& e) {
         // what it unwraps and must consume it in the then-branch.
         const Symbol* let_sym = nullptr;
         bool let_owned = false;
+        bool let_bound = false;
         if (i.cond) {
             check_expr(*i.cond);
             collect_nil_facts(*i.cond, true, then_facts);
@@ -364,6 +368,7 @@ void OwnershipChecker::check_expr(const ast::Expr& e) {
                 let_owned = true;
             } else if (let_sym != nullptr && !is_trivial(let_sym->type)) {
                 bound_from_[let_sym] = bound_source(*i.let_init);
+                let_bound = true;
             }
         }
         const auto pre_facts = empty_places_;
@@ -380,9 +385,14 @@ void OwnershipChecker::check_expr(const ast::Expr& e) {
         if (let_owned) {
             bindings_[let_sym].state = State::Live;
         }
+        const auto lent_mark = lent_.size();
+        if (let_bound) {
+            lend({let_sym});
+        }
         if (i.then_branch) {
             check_expr(*i.then_branch);
         }
+        unlend(lent_mark);
         if (let_owned) {
             if (auto it = bindings_.find(let_sym);
                 it != bindings_.end() && it->second.state == State::Live
@@ -452,10 +462,11 @@ void OwnershipChecker::check_expr(const ast::Expr& e) {
     case ast::NodeKind::MatchExpr: {
         const auto& m = static_cast<const ast::MatchExpr&>(e);
         check_expr(*m.scrutinee);
+        std::vector<std::vector<const Symbol*>> arm_binds(m.arms.size());
         {
             const auto src = bound_source(*m.scrutinee);
-            for (const auto& arm : m.arms) {
-                note_bindings(arm.pattern.get(), src);
+            for (std::size_t a = 0; a < m.arms.size(); ++a) {
+                note_bindings(m.arms[a].pattern.get(), src, &arm_binds[a]);
             }
         }
         // §10/§5 phase 2 — guards run in sequence before arm selection
@@ -470,10 +481,14 @@ void OwnershipChecker::check_expr(const ast::Expr& e) {
         BindingMap pre = bindings_;
         BindingMap merged = pre;
         std::vector<BindingMap> arm_states;
-        for (const auto& arm : m.arms) {
+        for (std::size_t a = 0; a < m.arms.size(); ++a) {
+            const auto& arm = m.arms[a];
             if (arm.body) {
                 bindings_ = pre;
+                const auto mark = lent_.size();
+                lend(arm_binds[a]);
                 check_expr(*arm.body);
+                unlend(mark);
                 // §19.5 an arm that panics never reaches the join.
                 if (stops(arm.body.get())) {
                     continue;
@@ -520,6 +535,11 @@ void OwnershipChecker::check_expr(const ast::Expr& e) {
 }
 
 void OwnershipChecker::check_call(const ast::CallExpr& c) {
+    check_call_args(c);
+    note_call_changes(c);
+}
+
+void OwnershipChecker::check_call_args(const ast::CallExpr& c) {
     if (check_optional_method(c)) {
         return;
     }
@@ -603,6 +623,7 @@ const Symbol* OwnershipChecker::place_symbol(const ast::Expr& e) const {
 }
 
 void OwnershipChecker::consume_place(const ast::Expr& e, diag::SourceRange site) {
+    note_change(e);
     if (consume_field(e, site)) {
         return;
     }
@@ -679,6 +700,9 @@ bool OwnershipChecker::check_field_use(const Symbol* root,
                                        const std::string& path,
                                        diag::SourceRange site) {
     note_capture(root, site);
+    if (report_stale(root, site)) {
+        return true;
+    }
     auto it = bindings_.find(root);
     if (it == bindings_.end()) {
         return false;
@@ -896,6 +920,9 @@ void OwnershipChecker::check_use(const ast::IdentExpr& ident) {
     const auto* sym = resolution_->symbol_of(&ident);
     note_capture(sym, ident.range);
     if (sym == nullptr || !is_trackable_kind(sym->kind) || is_trivial(sym->type)) {
+        return;
+    }
+    if (report_stale(sym, ident.range)) {
         return;
     }
     auto it = bindings_.find(sym);
@@ -1280,7 +1307,7 @@ OwnershipChecker::BoundFrom OwnershipChecker::bound_source(const ast::Expr& scru
     if (x.kind == ast::NodeKind::SelfExpr) {
         const bool sink = current_func_ != nullptr
                           && current_func_->recv_mode == ast::FuncDecl::RecvMode::Sink;
-        return BoundFrom{sink ? K::Owned : K::Self, nullptr, "self"};
+        return BoundFrom{sink ? K::Owned : K::Self, nullptr, "self", "self"};
     }
     if (x.kind == ast::NodeKind::IdentExpr) {
         const auto* sym = resolution_->symbol_of(&x);
@@ -1289,27 +1316,32 @@ OwnershipChecker::BoundFrom OwnershipChecker::bound_source(const ast::Expr& scru
             return {};
         }
         if (sym->kind == SymbolKind::Static) {
-            return BoundFrom{K::Place, nullptr, name};
+            return BoundFrom{K::Place, nullptr, name, name};
         }
         if (sym->kind == SymbolKind::Parameter && current_func_ != nullptr) {
             for (const auto& p : current_func_->params) {
                 if (p.name == name) {
-                    return p.mode == ast::ParamMode::Sink ? BoundFrom{K::Owned, sym, {}}
-                                                          : BoundFrom{K::Param, nullptr, name};
+                    return p.mode == ast::ParamMode::Sink ? BoundFrom{K::Owned, sym, {}, name}
+                                                          : BoundFrom{K::Param, nullptr, name, name};
                 }
             }
         }
-        return BoundFrom{K::Owned, is_trackable_kind(sym->kind) ? sym : nullptr, {}};
+        if (!is_trackable_kind(sym->kind)) {
+            return {};
+        }
+        return BoundFrom{K::Owned, sym, {}, name};
     }
     if (x.kind == ast::NodeKind::MemberExpr || x.kind == ast::NodeKind::IndexExpr) {
         if (auto k = storage_place(x)) {
-            return BoundFrom{K::Place, nullptr, k->render()};
+            return BoundFrom{K::Place, nullptr, k->render(), k->parts.front().text};
         }
     }
     return {};
 }
 
-void OwnershipChecker::note_bindings(const ast::Pattern* p, const BoundFrom& src) {
+void OwnershipChecker::note_bindings(const ast::Pattern* p,
+                                     const BoundFrom& src,
+                                     std::vector<const Symbol*>* out) {
     if (p == nullptr) {
         return;
     }
@@ -1318,21 +1350,24 @@ void OwnershipChecker::note_bindings(const ast::Pattern* p, const BoundFrom& src
         if (const auto* sym = resolution_->pattern_symbol(p);
             sym != nullptr && !is_trivial(sym->type)) {
             bound_from_[sym] = src;
+            if (out != nullptr) {
+                out->push_back(sym);
+            }
         }
         break;
     case ast::NodeKind::EnumPat:
         for (const auto& c : static_cast<const ast::EnumPat&>(*p).children) {
-            note_bindings(c.get(), src);
+            note_bindings(c.get(), src, out);
         }
         break;
     case ast::NodeKind::TuplePat:
         for (const auto& c : static_cast<const ast::TuplePat&>(*p).elements) {
-            note_bindings(c.get(), src);
+            note_bindings(c.get(), src, out);
         }
         break;
     case ast::NodeKind::OrPat:
         for (const auto& c : static_cast<const ast::OrPat&>(*p).alternatives) {
-            note_bindings(c.get(), src);
+            note_bindings(c.get(), src, out);
         }
         break;
     default:
@@ -1377,6 +1412,134 @@ bool OwnershipChecker::consume_bound(const Symbol* sym, diag::SourceRange site) 
                                                           src.place,
                                                           why))
                           .at(site));
+    return true;
+}
+
+void OwnershipChecker::lend(const std::vector<const Symbol*>& syms) {
+    for (const auto* sym : syms) {
+        auto it = bound_from_.find(sym);
+        if (it != bound_from_.end() && !it->second.root_name.empty()) {
+            lent_.emplace_back(it->second.root_name, sym);
+        }
+    }
+}
+
+void OwnershipChecker::unlend(std::size_t n) {
+    lent_.resize(n);
+}
+
+namespace {
+
+// The name a place is reached through: `b` of `b.f[i]`, `self` of `self.x`.
+std::string root_name(const ast::Expr& e) {
+    const ast::Expr* x = &strip_parens(e);
+    while (true) {
+        if (x->kind == ast::NodeKind::MemberExpr) {
+            x = &strip_parens(*static_cast<const ast::MemberExpr&>(*x).base);
+        } else if (x->kind == ast::NodeKind::IndexExpr) {
+            x = &strip_parens(*static_cast<const ast::IndexExpr&>(*x).base);
+        } else {
+            break;
+        }
+    }
+    if (x->kind == ast::NodeKind::SelfExpr) {
+        return "self";
+    }
+    if (x->kind == ast::NodeKind::IdentExpr) {
+        return static_cast<const ast::IdentExpr&>(*x).name;
+    }
+    return {};
+}
+
+}  // namespace
+
+void OwnershipChecker::note_change(const ast::Expr& place) {
+    const auto root = root_name(place);
+    if (root.empty()) {
+        return;
+    }
+    for (const auto& [name, sym] : lent_) {
+        if (name == root) {
+            stale_.try_emplace(sym, root);
+        }
+    }
+}
+
+// A call changes what it takes `&` and, for a mutating method (the resolver's
+// check_call_writes), its receiver.
+void OwnershipChecker::note_call_changes(const ast::CallExpr& c) {
+    if (lent_.empty()) {
+        return;
+    }
+    for (const auto& arg : c.args) {
+        if (arg.is_inout && arg.value != nullptr) {
+            note_change(*arg.value);
+        }
+    }
+    if (c.callee == nullptr || c.callee->kind != ast::NodeKind::MemberExpr) {
+        return;
+    }
+    const auto& m = static_cast<const ast::MemberExpr&>(*c.callee);
+    auto bt = m.base != nullptr ? resolution_->type_of(m.base.get()) : nullptr;
+    if (bt == nullptr) {
+        return;
+    }
+    bool mutates = false;
+    switch (bt->kind()) {
+    case TypeKind::Vec:
+        mutates = m.member == "push" || m.member == "pop" || m.member == "set"
+                  || m.member == "clear" || m.member == "insert" || m.member == "remove";
+        break;
+    case TypeKind::String:
+        mutates = m.member == "append" || m.member == "push";
+        break;
+    case TypeKind::HashMap:
+        mutates = m.member == "set" || m.member == "remove";
+        break;
+    case TypeKind::Optional:
+        mutates = m.member == "take" || m.member == "put";
+        break;
+    case TypeKind::Struct:
+    case TypeKind::Enum:
+        if (const auto* d = bt->nominal_decl()) {
+            const std::vector<ast::DeclPtr>* methods = nullptr;
+            if (d->kind == ast::NodeKind::Struct) {
+                methods = &static_cast<const ast::StructDecl*>(d)->methods;
+            } else if (d->kind == ast::NodeKind::Enum) {
+                methods = &static_cast<const ast::EnumDecl*>(d)->methods;
+            }
+            if (methods != nullptr) {
+                for (const auto& md : *methods) {
+                    if (md->kind == ast::NodeKind::Func
+                        && static_cast<const ast::FuncDecl&>(*md).name == m.member) {
+                        mutates = static_cast<const ast::FuncDecl&>(*md).recv_mode
+                                  == ast::FuncDecl::RecvMode::Inout;
+                    }
+                }
+            }
+        }
+        break;
+    default:
+        break;
+    }
+    if (mutates) {
+        note_change(*m.base);
+    }
+}
+
+bool OwnershipChecker::report_stale(const Symbol* sym, diag::SourceRange site) {
+    auto it = stale_.find(sym);
+    if (it == stale_.end()) {
+        return false;
+    }
+    reporter_->report(
+        diag::Diagnostic::error(std::format("use of '{}' after '{}' was changed or moved: '{}' is "
+                                            "bound from it; take `copy {}` before the change",
+                                            sym->name,
+                                            it->second,
+                                            sym->name,
+                                            sym->name))
+            .at(site));
     return true;
 }
 
@@ -1802,9 +1965,10 @@ std::string OwnershipChecker::non_copyable_reason(TypePtr t, int depth) const {
         return {};
     case TypeKind::Struct: {
         const auto* d = t->nominal_decl();
-        if (d == nullptr || d->kind != ast::NodeKind::Struct) {
+        if (d == nullptr || d->kind != ast::NodeKind::Struct || std::ranges::contains(nc_seen_, d)) {
             return {};
         }
+        const SeenGuard guard{nc_seen_, d};
         const auto& s = static_cast<const ast::StructDecl&>(*d);
         if (s.deinit_body != nullptr) {
             return "has a deinit";
@@ -1820,9 +1984,10 @@ std::string OwnershipChecker::non_copyable_reason(TypePtr t, int depth) const {
     }
     case TypeKind::Enum: {
         const auto* d = t->nominal_decl();
-        if (d == nullptr || d->kind != ast::NodeKind::Enum) {
+        if (d == nullptr || d->kind != ast::NodeKind::Enum || std::ranges::contains(nc_seen_, d)) {
             return {};
         }
+        const SeenGuard guard{nc_seen_, d};
         for (const auto& c : static_cast<const ast::EnumDecl&>(*d).cases) {
             for (const auto& [label, pt] : c.payload) {
                 if (auto ct = resolution_->types()->member_type(pt.get())) {

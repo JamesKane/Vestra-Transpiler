@@ -1,4 +1,4 @@
-// §6 a `match` arm's binding reads an owned payload where it lies, so changing the scrutinee while the arm runs (here reassigning `self`) would leave the binding dangling: reported, not lowered.
+// §6 a `match` arm's binding reads an owned payload where it lies. Sema reports a use after a change to the scrutinee; the LLVM backend still refuses any change while the arm runs (here reassigning `self` after the last use): reported, not lowered.
 
 enum Msg {
     case text(String)
@@ -6,7 +6,7 @@ enum Msg {
 
     inout func clear() using Log, Alloc {
         match self {
-            case .text(let s): { self = .none; println(s) }
+            case .text(let s): { println(s); self = .none }
             default: { }
         }
     }

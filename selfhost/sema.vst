@@ -5538,12 +5538,21 @@ struct OwnEnv {
     var bndKind: Vec[String]    // ... where its value lives ("own", "param", "self", "place") ...
     var bndInfo: Vec[String]    // ... the owned scrutinee to move with it, or the place as written
     var selfSink: Bool          // per method: the receiver is `sink`
+    var bndRoot: Vec[String]    // parallel to bndName: the name a change to its source goes through
+    var lentName: Vec[String]   // per arm / if let: bindings reading their scrutinee in place ...
+    var lentRoot: Vec[String]   // ... and the name a change to it goes through
+    var staleName: Vec[String]  // bindings whose scrutinee changed while they were lent ...
+    var staleRoot: Vec[String]  // ... and the name it changed through
+    var mOwner: Vec[String]     // global: struct / enum method rows — owner ...
+    var mName: Vec[String]      // ... method name ...
+    var mInout: Vec[Bool]       // ... and whether its receiver is `inout`
 }
 
 // §6, §19.2 where a binding's value lives (the bootstrap's BoundFrom).
 struct OwnBnd {
     var kind: String
     var info: String
+    var root: String   // "" for a temporary
 }
 
 // §19.6 a storage place: a field / element path from a root this function
@@ -5592,8 +5601,14 @@ func ownCollectDecl(_ env: inout OwnEnv, _ d: Nd) using Alloc {
     match d {
         case .funcD(let vis, let mods, let name, let g, let params, let caps, let t, let r, let b):
             ownCollectFunc(env, name, params, r)
-        case .structD(let vis, let name, let fl, let m, let dn, let isLinear, let generics): ownCollectStructD(env, name, isLinear, fl, dn, generics)
-        case .enumD(let vis, let name, let cs, let m, let generics): ownCollectEnum(env, name, cs)
+        case .structD(let vis, let name, let fl, let m, let dn, let isLinear, let generics): {
+            ownCollectStructD(env, name, isLinear, fl, dn, generics)
+            ownCollectMethods(env, name, m)
+        }
+        case .enumD(let vis, let name, let cs, let m, let generics): {
+            ownCollectEnum(env, name, cs)
+            ownCollectMethods(env, name, m)
+        }
         case .staticD(let vis, let name, let ty, let v): ownCollectStatic(env, name, ty)
         default: noop()
     }
@@ -5975,6 +5990,10 @@ func ownResetBindings(_ env: inout OwnEnv) using Alloc {
     while env.locTy.len() > 0 { let _ = env.locTy.pop() }
     while env.borrows.len() > 0 { let _ = env.borrows.pop() }
     ownBndTruncate(env, 0)
+    while env.lentName.len() > 0 { let _ = env.lentName.pop() }
+    while env.lentRoot.len() > 0 { let _ = env.lentRoot.pop() }
+    while env.staleName.len() > 0 { let _ = env.staleName.pop() }
+    while env.staleRoot.len() > 0 { let _ = env.staleRoot.pop() }
     ownClearFacts(env)
 }
 
@@ -6135,6 +6154,7 @@ func ownConsume(_ env: inout OwnEnv, _ name: String) using Alloc {
 
 func ownUse(_ env: inout OwnEnv, _ name: String) using Alloc {
     ownNoteCapture(env, name)
+    if ownReportStale(env, name) { return }
     let idx = ownFind(env, name)
     if idx >= 0 && (env.consumed.get(idx) ?? false) { env.bad.push(ownUseAfter(name)); return }
     let mf = ownMovedField(env, name)
@@ -7120,7 +7140,12 @@ func ownIf(_ env: inout OwnEnv, _ ln: String, _ li: Vec[Nd], _ cond: Vec[Nd], _ 
     ownFactsAdd(env, thenF)
     if letOwned { ownPush(env, ln, false, true) }
     if bound { ownPush(env, ln, false, false) }
+    let lm = env.lentName.len()
+    var lnames: Vec[String] = Vec.new()
+    if bound { lnames.push(copy ln) }
+    ownLend(env, lnames)
     ownBoxed(env, thenB)
+    ownUnlend(env, lm, lnames)
     if letOwned { ownEndIfLet(env, ln, thenB) }
     if bound {
         let bi = ownFindLast(env, ln)
@@ -7226,7 +7251,10 @@ func ownMatch(_ env: inout OwnEnv, _ scr: Vec[Nd], _ arms: Vec[Nd]) using Alloc 
             ownLoad(env, pre)
             let names = ownArmBinds(env, arms.get(a) ?? Nd.wildcard, sty, src, false)
             ownPushAll(env, names)
+            let lm = env.lentName.len()
+            ownLend(env, names)
             ownBoxed(env, body)
+            ownUnlend(env, lm, names)
             ownDropAll(env, names)
             if !ownStops(env, body) {   // §19.5 an arm that panics never reaches the join
                 let st = ownSnap(env)
@@ -7254,32 +7282,32 @@ func ownBndSrc(_ env: inout OwnEnv, _ v: Vec[Nd]) using Alloc -> OwnBnd {
             case .ident(let x): ownBndIdent(env, x)
             case .member(let b, let m, let c): ownBndPlace(env, v)
             case .index(let b, let ix): ownBndPlace(env, v)
-            default: OwnBnd(kind: own("own"), info: own(""))
+            default: OwnBnd(kind: own("own"), info: own(""), root: own(""))
         }
     }
-    return OwnBnd(kind: own("own"), info: own(""))
+    return OwnBnd(kind: own("own"), info: own(""), root: own(""))
 }
 
 func ownBndSelf(_ env: inout OwnEnv) using Alloc -> OwnBnd {
-    if env.selfSink { return OwnBnd(kind: own("own"), info: own("")) }
-    return OwnBnd(kind: own("self"), info: own("self"))
+    if env.selfSink { return OwnBnd(kind: own("own"), info: own(""), root: own("self")) }
+    return OwnBnd(kind: own("self"), info: own("self"), root: own("self"))
 }
 
 func ownBndIdent(_ env: inout OwnEnv, _ n: String) using Alloc -> OwnBnd {
-    if ownFindIn(env.locName, n) >= 0 { return OwnBnd(kind: own("own"), info: copy n) }
+    if ownFindIn(env.locName, n) >= 0 { return OwnBnd(kind: own("own"), info: copy n, root: copy n) }
     let pi = ownFindIn(env.pName, n)
     if pi >= 0 {
-        if streq(env.pMode.get(pi) ?? own(""), "sink ") { return OwnBnd(kind: own("own"), info: copy n) }
-        return OwnBnd(kind: own("param"), info: copy n)
+        if streq(env.pMode.get(pi) ?? own(""), "sink ") { return OwnBnd(kind: own("own"), info: copy n, root: copy n) }
+        return OwnBnd(kind: own("param"), info: copy n, root: copy n)
     }
-    if ownFindIn(env.staticName, n) >= 0 { return OwnBnd(kind: own("place"), info: copy n) }
-    return OwnBnd(kind: own("own"), info: own(""))
+    if ownFindIn(env.staticName, n) >= 0 { return OwnBnd(kind: own("place"), info: copy n, root: copy n) }
+    return OwnBnd(kind: own("own"), info: own(""), root: own(""))
 }
 
 func ownBndPlace(_ env: inout OwnEnv, _ v: Vec[Nd]) using Alloc -> OwnBnd {
     let pl = ownPlace(env, v)
-    if pl.ok { return OwnBnd(kind: own("place"), info: own(pl.text)) }
-    return OwnBnd(kind: own("own"), info: own(""))
+    if pl.ok { return OwnBnd(kind: own("place"), info: own(pl.text), root: ownRootName(v)) }
+    return OwnBnd(kind: own("own"), info: own(""), root: own(""))
 }
 
 // The scrutinee's declared type (empty when unknown).
@@ -7333,6 +7361,7 @@ func ownBindName(_ env: inout OwnEnv, _ n: String, _ t: Nd, _ src: OwnBnd, _ reg
         env.bndName.push(copy n)
         env.bndKind.push(own(src.kind))
         env.bndInfo.push(own(src.info))
+        env.bndRoot.push(own(src.root))
     }
 }
 
@@ -7415,6 +7444,7 @@ func ownBindLet(_ env: inout OwnEnv, _ ln: String, _ li: Vec[Nd]) using Alloc ->
     env.bndName.push(copy ln)
     env.bndKind.push(own(src.kind))
     env.bndInfo.push(own(src.info))
+    env.bndRoot.push(own(src.root))
     return true
 }
 
@@ -7441,6 +7471,7 @@ func ownBndTruncate(_ env: inout OwnEnv, _ n: Int) {
         let _ = env.bndName.pop()
         let _ = env.bndKind.pop()
         let _ = env.bndInfo.pop()
+        let _ = env.bndRoot.pop()
     }
 }
 
@@ -7468,6 +7499,149 @@ func ownConsumeBound(_ env: inout OwnEnv, _ name: String) using Alloc -> Bool {
     if streq(kind, "param") { m.append("it's a `read` or `inout` parameter, so the caller still owns it; use `copy` or take it as `sink`") }
     else if streq(kind, "self") { m.append("it's the receiver of a method that doesn't take `self` as `sink`, so the caller still owns it; use `copy`") }
     else { m.append("it's bound from a place that would still hold it; use `copy`") }
+    env.bad.push(m)
+    return true
+}
+
+// ----- §6, §19.3 a lent binding ends when its scrutinee changes --------------
+// While an arm or `if let` runs, its bindings read their scrutinee in place:
+// a change to it (or a move of it) ends them, and a later use is reported.
+func ownLend(_ env: inout OwnEnv, _ names: Vec[String]) using Alloc {
+    var i: Int = 0
+    while i < names.len() {
+        let n = names.get(i) ?? own("")
+        let bi = ownFindIn(env.bndName, n)
+        if bi >= 0 {
+            let r = env.bndRoot.get(bi) ?? own("")
+            if !streq(r, "") {
+                env.lentName.push(copy n)
+                env.lentRoot.push(r)
+            }
+        }
+        i = i + 1
+    }
+}
+
+func ownUnlend(_ env: inout OwnEnv, _ mark: Int, _ names: Vec[String]) using Alloc {
+    while env.lentName.len() > mark {
+        let _ = env.lentName.pop()
+        let _ = env.lentRoot.pop()
+    }
+    let keepN = copy env.staleName
+    let keepR = copy env.staleRoot
+    while env.staleName.len() > 0 { let _ = env.staleName.pop() }
+    while env.staleRoot.len() > 0 { let _ = env.staleRoot.pop() }
+    var i: Int = 0
+    while i < keepN.len() {
+        let n = keepN.get(i) ?? own("")
+        if ownFindIn(names, n) < 0 {
+            env.staleName.push(n)
+            env.staleRoot.push(keepR.get(i) ?? own(""))
+        }
+        i = i + 1
+    }
+}
+
+// The name a place is reached through: `b` of `b.f[i]`, `self` of `self.x`.
+func ownRootName(_ v: Vec[Nd]) using Alloc -> String {
+    if let n = v.get(0) {
+        return match n {
+            case .paren(let x): ownRootName(x)
+            case .member(let b, let m, let c): ownRootName(b)
+            case .index(let b, let ix): ownRootName(b)
+            case .ident(let x): own(x)
+            case .selfE: own("self")
+            default: own("")
+        }
+    }
+    return own("")
+}
+
+func ownChange(_ env: inout OwnEnv, _ v: Vec[Nd]) using Alloc {
+    if env.lentName.len() == 0 { return }
+    let r = ownRootName(v)
+    if streq(r, "") { return }
+    var i: Int = 0
+    while i < env.lentName.len() {
+        let n = env.lentName.get(i) ?? own("")
+        if streq(env.lentRoot.get(i) ?? own(""), r) && ownFindIn(env.staleName, n) < 0 {
+            env.staleName.push(n)
+            env.staleRoot.push(copy r)
+        }
+        i = i + 1
+    }
+}
+
+func ownAssignS(_ env: inout OwnEnv, _ t: Vec[Nd], _ v: Vec[Nd]) using Alloc {
+    ownAssign(env, t, v)
+    ownChange(env, t)
+}
+
+// A call changes what it takes `&` and, for a mutating method, its receiver.
+func ownCallChanges(_ env: inout OwnEnv, _ callee: Vec[Nd], _ args: Vec[Nd]) using Alloc {
+    if env.lentName.len() == 0 { return }
+    var i: Int = 0
+    while i < args.len() {
+        match args.get(i) ?? Nd.wildcard {
+            case .arg(let l, let io, let v): { if io { ownChange(env, v) } }
+            default: { }
+        }
+        i = i + 1
+    }
+    if let c = callee.get(0) {
+        match c {
+            case .member(let base, let m, let ch): { if ownRecvMutates(env, base, m) { ownChange(env, base) } }
+            default: { }
+        }
+    }
+}
+
+func ownRecvMutates(_ env: inout OwnEnv, _ base: Vec[Nd], _ m: String) using Alloc -> Bool {
+    let ty = ownScrTy(env, base)
+    if ty.len() == 0 { return false }
+    if ownOptInner(ty.get(0) ?? Nd.wildcard).len() > 0 { return streq(m, "take") || streq(m, "put") }
+    let h = ownTyHead(ty)
+    if streq(h, "Vec") {
+        return streq(m, "push") || streq(m, "pop") || streq(m, "set") || streq(m, "clear") || streq(m, "insert") || streq(m, "remove")
+    }
+    if streq(h, "String") { return streq(m, "append") || streq(m, "push") }
+    if streq(h, "HashMap") { return streq(m, "set") || streq(m, "remove") }
+    var out: Bool = false
+    var i: Int = 0
+    while i < env.mOwner.len() {
+        if streq(env.mOwner.get(i) ?? own(""), h) && streq(env.mName.get(i) ?? own(""), m) { out = env.mInout.get(i) ?? false }
+        i = i + 1
+    }
+    return out
+}
+
+func ownCollectMethods(_ env: inout OwnEnv, _ owner: String, _ ms: Vec[Nd]) using Alloc {
+    var i: Int = 0
+    while i < ms.len() {
+        match ms.get(i) ?? Nd.wildcard {
+            case .funcD(let vis, let mods, let name, let g, let params, let caps, let t, let r, let b): {
+                env.mOwner.push(copy owner)
+                env.mName.push(copy name)
+                env.mInout.push(containsSub(mods, "inout "))
+            }
+            default: { }
+        }
+        i = i + 1
+    }
+}
+
+func ownReportStale(_ env: inout OwnEnv, _ name: String) using Alloc -> Bool {
+    let si = ownFindIn(env.staleName, name)
+    if si < 0 { return false }
+    var m: String = "use of '"
+    m.append(name)
+    m.append("' after '")
+    m.append(env.staleRoot.get(si) ?? own(""))
+    m.append("' was changed or moved: '")
+    m.append(name)
+    m.append("' is bound from it; take `copy ")
+    m.append(name)
+    m.append("` before the change")
     env.bad.push(m)
     return true
 }
@@ -7517,7 +7691,7 @@ func ownStmt(_ env: inout OwnEnv, _ s: Nd) using Alloc {
         case .varS(let p, let ty, let v): ownLet(env, p, ty, v)
         case .exprS(let e): ownExprStmt(env, e)
         case .retS(let v): ownRet(env, v)
-        case .assignS(let op, let t, let v): ownAssign(env, t, v)
+        case .assignS(let op, let t, let v): ownAssignS(env, t, v)
         case .whileS(let c, let b, let wLbl): ownLoop(env, c, b, false)
         case .repeatS(let c, let b, let wLbl): ownRepeat(env, c, b)
         case .forS(let pp, let it, let b, let wLbl): ownLoop(env, it, b, true)
@@ -7664,6 +7838,11 @@ func ownWith(_ env: inout OwnEnv, _ vals: Vec[Nd], _ body: Vec[Nd]) using Alloc 
 }
 
 func ownCall(_ env: inout OwnEnv, _ callee: Vec[Nd], _ args: Vec[Nd]) using Alloc {
+    ownCallArgs(env, callee, args)
+    ownCallChanges(env, callee, args)
+}
+
+func ownCallArgs(_ env: inout OwnEnv, _ callee: Vec[Nd], _ args: Vec[Nd]) using Alloc {
     if ownOptMethod(env, callee, args) { return }
     ownCallee(env, callee)
     let fname = exCalleeNameBoxed(callee)
@@ -7796,6 +7975,9 @@ func ownConsumeBoxed(_ env: inout OwnEnv, _ v: Vec[Nd]) using Alloc {
 }
 
 func ownConsumeExpr(_ env: inout OwnEnv, _ e: Nd) using Alloc {
+    var boxed: Vec[Nd] = Vec.new()
+    boxed.push(copy e)
+    ownChange(env, boxed)
     match e {
         case .ident(let n): ownConsume(env, n)
         case .paren(let inner): ownConsumeBoxed(env, inner)
@@ -7877,6 +8059,7 @@ func ownMemberUse(_ env: inout OwnEnv, _ e: Nd, _ base: Vec[Nd]) using Alloc {
     let fp = ownFieldPath(env, e)
     if !fp.ok { ownBoxed(env, base); return }
     ownNoteCapture(env, fp.root)
+    if ownReportStale(env, fp.root) { return }
     let ri = ownFind(env, fp.root)
     if ri >= 0 && (env.consumed.get(ri) ?? false) { env.bad.push(ownUseAfter(fp.root)); return }
     let full = ownFull(fp)
@@ -15247,7 +15430,9 @@ func main() -> Int32 {
                                       fKeys: Vec.new(), fIds: Vec.new(), fStatic: Vec.new(),
                                       copyCand: Vec.new(), copyStructs: Vec.new(),
                                       payCase: Vec.new(), bndName: Vec.new(), bndKind: Vec.new(),
-                                      bndInfo: Vec.new(), selfSink: false)
+                                      bndInfo: Vec.new(), selfSink: false, bndRoot: Vec.new(),
+                                      lentName: Vec.new(), lentRoot: Vec.new(), staleName: Vec.new(),
+                                      staleRoot: Vec.new(), mOwner: Vec.new(), mName: Vec.new(), mInout: Vec.new())
                     ownCheck(&oenv, u)
                     var o: Int = 0
                     while o < oenv.bad.len() {

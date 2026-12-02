@@ -1,4 +1,4 @@
-// §6 a `match` binding borrows from an element of the Vec it matches, so growing that Vec in the arm (which may move its buffer) is reported.
+// §6 a `match` binding borrows from an element of the Vec it matches. Sema reports a use after growing that Vec (which may move its buffer); the LLVM backend still refuses the growth anywhere in the arm (here after the last use): reported, not lowered.
 
 enum Msg {
     case text(String)
@@ -10,8 +10,8 @@ func main() using Log, Alloc -> Int32 {
     v.push(.text("hi"))
     match v[0] {
         case .text(let s): {
-            v.push(.none)
             println(s)
+            v.push(.none)
         }
         default: { }
     }

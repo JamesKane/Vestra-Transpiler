@@ -1,0 +1,89 @@
+// §6, §19.3 a change to a `match` or `if let` scrutinee ends only its non-trivial bindings: one used before the change, a `copy` taken before it, a Trivial binding, a binding of a temporary and a change to another value are all fine, and each arm's bindings are its own.
+
+enum Msg {
+    case text(String)
+    case num(Int32)
+    case none
+}
+
+func mk() -> Msg {
+    return .text("made")
+}
+
+func usedFirst() -> Int64 {
+    var b: Msg = .text("a")
+    match b {
+        case .text(let s): {
+            let n = s.len()
+            b = .none
+            return n
+        }
+        default: { return 0 }
+    }
+}
+
+func copied() -> Int64 {
+    var b: Msg = .text("b")
+    match b {
+        case .text(let s): {
+            let t = copy s
+            b = .none
+            return t.len()
+        }
+        case .num(let k): {
+            b = .none
+            return Int64(k)
+        }
+        default: { return 0 }
+    }
+}
+
+func temporary() -> Int64 {
+    var b: Msg = .text("c")
+    match mk() {
+        case .text(let s): {
+            b = .none
+            return s.len()
+        }
+        default: { return 0 }
+    }
+}
+
+func another() -> Int64 {
+    var b: Msg = .text("d")
+    var c: Msg = .none
+    if let s = optionalOf(b) {
+        c = .num(1)
+        return s.len()
+    }
+    match b {
+        case .text(let s): {
+            c = .num(2)
+            return s.len()
+        }
+        default: { return 0 }
+    }
+}
+
+func optionalOf(_ m: Msg) -> String? {
+    match m {
+        case .text(let s): { return copy s }
+        default: { return nil }
+    }
+}
+
+func perArm(_ which: Int32) -> Int64 {
+    var b: Msg = .text("e")
+    match b {
+        case .text(let s) where which == 0: {
+            b = .none
+            return 0
+        }
+        case .text(let s): { return s.len() }
+        default: { return 0 }
+    }
+}
+
+func main() -> Int32 {
+    return 0
+}
