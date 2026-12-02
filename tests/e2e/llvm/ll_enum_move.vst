@@ -1,4 +1,4 @@
-// §6, §19.2 a `match` binding of an owned payload borrows it, and passing it to a `sink` parameter passes a copy, so the scrutinee keeps its payload (the C++ backend moves it out; SPEC_GAPS §6): prints "2 yo". LLVM build only.
+// §6, §19.2 moving a `match` binding of an owned local's payload moves the local (sema reports a later read), so both backends agree: the C++ backend moves the payload out, the LLVM backend passes a copy and drops the local whole. The local, assigned again, is live: prints "2 again". Both backends; run_diff.sh's checked build catches a leak or a double free.
 
 enum Msg {
     case text(String)
@@ -12,9 +12,13 @@ func take(_ s: sink String) -> Int64 {
 func main() using Log, Alloc -> Int32 {
     var b = Msg.text("yo")
     match b {
-        case .text(let s): { print("\(take(s)) ") }
+        case .text(let s): {
+            let n = take(s)
+            print("\(n) ")
+        }
         default: { }
     }
+    b = .text("again")
     match b {
         case .text(let s): { println(s) }
         default: { println("none") }

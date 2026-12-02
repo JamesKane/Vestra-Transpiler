@@ -208,6 +208,21 @@ private:
     std::vector<PlaceKey> empty_places_;
     // `if let` bindings that borrow a storage place's value.
     std::unordered_set<const Symbol*> borrows_;
+    // §6, §19.2 where a non-trivial `match` or `if let` binding comes from.
+    // A binding of a temporary owns its payload; one of an owned local, a
+    // `sink` parameter or a `sink` method's `self` moves that value when it
+    // moves; any other place keeps the value, so the binding can't move.
+    struct BoundFrom {
+        // NOLINTNEXTLINE(performance-enum-size)
+        enum class Kind : std::uint8_t { Owned, Param, Self, Place } kind = Kind::Owned;
+        const Symbol* root = nullptr;  // Owned: the scrutinee to consume
+        std::string place;             // Param / Place: as written
+    };
+    std::unordered_map<const Symbol*, BoundFrom> bound_from_;
+    [[nodiscard]] BoundFrom bound_source(const ast::Expr& scrutinee) const;
+    void note_bindings(const ast::Pattern* p, const BoundFrom& src);
+    // Moving `sym`, a binding from a scrutinee: true when that is reported.
+    bool consume_bound(const Symbol* sym, diag::SourceRange site);
     // Bindings already reported as leaking, so one leak is one error.
     std::unordered_set<const Symbol*> leak_reported_;
     // §19.6 `sink` parameters of a linear struct declared in another module:

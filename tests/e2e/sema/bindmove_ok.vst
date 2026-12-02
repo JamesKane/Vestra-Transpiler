@@ -1,0 +1,87 @@
+// §6, §19.2 a `match` or `if let` binding of a temporary owns its value, and one of a value the function owns outright (a local, a `sink` parameter, a `sink` method's `self`) moves that value when it moves: each binding of a case may move, the scrutinee may be assigned again afterwards, and a copy or a Trivial payload never moves anything.
+
+enum Msg {
+    case text(String)
+    case pair(String, String)
+    case num(Int32)
+    case none
+
+    sink func into_text() -> String {
+        match self {
+            case .text(let s): { return s }
+            default: { return "" }
+        }
+    }
+
+    func peek() -> String {
+        match self {
+            case .text(let s): { return copy s }
+            default: { return "" }
+        }
+    }
+}
+
+func take(_ s: sink String) -> Int64 {
+    return s.len()
+}
+
+func mk() using Alloc -> Msg {
+    return .text("made")
+}
+
+func fromTemp() using Alloc -> Int64 {
+    return match mk() {
+        case .text(let s): take(s)
+        default: 0
+    }
+}
+
+func fromLocal() using Log, Alloc -> Int64 {
+    var b: Msg = .pair("a", "bc")
+    var n: Int64 = 0
+    match b {
+        case .pair(let x, let y): { n = take(x) + take(y) }
+        default: { }
+    }
+    b = .none
+    match b {
+        case .none: { println("none") }
+        default: { }
+    }
+    return n
+}
+
+func fromSink(_ m: sink Msg) -> Int64 {
+    match m {
+        case .text(let s): { return take(s) }
+        default: { return 0 }
+    }
+}
+
+func fromRead(_ m: Msg, _ o: String?) -> Int64 {
+    var n: Int64 = 0
+    match m {
+        case .text(let s): { n = take(copy s) }
+        case .num(let k): { n = Int64(k) }
+        default: { }
+    }
+    if let s = o {
+        n = n + take(copy s) + s.len()
+    }
+    return n
+}
+
+func fromOptLocal() using Alloc -> Int64 {
+    let o: String? = .some("own")
+    if let s = o {
+        return take(s)
+    }
+    return 0
+}
+
+func main() using Log, Alloc -> Int32 {
+    let a = fromTemp() + fromLocal() + fromSink(.text("s")) + fromRead(.num(2), .some("r")) + fromOptLocal()
+    let t: Msg = .text("t")
+    println("\(a) \(t.peek()) \(t.into_text())")
+    return 0
+}

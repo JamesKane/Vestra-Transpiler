@@ -4268,7 +4268,7 @@ func popCapTo(_ env: inout CapEnv, _ target: Int) {
 
 func pushCapName(_ env: inout CapEnv, _ t: Nd) using Alloc {
     match t {
-        case .named(let path, let g, let a): env.active.push(path)
+        case .named(let path, let g, let a): env.active.push(copy path)
         default: noop()
     }
 }
@@ -5460,7 +5460,7 @@ func exAsPlaceBoxed(_ v: Vec[Nd]) using Alloc -> Place {
 func exAsPlace(_ e: Nd) using Alloc -> Place {
     return match e {
         case .paren(let inner): exAsPlaceBoxed(inner)
-        case .ident(let name): Place(ok: true, root: name, path: "")
+        case .ident(let name): Place(ok: true, root: copy name, path: "")
         case .selfE: Place(ok: true, root: "self", path: "")
         case .member(let base, let m, let chain): exMemberPlace(base, m)
         default: Place(ok: false, root: "", path: "")
@@ -5533,6 +5533,17 @@ struct OwnEnv {
     var fStatic: Vec[Bool]      // ... and whether the root is a static
     var copyCand: Vec[String]   // global: non-generic, non-linear structs with no deinit ...
     var copyStructs: Vec[String] // ... and those of them small and Trivial enough to copy (§5)
+    var payCase: Vec[String]    // global: parallel to payOwner, the case each payload row belongs to
+    var bndName: Vec[String]    // per match / if let: a non-trivial binding's name ...
+    var bndKind: Vec[String]    // ... where its value lives ("own", "param", "self", "place") ...
+    var bndInfo: Vec[String]    // ... the owned scrutinee to move with it, or the place as written
+    var selfSink: Bool          // per method: the receiver is `sink`
+}
+
+// §6, §19.2 where a binding's value lives (the bootstrap's BoundFrom).
+struct OwnBnd {
+    var kind: String
+    var info: String
 }
 
 // §19.6 a storage place: a field / element path from a root this function
@@ -5656,26 +5667,27 @@ func ownCollectEnum(_ env: inout OwnEnv, _ name: String, _ cs: Vec[Nd]) using Al
     var i: Int = 0
     while i < cs.len() {
         match cs.get(i) ?? Nd.wildcard {
-            case .enumCase(let cn, let pay): ownCollectPay(env, name, pay)
+            case .enumCase(let cn, let pay): ownCollectPay(env, name, cn, pay)
             default: noop()
         }
         i = i + 1
     }
 }
 
-func ownCollectPay(_ env: inout OwnEnv, _ owner: String, _ pay: Vec[Nd]) using Alloc {
+func ownCollectPay(_ env: inout OwnEnv, _ owner: String, _ cn: String, _ pay: Vec[Nd]) using Alloc {
     var i: Int = 0
     while i < pay.len() {
         match pay.get(i) ?? Nd.wildcard {
-            case .payElem(let l, let t): ownPushPay(env, owner, t)
+            case .payElem(let l, let t): ownPushPay(env, owner, cn, t)
             default: noop()
         }
         i = i + 1
     }
 }
 
-func ownPushPay(_ env: inout OwnEnv, _ owner: String, _ t: Vec[Nd]) using Alloc {
+func ownPushPay(_ env: inout OwnEnv, _ owner: String, _ cn: String, _ t: Vec[Nd]) using Alloc {
     env.payOwner.push(own(owner))
+    env.payCase.push(own(cn))
     env.payTy.push(t.get(0) ?? Nd.wildcard)
 }
 
@@ -5918,7 +5930,7 @@ func ownIsCtor(_ env: inout OwnEnv, _ name: String) -> Bool {
 func ownCheckDecl(_ env: inout OwnEnv, _ d: Nd) using Alloc {
     match d {
         case .funcD(let vis, let mods, let name, let g, let params, let caps, let t, let r, let b):
-            ownCheckFunc(env, params, b)
+            ownCheckFn(env, mods, params, b)
         case .structD(let vis, let name, let fl, let m, let dn, let isLinear, let generics): ownCheckOwned(env, name, m)
         case .enumD(let vis, let name, let cs, let m, let generics): ownCheckOwned(env, name, m)
         default: noop()
@@ -5939,6 +5951,11 @@ func ownCheckMethods(_ env: inout OwnEnv, _ methods: Vec[Nd]) using Alloc {
     }
 }
 
+func ownCheckFn(_ env: inout OwnEnv, _ mods: String, _ params: Vec[Nd], _ body: Vec[Nd]) using Alloc {
+    env.selfSink = containsSub(mods, "sink ")
+    ownCheckFunc(env, params, body)
+}
+
 func ownCheckFunc(_ env: inout OwnEnv, _ params: Vec[Nd], _ body: Vec[Nd]) using Alloc {
     ownResetBindings(env)
     ownRegisterParams(env, params)
@@ -5957,6 +5974,7 @@ func ownResetBindings(_ env: inout OwnEnv) using Alloc {
     while env.locName.len() > 0 { let _ = env.locName.pop() }
     while env.locTy.len() > 0 { let _ = env.locTy.pop() }
     while env.borrows.len() > 0 { let _ = env.borrows.pop() }
+    ownBndTruncate(env, 0)
     ownClearFacts(env)
 }
 
@@ -6107,6 +6125,7 @@ func ownFind(_ env: inout OwnEnv, _ name: String) -> Int {
 }
 
 func ownConsume(_ env: inout OwnEnv, _ name: String) using Alloc {
+    if ownConsumeBound(env, name) { return }
     if !streq(ownMovedField(env, name), "") { return }   // ownUse reported the partial move
     let idx = ownFind(env, name)
     if idx < 0 { return }
@@ -7073,6 +7092,7 @@ func ownLastNotLoopJump(_ stmts: Vec[Nd]) -> Bool {
 func ownIf(_ env: inout OwnEnv, _ ln: String, _ li: Vec[Nd], _ cond: Vec[Nd], _ thenB: Vec[Nd], _ els: Vec[Nd]) using Alloc {
     var letOwned: Bool = false
     var borrowed: Bool = false
+    var bound: Bool = false
     var thenF = OwnFacts(keys: Vec.new(), ids: Vec.new(), stat: Vec.new())
     var elseF = OwnFacts(keys: Vec.new(), ids: Vec.new(), stat: Vec.new())
     if cond.len() > 0 {
@@ -7092,14 +7112,21 @@ func ownIf(_ env: inout OwnEnv, _ ln: String, _ li: Vec[Nd], _ cond: Vec[Nd], _ 
             ownConsumeBoxed(env, li)
             letOwned = true
         }
+        else if !streq(ln, "") { bound = ownBindLet(env, ln, li) }
     }
     let preF = ownFactsSnap(env)
     let pre = ownSnap(env)
     ownFactsLoad(env, preF)
     ownFactsAdd(env, thenF)
     if letOwned { ownPush(env, ln, false, true) }
+    if bound { ownPush(env, ln, false, false) }
     ownBoxed(env, thenB)
     if letOwned { ownEndIfLet(env, ln, thenB) }
+    if bound {
+        let bi = ownFindLast(env, ln)
+        if bi >= 0 { ownRemoveAt(env, bi) }
+        ownBndTruncate(env, env.bndName.len() - 1)
+    }
     // The binding (and so its borrow) is scoped to the then-branch.
     if borrowed { let _ = env.borrows.pop() }
     let thenSt = ownSnap(env)
@@ -7176,6 +7203,14 @@ func ownRemoveAt(_ env: inout OwnEnv, _ idx: Int) using Alloc {
 // merged at the join; a linear binding is consumed in every arm or none.
 func ownMatch(_ env: inout OwnEnv, _ scr: Vec[Nd], _ arms: Vec[Nd]) using Alloc {
     ownBoxed(env, scr)
+    let mark = env.bndName.len()
+    let src = ownBndSrc(env, scr)
+    let sty = ownScrTy(env, scr)
+    var k: Int = 0
+    while k < arms.len() {
+        let _ = ownArmBinds(env, arms.get(k) ?? Nd.wildcard, sty, src, true)
+        k = k + 1
+    }
     var i: Int = 0
     while i < arms.len() {
         ownArmGuard(env, arms.get(i) ?? Nd.wildcard)
@@ -7189,7 +7224,10 @@ func ownMatch(_ env: inout OwnEnv, _ scr: Vec[Nd], _ arms: Vec[Nd]) using Alloc 
         let body = ownArmBody(arms.get(a) ?? Nd.wildcard)
         if body.len() > 0 {
             ownLoad(env, pre)
+            let names = ownArmBinds(env, arms.get(a) ?? Nd.wildcard, sty, src, false)
+            ownPushAll(env, names)
             ownBoxed(env, body)
+            ownDropAll(env, names)
             if !ownStops(env, body) {   // §19.5 an arm that panics never reaches the join
                 let st = ownSnap(env)
                 ownMergeSt(merged, st)
@@ -7201,6 +7239,237 @@ func ownMatch(_ env: inout OwnEnv, _ scr: Vec[Nd], _ arms: Vec[Nd]) using Alloc 
     if states.len() > 0 { ownDivergence(env, pre, states) }
     ownLoad(env, merged)
     ownClearFacts(env)
+    ownBndTruncate(env, mark)
+}
+
+// ----- §6, §19.2 a `match` / `if let` binding's source (bound_source) --------
+// A binding of a temporary owns its value; one of a value this function owns
+// outright (a local, a `sink` parameter, a `sink` method's `self`) moves that
+// value when it moves; anywhere else the place keeps it, so it can't move.
+func ownBndSrc(_ env: inout OwnEnv, _ v: Vec[Nd]) using Alloc -> OwnBnd {
+    if let n = v.get(0) {
+        return match n {
+            case .paren(let x): ownBndSrc(env, x)
+            case .selfE: ownBndSelf(env)
+            case .ident(let x): ownBndIdent(env, x)
+            case .member(let b, let m, let c): ownBndPlace(env, v)
+            case .index(let b, let ix): ownBndPlace(env, v)
+            default: OwnBnd(kind: own("own"), info: own(""))
+        }
+    }
+    return OwnBnd(kind: own("own"), info: own(""))
+}
+
+func ownBndSelf(_ env: inout OwnEnv) using Alloc -> OwnBnd {
+    if env.selfSink { return OwnBnd(kind: own("own"), info: own("")) }
+    return OwnBnd(kind: own("self"), info: own("self"))
+}
+
+func ownBndIdent(_ env: inout OwnEnv, _ n: String) using Alloc -> OwnBnd {
+    if ownFindIn(env.locName, n) >= 0 { return OwnBnd(kind: own("own"), info: copy n) }
+    let pi = ownFindIn(env.pName, n)
+    if pi >= 0 {
+        if streq(env.pMode.get(pi) ?? own(""), "sink ") { return OwnBnd(kind: own("own"), info: copy n) }
+        return OwnBnd(kind: own("param"), info: copy n)
+    }
+    if ownFindIn(env.staticName, n) >= 0 { return OwnBnd(kind: own("place"), info: copy n) }
+    return OwnBnd(kind: own("own"), info: own(""))
+}
+
+func ownBndPlace(_ env: inout OwnEnv, _ v: Vec[Nd]) using Alloc -> OwnBnd {
+    let pl = ownPlace(env, v)
+    if pl.ok { return OwnBnd(kind: own("place"), info: own(pl.text)) }
+    return OwnBnd(kind: own("own"), info: own(""))
+}
+
+// The scrutinee's declared type (empty when unknown).
+func ownScrTy(_ env: inout OwnEnv, _ v: Vec[Nd]) using Alloc -> Vec[Nd] {
+    var out: Vec[Nd] = Vec.new()
+    let n = ownIdentName(v)
+    if !streq(n, "") {
+        let li = ownFindIn(env.locName, n)
+        let pi = ownFindIn(env.pName, n)
+        let si = ownFindIn(env.staticName, n)
+        if li >= 0 { out.push(env.locTy.get(li) ?? Nd.wildcard) }
+        else if pi >= 0 { out.push(env.pTy.get(pi) ?? Nd.wildcard) }
+        else if si >= 0 { out.push(env.staticTy.get(si) ?? Nd.wildcard) }
+        return out
+    }
+    let pl = ownPlace(env, v)
+    if pl.ok { return pl.ty }
+    return out
+}
+
+// The non-trivial names an arm's pattern binds; with `reg`, each is recorded
+// with where its value lives.
+func ownArmBinds(_ env: inout OwnEnv, _ arm: Nd, _ sty: Vec[Nd], _ src: OwnBnd, _ reg: Bool) using Alloc -> Vec[String] {
+    var names: Vec[String] = Vec.new()
+    match arm {
+        case .matchArm(let d, let pat, let g, let body): {
+            if sty.len() > 0 && pat.len() > 0 {
+                ownPatBinds(env, pat.get(0) ?? Nd.wildcard, sty.get(0) ?? Nd.wildcard, src, reg, names)
+            }
+        }
+        default: { }
+    }
+    return names
+}
+
+func ownPatBinds(_ env: inout OwnEnv, _ p: Nd, _ t: Nd, _ src: OwnBnd, _ reg: Bool, _ names: inout Vec[String]) using Alloc {
+    match p {
+        case .bindP(let n): ownBindName(env, n, t, src, reg, names)
+        case .enumP(let cn, let kids): ownPatKids(env, cn, kids, t, src, reg, names)
+        case .orP(let alts): ownPatAlts(env, alts, t, src, reg, names)
+        case .tupleP(let els): ownPatTuple(env, els, t, src, reg, names)
+        default: noop()
+    }
+}
+
+func ownBindName(_ env: inout OwnEnv, _ n: String, _ t: Nd, _ src: OwnBnd, _ reg: Bool, _ names: inout Vec[String]) using Alloc {
+    if !ownKnownTy(t) || !ownNonTrivial(env, t) { return }
+    if ownFindIn(names, n) >= 0 { return }
+    names.push(copy n)
+    if reg {
+        env.bndName.push(copy n)
+        env.bndKind.push(own(src.kind))
+        env.bndInfo.push(own(src.info))
+    }
+}
+
+// A type the checker can reason about: not unknown, not generic.
+func ownKnownTy(_ t: Nd) -> Bool {
+    return match t {
+        case .named(let path, let g, let a): !g
+        case .opt(let x): true
+        case .tupleT(let xs): true
+        case .vecT(let l, let x): true
+        default: false
+    }
+}
+
+func ownPatAlts(_ env: inout OwnEnv, _ alts: Vec[Nd], _ t: Nd, _ src: OwnBnd, _ reg: Bool, _ names: inout Vec[String]) using Alloc {
+    var i: Int = 0
+    while i < alts.len() {
+        ownPatBinds(env, alts.get(i) ?? Nd.wildcard, t, src, reg, names)
+        i = i + 1
+    }
+}
+
+func ownPatTuple(_ env: inout OwnEnv, _ els: Vec[Nd], _ t: Nd, _ src: OwnBnd, _ reg: Bool, _ names: inout Vec[String]) using Alloc {
+    let ts = ownTupleTys(t)
+    if ts.len() != els.len() { return }
+    var i: Int = 0
+    while i < els.len() {
+        ownPatBinds(env, els.get(i) ?? Nd.wildcard, ts.get(i) ?? Nd.wildcard, src, reg, names)
+        i = i + 1
+    }
+}
+
+func ownTupleTys(_ t: Nd) using Alloc -> Vec[Nd] {
+    return match t {
+        case .tupleT(let xs): xs
+        default: Vec.new()
+    }
+}
+
+// `.some(p)` of an Optional, or a case's payload patterns of a declared enum.
+func ownPatKids(_ env: inout OwnEnv, _ cn: String, _ kids: Vec[Nd], _ t: Nd, _ src: OwnBnd, _ reg: Bool, _ names: inout Vec[String]) using Alloc {
+    let inner = ownOptInner(t)
+    if inner.len() > 0 {
+        if streq(cn, "some") && kids.len() == 1 {
+            ownPatBinds(env, kids.get(0) ?? Nd.wildcard, inner.get(0) ?? Nd.wildcard, src, reg, names)
+        }
+        return
+    }
+    let en = ownTyHead1(t)
+    if streq(en, "") || !ownKnownTy(t) { return }
+    var i: Int = 0
+    var k: Int = 0
+    while i < env.payOwner.len() {
+        if streq(env.payOwner.get(i) ?? own(""), en) && streq(env.payCase.get(i) ?? own(""), cn) {
+            if k < kids.len() {
+                ownPatBinds(env, kids.get(k) ?? Nd.wildcard, env.payTy.get(i) ?? Nd.wildcard, src, reg, names)
+            }
+            k = k + 1
+        }
+        i = i + 1
+    }
+}
+
+func ownOptInner(_ t: Nd) using Alloc -> Vec[Nd] {
+    return match t {
+        case .opt(let x): x
+        default: Vec.new()
+    }
+}
+
+// An `if let` binding over a non-linear Optional: recorded like a match's.
+func ownBindLet(_ env: inout OwnEnv, _ ln: String, _ li: Vec[Nd]) using Alloc -> Bool {
+    let sty = ownScrTy(env, li)
+    if sty.len() == 0 { return false }
+    let inner = ownOptInner(sty.get(0) ?? Nd.wildcard)
+    if inner.len() == 0 { return false }
+    let t = inner.get(0) ?? Nd.wildcard
+    if !ownKnownTy(t) || !ownNonTrivial(env, t) { return false }
+    let src = ownBndSrc(env, li)
+    env.bndName.push(copy ln)
+    env.bndKind.push(own(src.kind))
+    env.bndInfo.push(own(src.info))
+    return true
+}
+
+func ownPushAll(_ env: inout OwnEnv, _ names: Vec[String]) using Alloc {
+    var i: Int = 0
+    while i < names.len() {
+        ownPush(env, names.get(i) ?? own(""), false, false)
+        i = i + 1
+    }
+}
+
+// The arm's bindings end with it.
+func ownDropAll(_ env: inout OwnEnv, _ names: Vec[String]) using Alloc {
+    var i: Int = names.len() - 1
+    while i >= 0 {
+        let at = ownFindLast(env, names.get(i) ?? own(""))
+        if at >= 0 { ownRemoveAt(env, at) }
+        i = i - 1
+    }
+}
+
+func ownBndTruncate(_ env: inout OwnEnv, _ n: Int) {
+    while env.bndName.len() > n {
+        let _ = env.bndName.pop()
+        let _ = env.bndKind.pop()
+        let _ = env.bndInfo.pop()
+    }
+}
+
+// Moving a binding from a scrutinee (consume_bound): an owned scrutinee goes
+// with it, once; any other source is reported. True when reported.
+func ownConsumeBound(_ env: inout OwnEnv, _ name: String) using Alloc -> Bool {
+    let bi = ownFindIn(env.bndName, name)
+    if bi < 0 { return false }
+    let kind = env.bndKind.get(bi) ?? own("")
+    let info = env.bndInfo.get(bi) ?? own("")
+    if streq(kind, "own") {
+        if !streq(info, "") {
+            let ri = ownFind(env, info)
+            if ri >= 0 && !(env.consumed.get(ri) ?? true) && streq(ownMovedField(env, info), "") {
+                env.consumed.set(ri, true)
+            }
+        }
+        return false
+    }
+    var m: String = "can't move '"
+    m.append(name)
+    m.append("' out of '")
+    m.append(info)
+    m.append("': ")
+    if streq(kind, "param") { m.append("it's a `read` or `inout` parameter, so the caller still owns it; use `copy` or take it as `sink`") }
+    else if streq(kind, "self") { m.append("it's the receiver of a method that doesn't take `self` as `sink`, so the caller still owns it; use `copy`") }
+    else { m.append("it's bound from a place that would still hold it; use `copy`") }
+    env.bad.push(m)
+    return true
 }
 
 func ownArmGuard(_ env: inout OwnEnv, _ arm: Nd) using Alloc {
@@ -14976,7 +15245,9 @@ func main() -> Int32 {
                                       doMarks: Vec.new(), capMark: Vec.new(), capStart: Vec.new(), capNames: Vec.new(),
                                       deinitTys: Vec.new(), payOwner: Vec.new(), payTy: Vec.new(),
                                       fKeys: Vec.new(), fIds: Vec.new(), fStatic: Vec.new(),
-                                      copyCand: Vec.new(), copyStructs: Vec.new())
+                                      copyCand: Vec.new(), copyStructs: Vec.new(),
+                                      payCase: Vec.new(), bndName: Vec.new(), bndKind: Vec.new(),
+                                      bndInfo: Vec.new(), selfSink: false)
                     ownCheck(&oenv, u)
                     var o: Int = 0
                     while o < oenv.bad.len() {

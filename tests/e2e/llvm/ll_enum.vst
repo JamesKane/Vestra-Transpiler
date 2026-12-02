@@ -60,7 +60,7 @@ func describe(_ s: Shape) using Log, Alloc -> Str {
         case .circle(_): { return "circle" }
         case .rect(let z) where z.w == z.h: { return "square" }
         case .rect(_): { return "rect" }
-        case .labeled(let name, _): { return name }
+        case .labeled(let name, _): { return copy name }
         case .moved(.north, _) | .moved(.south, _): { return "vertical" }
         default: { return "other" }
     }

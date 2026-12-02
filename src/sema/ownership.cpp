@@ -77,6 +77,7 @@ void OwnershipChecker::check_func(const ast::FuncDecl& f) {
     bindings_.clear();
     empty_places_.clear();
     borrows_.clear();
+    bound_from_.clear();
     leak_reported_.clear();
     owed_params_.clear();
     current_func_ = &f;
@@ -361,6 +362,8 @@ void OwnershipChecker::check_expr(const ast::Expr& e) {
                 }
                 consume_place(*i.let_init, i.let_init->range);
                 let_owned = true;
+            } else if (let_sym != nullptr && !is_trivial(let_sym->type)) {
+                bound_from_[let_sym] = bound_source(*i.let_init);
             }
         }
         const auto pre_facts = empty_places_;
@@ -449,6 +452,12 @@ void OwnershipChecker::check_expr(const ast::Expr& e) {
     case ast::NodeKind::MatchExpr: {
         const auto& m = static_cast<const ast::MatchExpr&>(e);
         check_expr(*m.scrutinee);
+        {
+            const auto src = bound_source(*m.scrutinee);
+            for (const auto& arm : m.arms) {
+                note_bindings(arm.pattern.get(), src);
+            }
+        }
         // §10/§5 phase 2 — guards run in sequence before arm selection
         // (sound: assume each one ran), then every arm body is checked from
         // the resulting state and the bodies are merged at the join, so one
@@ -599,6 +608,9 @@ void OwnershipChecker::consume_place(const ast::Expr& e, diag::SourceRange site)
     }
     const auto* sym = place_symbol(e);
     if (sym == nullptr) {
+        return;
+    }
+    if (consume_bound(sym, site)) {
         return;
     }
     auto [it, inserted] = bindings_.try_emplace(sym);
@@ -1255,6 +1267,117 @@ std::optional<OwnershipChecker::PlaceKey> OwnershipChecker::storage_place(const 
         key.parts.push_back(*it);
     }
     return key;
+}
+
+// §6, §19.2 a `match` or `if let` binding names part of its scrutinee. When
+// the scrutinee is a temporary the binding owns that part; when it is a value
+// this function owns outright (a local, a `sink` parameter, a `sink`
+// method's `self`), moving the binding moves the scrutinee with it; anywhere
+// else the scrutinee's place keeps the value, so the binding can't move out.
+OwnershipChecker::BoundFrom OwnershipChecker::bound_source(const ast::Expr& scrutinee) const {
+    using K = BoundFrom::Kind;
+    const auto& x = strip_parens(scrutinee);
+    if (x.kind == ast::NodeKind::SelfExpr) {
+        const bool sink = current_func_ != nullptr
+                          && current_func_->recv_mode == ast::FuncDecl::RecvMode::Sink;
+        return BoundFrom{sink ? K::Owned : K::Self, nullptr, "self"};
+    }
+    if (x.kind == ast::NodeKind::IdentExpr) {
+        const auto* sym = resolution_->symbol_of(&x);
+        const auto& name = static_cast<const ast::IdentExpr&>(x).name;
+        if (sym == nullptr) {
+            return {};
+        }
+        if (sym->kind == SymbolKind::Static) {
+            return BoundFrom{K::Place, nullptr, name};
+        }
+        if (sym->kind == SymbolKind::Parameter && current_func_ != nullptr) {
+            for (const auto& p : current_func_->params) {
+                if (p.name == name) {
+                    return p.mode == ast::ParamMode::Sink ? BoundFrom{K::Owned, sym, {}}
+                                                          : BoundFrom{K::Param, nullptr, name};
+                }
+            }
+        }
+        return BoundFrom{K::Owned, is_trackable_kind(sym->kind) ? sym : nullptr, {}};
+    }
+    if (x.kind == ast::NodeKind::MemberExpr || x.kind == ast::NodeKind::IndexExpr) {
+        if (auto k = storage_place(x)) {
+            return BoundFrom{K::Place, nullptr, k->render()};
+        }
+    }
+    return {};
+}
+
+void OwnershipChecker::note_bindings(const ast::Pattern* p, const BoundFrom& src) {
+    if (p == nullptr) {
+        return;
+    }
+    switch (p->kind) {
+    case ast::NodeKind::BindPat:
+        if (const auto* sym = resolution_->pattern_symbol(p);
+            sym != nullptr && !is_trivial(sym->type)) {
+            bound_from_[sym] = src;
+        }
+        break;
+    case ast::NodeKind::EnumPat:
+        for (const auto& c : static_cast<const ast::EnumPat&>(*p).children) {
+            note_bindings(c.get(), src);
+        }
+        break;
+    case ast::NodeKind::TuplePat:
+        for (const auto& c : static_cast<const ast::TuplePat&>(*p).elements) {
+            note_bindings(c.get(), src);
+        }
+        break;
+    case ast::NodeKind::OrPat:
+        for (const auto& c : static_cast<const ast::OrPat&>(*p).alternatives) {
+            note_bindings(c.get(), src);
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+bool OwnershipChecker::consume_bound(const Symbol* sym, diag::SourceRange site) {
+    using K = BoundFrom::Kind;
+    auto it = bound_from_.find(sym);
+    if (it == bound_from_.end()) {
+        return false;
+    }
+    const auto& src = it->second;
+    std::string why;
+    switch (src.kind) {
+    case K::Owned:
+        // The scrutinee goes with it, once: a second binding from the same
+        // value moving later doesn't move it again.
+        if (src.root != nullptr) {
+            auto& info = bindings_[src.root];
+            if (info.state == State::Live && info.moved_fields.empty()) {
+                info.state = State::Consumed;
+                info.consume_site = site;
+            }
+        }
+        return false;
+    case K::Param:
+        why = "it's a `read` or `inout` parameter, so the caller still owns it; use `copy` or "
+              "take it as `sink`";
+        break;
+    case K::Self:
+        why = "it's the receiver of a method that doesn't take `self` as `sink`, so the caller "
+              "still owns it; use `copy`";
+        break;
+    case K::Place:
+        why = "it's bound from a place that would still hold it; use `copy`";
+        break;
+    }
+    reporter_->report(diag::Diagnostic::error(std::format("can't move '{}' out of '{}': {}",
+                                                          sym->name,
+                                                          src.place,
+                                                          why))
+                          .at(site));
+    return true;
 }
 
 bool OwnershipChecker::may_alias(const PlaceKey& a, const PlaceKey& b) {

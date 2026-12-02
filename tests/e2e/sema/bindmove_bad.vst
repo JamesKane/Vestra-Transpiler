@@ -1,0 +1,106 @@
+// §6, §19.2 a `match` or `if let` binding names part of its scrutinee: moving it moves an owned scrutinee with it, so a later use of the scrutinee is a use after the move, and it can't move when the scrutinee is a `read` or `inout` parameter, a non-`sink` method's `self`, a field, an element or a static, whose place would still hold the value.
+
+enum Msg {
+    case text(String)
+    case pair(String, String)
+    case none
+
+    func grab() -> String {
+        match self {
+            case .text(let s): { return s }
+            default: { return "" }
+        }
+    }
+}
+
+struct Holder {
+    var m: Msg
+    var o: String?
+}
+
+func take(_ s: sink String) -> Int64 {
+    return s.len()
+}
+
+func fromRead(_ m: Msg) -> Int64 {
+    match m {
+        case .text(let s): { return take(s) }
+        default: { return 0 }
+    }
+}
+
+func fromInout(_ m: inout Msg) -> Int64 {
+    return match m {
+        case .pair(_, let b): take(b)
+        default: 0
+    }
+}
+
+func fromOptional(_ o: String?) -> Int64 {
+    if let s = o {
+        return take(s)
+    }
+    return 0
+}
+
+func fromField(_ h: sink Holder) -> Int64 {
+    match h.m {
+        case .text(let s) | .pair(let s, _): { return take(s) }
+        default: { return 0 }
+    }
+}
+
+func fromFieldOptional(_ h: sink Holder) -> Int64 {
+    if let s = h.o {
+        return take(s)
+    }
+    return 0
+}
+
+func fromElement(_ v: sink Vec[Msg]) -> Int64 {
+    match v[0] {
+        case .text(let s): { return take(s) }
+        default: { return 0 }
+    }
+}
+
+static GREETING: String? = nil
+
+func fromStatic() -> Int64 {
+    if let s = GREETING {
+        return take(s)
+    }
+    return 0
+}
+
+func useAfter() using Log, Alloc {
+    var b: Msg = .text("x")
+    match b {
+        case .text(let s): { let n = take(s) }
+        default: { }
+    }
+    match b {
+        case .text(let s): { println(s) }
+        default: { }
+    }
+}
+
+func useAfterIfLet() using Log, Alloc {
+    var o: String? = .some("y")
+    if let s = o {
+        let n = take(s)
+    }
+    println(o!)
+}
+
+func twice() using Log, Alloc {
+    var b: Msg = .text("z")
+    match b {
+        case .text(let s): { let n = take(s); let k = take(s) }
+        default: { }
+    }
+}
+
+func main() -> Int32 {
+    return 0
+}

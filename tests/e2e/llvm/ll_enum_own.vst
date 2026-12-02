@@ -52,7 +52,7 @@ func listed(_ a: Str, _ b: Str) using Alloc -> Msg {
 
 func first(_ m: Msg) using Alloc -> String {
     match m {
-        case .text(let s) where s.len() > 3: { return s }
+        case .text(let s) where s.len() > 3: { return copy s }
         case .text(_): { return "short" }
         case .list(let v) where v.len() > 0: { return v[0] }
         default: { return "-" }

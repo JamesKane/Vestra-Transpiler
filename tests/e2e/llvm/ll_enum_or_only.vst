@@ -19,10 +19,10 @@ enum P {
 func pick(_ s: Shape) using Alloc -> String {
     match s {
         case .named(let t, let n) | .labeled(let n, let t): {
-            let copied = t
+            let copied = copy t
             return "\(copied) \(n)"
         }
-        case .tagged(let t): { return t }
+        case .tagged(let t): { return copy t }
         default: { return "-" }
     }
 }
