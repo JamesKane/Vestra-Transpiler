@@ -2315,6 +2315,51 @@ private:
         return load(out);
     }
 
+    // §4 `E.from(raw)`: `.some` of the case whose declaration index is raw,
+    // or `.none` (for an enum whose cases carry no payload). Nothing when
+    // `from` names one of E's cases.
+    std::optional<Operand> enum_from(const ast::CallExpr& c) {
+        const auto ot = sema_ty(c);
+        const auto et = ot ? optional_inner(*ot) : std::nullopt;
+        const auto rt = sema_ty(*c.args[0].value);
+        if (!et || et->kind != Ty::Kind::Enum || case_index(*et, "from") || !rt
+            || rt->kind != Ty::Kind::Int || rt->bits > 64) {
+            return std::nullopt;
+        }
+        const auto& cases = mod_.enums[et->elem].cases;
+        if (!std::ranges::all_of(cases, [](const auto& k) { return k.empty(); })) {
+            return std::nullopt;
+        }
+        const Operand raw = lower_as(*c.args[0].value, *rt);
+        const Slot out = new_slot(*ot);
+        store(out, Operand::imm_of(0, *ot));
+        const BlockId low = new_block();
+        const BlockId in = new_block();
+        const BlockId join = new_block();
+        terminate(mir::CondBr{cmp(mir::CmpOp::Ge, raw, Operand::imm_of(0, *rt)), low, join});
+        switch_to(low);
+        terminate(mir::CondBr{
+            cmp(mir::CmpOp::Lt, raw, Operand::imm_of(static_cast<std::int64_t>(cases.size()), *rt)),
+            in, join});
+        switch_to(in);
+        // The tag is an i32; raw is in range, so narrowing keeps it.
+        Operand tag = raw;
+        if (rt->bits != 32) {
+            const Temp t = temp();
+            emit(mir::Cast{t, raw, Ty::integer(32, true)});
+            tag = Operand::of(t, Ty::integer(32, true));
+        }
+        const Slot e = new_slot(*et);
+        store(e, Operand::imm_of(0, *et));
+        const Temp at = temp();
+        emit(mir::TagAddr{at, Operand::addr_of(e), et->elem});
+        emit(mir::StorePtr{Operand::of(at, Ty::ptr()), tag});
+        store(out, some_of(*ot, load(e)));
+        terminate(mir::Br{join});
+        switch_to(join);
+        return load(out);
+    }
+
     // §9 `a!`: a's value, or a panic when it holds none. An owned value is
     // copied out of a (which keeps it).
     Operand unwrap(const ast::Expr& e) {
@@ -2980,6 +3025,11 @@ private:
         if (sym != nullptr && sym->kind == sema::SymbolKind::Struct) {
             return construct(c, *sym);
         }
+        if (auto name = case_name(callee); name && *name == "from" && c.args.size() == 1) {
+            if (auto r = enum_from(c)) {
+                return *r;
+            }
+        }
         if (auto name = case_name(callee)) {
             const auto t = sema_ty(c);
             if (t && t->kind == Ty::Kind::Enum) {
@@ -3024,6 +3074,7 @@ private:
         if (self) {
             call.args.push_back(*self);
         }
+        std::vector<std::pair<std::size_t, Slot>> held;
         for (std::size_t i = 0; i < c.args.size(); ++i) {
             if (c.args[i].is_inout) {
                 return unsupported(c.args[i].value->range, "an inout argument");
@@ -3042,6 +3093,15 @@ private:
             call.args.push_back(!borrow     ? lower_as(arg, pt)
                                 : converted ? materialize(lower_as(arg, pt))
                                             : lower_borrow(arg));
+            // An owned argument made before a later one is held, so a later
+            // one that leaves (`try`, `return`) drops it.
+            if (!borrow && pt.is_owned() && i + 1 < c.args.size()
+                && call.args.back().ty.is_owned()) {
+                held.emplace_back(call.args.size() - 1, hold(call.args.back()));
+            }
+        }
+        for (const auto& [k, slot] : held) {
+            call.args[k] = take(slot);
         }
         const Ty result = mod_.functions[index].result;
         if (!result.is_void()) {
@@ -3062,6 +3122,11 @@ private:
         }
         const auto& fields = static_cast<const ast::StructDecl&>(*sym.decl).fields;
         const Slot s = new_slot(*t);
+        // Owned fields stored so far drop if a later argument leaves.
+        if (t->is_owned()) {
+            store(s, Operand::imm_of(0, *t));
+            temp_frames_.back().push_back(s);
+        }
         for (const auto& a : c.args) {
             const auto f = std::ranges::find(fields, a.label, &ast::StructDecl::Field::name);
             if (f == fields.end() || a.is_inout) {
@@ -3071,7 +3136,23 @@ private:
             const Operand v = lower_as(*a.value, mod_.structs[t->elem].fields[i]);
             emit(mir::StorePtr{field_addr(Operand::addr_of(s), {t->elem, i}), v});
         }
-        return load(s);
+        return t->is_owned() ? take(s) : load(s);
+    }
+
+    // An owned value made for a consumer that a later operand may leave
+    // before reaching (`try`, `return`, `break` in a block): held in a
+    // statement temporary, which such an exit drops; take() moves it out
+    // to the consumer, leaving the temporary empty.
+    Slot hold(Operand v) {
+        const Slot s = new_slot(v.ty);
+        store(s, v);
+        temp_frames_.back().push_back(s);
+        return s;
+    }
+    Operand take(Slot s) {
+        const Operand v = load(s);
+        store(s, Operand::imm_of(0, fn_->slots[s]));
+        return v;
     }
 
     // §7 `x.m(args)` on a struct: `self` is passed by address. An `inout`
@@ -3188,11 +3269,15 @@ private:
         const Temp tag = temp();
         emit(mir::TagAddr{tag, Operand::addr_of(s), t.elem});
         emit(mir::StorePtr{Operand::of(tag, Ty::ptr()), Operand::imm_of(*which, Ty::integer(32, true))});
+        // Owned payloads stored so far drop if a later argument leaves.
+        if (t.is_owned() && args.size() > 1) {
+            temp_frames_.back().push_back(s);
+        }
         for (std::uint32_t i = 0; i < args.size(); ++i) {
             const Operand v = lower_as(*args[i], payload[i]);
             emit(mir::StorePtr{payload_addr(Operand::addr_of(s), t, *which, i), v});
         }
-        return load(s);
+        return t.is_owned() && args.size() > 1 ? take(s) : load(s);
     }
 
     // Case `which` of enum `t` holding `payload` (the rest zero).
@@ -3337,7 +3422,11 @@ private:
     // end). A `where` guard that fails passes e on. Its value is the
     // body's, or the handler's.
     Operand lower_do(const ast::DoCatchExpr& dc, std::optional<Ty> hint) {
-        const auto et = ty_of_type(res_.do_catch_error_type(&dc));
+        // The type a bare `catch e` inferred, or the one `catch (e: E)` wrote.
+        auto et = ty_of_type(res_.do_catch_error_type(&dc));
+        if (!et && dc.error_type != nullptr) {
+            et = ty_of_sig(dc.error_type.get());
+        }
         const auto* sym = res_.catch_symbol(&dc);
         if (!et || et->is_void() || sym == nullptr || dc.do_body == nullptr
             || dc.catch_body == nullptr) {

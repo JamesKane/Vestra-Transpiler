@@ -5871,7 +5871,9 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
             "ll_throws|debug|-1 -100"
             "ll_throws|release|-1 -100"
             "ll_enum_layout|debug|none owned heap"
-            "ll_enum_layout|release|none owned heap")
+            "ll_enum_layout|release|none owned heap"
+            "ll_throws_mid|debug|1 -2 -1"
+            "ll_throws_mid|release|1 -2 -1")
         string(REPLACE "|" ";" parts "${spec}")
         list(GET parts 0 prog)
         list(GET parts 1 profile)

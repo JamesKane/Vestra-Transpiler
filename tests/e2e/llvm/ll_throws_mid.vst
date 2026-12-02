@@ -1,0 +1,101 @@
+// §9, §5 an error raised partway through an expression drops what the expression already made (a struct's earlier fields, a payload, an argument for a `sink` parameter); a `throw` written in a `do` body goes to its handler, typed by the `do` (`catch (e: E)`), not by the function. Both backends; run_diff.sh's checked build catches a leak or a double free.
+
+enum Err {
+    case bad
+}
+
+enum A {
+    case a(Int32)
+}
+
+enum B {
+    case b(String)
+}
+
+struct Pair {
+    var a: String
+    var b: String
+}
+
+enum Both {
+    case both(String, String)
+    case none
+}
+
+func word(_ n: Int32) using Alloc throws(Err) -> String {
+    if n < 0 {
+        throw .bad
+    }
+    return "w\(n)"
+}
+
+func two(_ x: sink String, _ y: sink String) -> Int64 {
+    return x.len() + y.len()
+}
+
+func pair(_ k: Int32) using Alloc throws(Err) -> Int64 {
+    let p = Pair(a: try word(1), b: try word(k))
+    return p.a.len() + p.b.len()
+}
+
+func payload(_ k: Int32) using Alloc throws(Err) -> Int64 {
+    let e = Both.both(try word(1), try word(k))
+    var n: Int64 = 0
+    match e {
+        case .both(let x, let y): { n = x.len() + y.len() }
+        default: { }
+    }
+    return n
+}
+
+func call(_ k: Int32) using Alloc throws(Err) -> Int64 {
+    return two(try word(1), try word(k))
+}
+
+func interp(_ k: Int32) using Alloc throws(Err) -> String {
+    return "\(try word(1)) \(try word(k))"
+}
+
+func fa(_ n: Int32) throws(A) -> Int32 {
+    if n < 0 {
+        throw .a(n)
+    }
+    return n
+}
+
+func outer(_ n: Int32) using Alloc throws(B) -> Int32 {
+    let v = do {
+        let x = try fa(n)
+        if x == 5 {
+            throw A.a(500)
+        }
+        x
+    } catch (e: A) {
+        match e {
+            case .a(let k): k
+        }
+    }
+    if v > 100 {
+        throw .b("big \(v)")
+    }
+    return v
+}
+
+func run(_ n: Int32) using Alloc -> Int32 {
+    return do {
+        try outer(n)
+    } catch e {
+        -1
+    }
+}
+
+func main() using Log, Alloc -> Int32 {
+    println("\((try? pair(2)) ?? 0) \((try? payload(3)) ?? 0) \((try? call(4)) ?? 0) \(try! interp(5))")
+    let a = try? pair(-1)
+    let b = try? payload(-1)
+    let c = try? call(-1)
+    let d = try? interp(-1)
+    println("\(a == nil) \(b == nil) \(c == nil) \(d == nil)")
+    println("\(run(1)) \(run(-2)) \(run(5))")
+    return 0
+}
