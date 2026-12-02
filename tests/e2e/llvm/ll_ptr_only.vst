@@ -1,0 +1,27 @@
+// §9, §A3 `Ptr[T]?` is niche-optimized: one word, bit-identical to a C `T*`, `.none` the null pointer, so an `@extern("C")` function returning a possibly-null pointer returns `MutPtr[T]?` directly (the C++ backend declares it as returning std::optional<T*>, a different ABI; SPEC_GAPS §9); `.value` reads and writes the pointee: prints "16909060 false", "true true", "true". LLVM build only.
+
+@extern("C")
+func malloc(_ n: UInt64) -> MutPtr[UInt32]?
+
+@extern("C")
+func free(_ p: MutPtr[UInt32])
+
+@extern("C")
+func memchr(_ p: MutPtr[UInt32], _ c: Int32, _ n: UInt64) -> MutPtr[UInt32]?
+
+func main() using Log, Alloc -> Int32 {
+    with Extern, RawMemory {
+        let m = malloc(16)
+        if let p = m {
+            p.value = 0x01020304
+            println("\(p.value) \(m == nil)")
+            let hit = memchr(p, 3, 4)
+            let miss = memchr(p, 0x7f, 4)
+            println("\(hit != nil) \(miss == nil)")
+            let q: MutPtr[UInt32]? = nil
+            println("\(q == nil)")
+            free(p)
+        }
+    }
+    return 0
+}

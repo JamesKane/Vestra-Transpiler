@@ -108,7 +108,10 @@ copy glue are per-type functions).
 `T?` is an enum `{ none, some(T) }` per T (`nil` all zero; a T where a T?
 is wanted is wrapped): `??`, `if let` (a borrowed binding), `!`, `== nil`,
 `match` on `.some(p)` / `.none`, `?.` on a field, `take()` and `put(v)`;
-the pointer niche waits for a pointer-like type (`Ptr`, `Box`) to lower.
+with the pointer niche: `Ptr[T]?` / `MutPtr[T]?` are one `ptr`, `.none`
+null, bit-identical to a C `T*` across `@extern`. (§A3 raw pointers lower
+that far: `Ptr.unchecked(fromAddress:)`, `.value` reads and writes, as
+fields and elements; `with Cap { … }` without a value is a plain block.)
 `throws(E)` returns a Result enum `{ ok(T), err(E) }`: `throw`, `try`
 (to the innermost `do`'s handler, or out of the function, dropping what is
 open), `try?`, `try!`, and `do { … } catch e { … }` with a `where` guard
@@ -117,9 +120,8 @@ An enum is a tagged union: the i32 tag, then one region its cases'
 payloads share, sized by the emitter's layout calculator (a checked build
 checks each case fits by LLVM's own numbers before `main`).
 Anything else, and any build with imports or `--no-libc`, is reported as
-not lowered yet. 3.2 is done (the `T?` pointer niche lands with the first pointer-like
-type); a struct across the C ABI and `@repr` (3.1), `deinit` (3.3) and
-`derive` are reported. Next in 3.1:
+not lowered yet. 3.2 is done; a struct across the C ABI and `@repr` (3.1), `deinit` (3.3)
+and `derive` are reported. Next in 3.1:
 a Vec of Vecs, `for` over an iterator, a
 float splice (printf can't match std::format's shortest form), 128-bit constants past the Int64 range, `for` over a `Vec` or an
 iterator, and the hosted runtime's entry (`args()`) and `@panic_handler`.

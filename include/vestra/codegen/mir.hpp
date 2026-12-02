@@ -25,7 +25,8 @@ namespace vestra::mir {
 // `Str`) is a pointer and a byte count.
 struct Ty {
     // String: an owned heap string `{ data, len, cap }` (§18), dropped by
-    // the scope that owns it. Ptr: a slot's address, for runtime calls.
+    // the scope that owns it. Ptr: an address (a slot's, for runtime
+    // calls, or a §A3 `Ptr[T]` / `MutPtr[T]`).
     // Vec: an owned `{ data, len, cap }` of elements of type
     // Module::types[elem] (§18). Struct: the fields of Module::structs[elem]
     // in declaration order (§6). Enum: a tag and the payloads of
@@ -38,6 +39,9 @@ struct Ty {
     // Module::structs index; an Enum's Module::enums index.
     std::uint32_t elem = 0;
     bool owns = false;  // a Struct or Enum with a part that owns heap memory
+    // A Ptr that may be null: §9 `Ptr[T]?`, whose `.none` is the null
+    // pointer (the niche), one word like a C `T*`.
+    bool niche = false;
 
     static Ty void_() { return {}; }
     static Ty boolean() { return {Kind::Bool, 1, false}; }

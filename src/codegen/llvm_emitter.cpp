@@ -96,6 +96,9 @@ std::string operand(const Operand& o) {
     if (o.ty.kind == Ty::Kind::Bool) {
         return o.imm != 0 ? "true" : "false";
     }
+    if (o.ty.kind == Ty::Kind::Ptr) {
+        return "null";  // the only pointer immediate (`nil` of a `Ptr[T]?`)
+    }
     if (o.ty.is_owned() || o.ty.kind == Ty::Kind::Struct || o.ty.kind == Ty::Kind::Enum) {
         return "zeroinitializer";  // an aggregate immediate: all zero (an empty value)
     }
@@ -1158,6 +1161,11 @@ private:
         os_ << std::format("  %t{} = fneg {}\n", i.dst, typed(i.a));
     }
     void print(const mir::Function&, const mir::Cast& i) {
+        // §A3 an integer address minted as a pointer.
+        if (i.to.kind == Ty::Kind::Ptr) {
+            os_ << std::format("  %t{} = inttoptr {} to ptr\n", i.dst, typed(i.a));
+            return;
+        }
         const auto from = i.a.ty.kind == Ty::Kind::Bool ? 1U : unsigned{i.a.ty.bits};
         const auto to = unsigned{i.to.bits};
         if (i.a.ty.is_float() || i.to.is_float()) {

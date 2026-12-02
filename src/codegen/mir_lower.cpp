@@ -312,12 +312,21 @@ private:
         return a == b;
     }
     std::optional<Ty> optional_inner(Ty t) const {
+        if (t.kind == Ty::Kind::Ptr && t.niche) {
+            return Ty::ptr();
+        }
         return t.kind == Ty::Kind::Enum && t.elem < enum_opt_.size() ? enum_opt_[t.elem]
                                                                      : std::nullopt;
     }
     std::optional<Ty> optional_of(Ty inner) {
-        if (inner.is_void() || inner.kind == Ty::Kind::Ptr) {
+        if (inner.is_void()) {
             return std::nullopt;
+        }
+        // §9 the pointer niche: `Ptr[T]?` is a pointer, `.none` null.
+        if (inner.kind == Ty::Kind::Ptr && !inner.niche) {
+            Ty t = Ty::ptr();
+            t.niche = true;
+            return t;
         }
         for (std::size_t i = 0; i < enum_opt_.size(); ++i) {
             if (enum_opt_[i] && same_ty(*enum_opt_[i], inner)) {
@@ -558,7 +567,7 @@ private:
             std::vector<Ty> payload;
             for (const auto& [label, type] : c.payload) {
                 const auto t = ty_of_sig(type.get());
-                if (!t || t->is_void() || t->kind == Ty::Kind::Ptr) {
+                if (!t || t->is_void()) {
                     unsupported(c.range, "an enum payload of this type");
                     return false;
                 }
@@ -690,7 +699,7 @@ private:
                 return false;
             }
             const auto t = ty_of_sig(f.type.get());
-            if (!t || t->is_void() || t->kind == Ty::Kind::Ptr) {
+            if (!t || t->is_void()) {
                 unsupported(f.range, "a struct field of this type");
                 return false;
             }
@@ -1187,7 +1196,7 @@ private:
     // not lowered yet. A struct or enum interned while types are laid out
     // may not know its ownership yet (refreshed after), so that is ignored.
     std::optional<Ty> vec_of(Ty elem) {
-        if (elem.is_void() || elem.kind == Ty::Kind::Vec || elem.kind == Ty::Kind::Ptr) {
+        if (elem.is_void() || elem.kind == Ty::Kind::Vec) {
             return std::nullopt;
         }
         for (std::size_t i = 0; i < mod_.types.size(); ++i) {
@@ -1222,6 +1231,11 @@ private:
             const auto e = ty_of_type(t->inner());
             return e ? optional_of(*e) : std::nullopt;
         }
+        // §A3 a raw pointer is an address; `.value` reads its pointee's type
+        // from the expression.
+        if (t->kind() == sema::TypeKind::Ptr || t->kind() == sema::TypeKind::MutPtr) {
+            return Ty::ptr();
+        }
         if (t->kind() == sema::TypeKind::Enum) {
             const auto* d = t->nominal_decl();
             auto it = d != nullptr && d->kind == ast::NodeKind::Enum && t->parts().empty()
@@ -1245,6 +1259,10 @@ private:
             if (n.path.size() == 1 && n.path[0] == "Vec" && n.type_args.size() == 1) {
                 const auto e = ty_of_sig(n.type_args[0].get());
                 return e ? vec_of(*e) : std::nullopt;
+            }
+            if (n.path.size() == 1 && (n.path[0] == "Ptr" || n.path[0] == "MutPtr")
+                && n.type_args.size() == 1) {
+                return Ty::ptr();
             }
             if (auto it = n.path.size() == 1 && !n.has_generics ? struct_names_.find(n.path[0])
                                                                 : struct_names_.end();
@@ -1361,6 +1379,10 @@ private:
         }
         if (x.kind == ast::NodeKind::MemberExpr) {
             const auto& m = static_cast<const ast::MemberExpr&>(x);
+            // §A3 a `MutPtr[T]`'s pointee is written where it points.
+            if (pointee_of(m)) {
+                return lower_as(*m.base, Ty::ptr());
+            }
             const auto f = field_of(m);
             if (!f) {
                 return std::nullopt;
@@ -1380,6 +1402,22 @@ private:
                         : std::nullopt;
         }
         return std::nullopt;
+    }
+
+    // §A3 `p.value` on a `Ptr[T]` / `MutPtr[T]`: T, when it is a type the
+    // backend lowers and owns nothing (a raw pointer carries no ownership).
+    std::optional<Ty> pointee_of(const ast::MemberExpr& m) {
+        const auto* bt = res_.type_of(m.base.get());
+        if (m.member != "value" || m.is_optional_chain || bt == nullptr
+            || (bt->kind() != sema::TypeKind::Ptr && bt->kind() != sema::TypeKind::MutPtr)) {
+            return std::nullopt;
+        }
+        const auto t = ty_of_type(bt->inner());
+        if (!t || t->is_void() || t->is_owned()) {
+            unsupported(m.range, "a pointee of this type");
+            return std::nullopt;
+        }
+        return t;
     }
 
     // Whether a place goes through a Vec's element (`v[i].x`).
@@ -1587,6 +1625,21 @@ private:
             ensure_open();
             drop_from(target->scope_depth, target->temp_depth);
             terminate(mir::Br{is_break ? target->exit : target->cont});
+            break;
+        }
+        case ast::NodeKind::WithStmt: {
+            // §14 `with RawMemory { … }` discharges a capability at compile
+            // time: the body is an ordinary block. A `with` that binds a
+            // value isn't lowered yet.
+            const auto& w = static_cast<const ast::WithStmt&>(s);
+            if (w.body == nullptr || w.body->kind != ast::NodeKind::BlockExpr
+                || std::ranges::any_of(w.bindings, [](const ast::WithBinding& b) {
+                       return b.value != nullptr || !b.name.empty();
+                   })) {
+                unsupported(s.range, "a `with` that binds a value");
+                break;
+            }
+            lower_block(static_cast<const ast::BlockExpr&>(*w.body), std::nullopt);
             break;
         }
         default:
@@ -2124,7 +2177,7 @@ private:
         }
         case ast::NodeKind::LeadingDotExpr: {
             const auto t = sema_ty(e);
-            if (!t || t->kind != Ty::Kind::Enum) {
+            if (!t || (t->kind != Ty::Kind::Enum && !t->niche)) {
                 return unsupported(e.range, "this expression");
             }
             return construct_case(*t, static_cast<const ast::LeadingDotExpr&>(e).name, {}, e.range);
@@ -2140,7 +2193,7 @@ private:
         case ast::NodeKind::MemberExpr: {
             if (auto name = case_name(e)) {
                 const auto t = sema_ty(e);
-                if (t && t->kind == Ty::Kind::Enum) {
+                if (t && (t->kind == Ty::Kind::Enum || t->niche)) {
                     return construct_case(*t, *name, {}, e.range);
                 }
             }
@@ -2149,6 +2202,9 @@ private:
             const auto& m = static_cast<const ast::MemberExpr&>(e);
             if (m.is_optional_chain) {
                 return optional_field(m);
+            }
+            if (const auto pt = pointee_of(m)) {
+                return load_ptr(lower_as(*m.base, Ty::ptr()), *pt);
             }
             const auto f = field_of(m);
             const auto t = sema_ty(e);
@@ -3025,6 +3081,24 @@ private:
         if (sym != nullptr && sym->kind == sema::SymbolKind::Struct) {
             return construct(c, *sym);
         }
+        // §A3 `Ptr.unchecked(fromAddress: a)`: the integer address as a
+        // pointer (RawMemory was discharged by sema's check).
+        if (callee.kind == ast::NodeKind::MemberExpr && c.args.size() == 1) {
+            const auto& m = static_cast<const ast::MemberExpr&>(callee);
+            if (m.member == "unchecked" && m.base->kind == ast::NodeKind::IdentExpr
+                && res_.symbol_of(m.base.get()) == nullptr
+                && (static_cast<const ast::IdentExpr&>(*m.base).name == "Ptr"
+                    || static_cast<const ast::IdentExpr&>(*m.base).name == "MutPtr")) {
+                const auto at = sema_ty(*c.args[0].value);
+                if (!at || at->kind != Ty::Kind::Int || at->bits > 64) {
+                    return unsupported(c.range, "this pointer mint");
+                }
+                const Operand a = lower_as(*c.args[0].value, *at);
+                const Temp t = temp();
+                emit(mir::Cast{t, a, Ty::ptr()});
+                return Operand::of(t, Ty::ptr());
+            }
+        }
         if (auto name = case_name(callee); name && *name == "from" && c.args.size() == 1) {
             if (auto r = enum_from(c)) {
                 return *r;
@@ -3032,7 +3106,7 @@ private:
         }
         if (auto name = case_name(callee)) {
             const auto t = sema_ty(c);
-            if (t && t->kind == Ty::Kind::Enum) {
+            if (t && (t->kind == Ty::Kind::Enum || t->niche)) {
                 std::vector<const ast::Expr*> args;
                 for (const auto& a : c.args) {
                     if (a.is_inout) {
@@ -3259,6 +3333,14 @@ private:
     // payloads are), then the tag, then each payload argument in order.
     Operand construct_case(Ty t, std::string_view name, const std::vector<const ast::Expr*>& args,
                            diag::SourceRange r) {
+        if (t.niche) {
+            // `.none` is null; `.some(p)` is p.
+            const auto which = case_index(t, name);
+            if (!which || case_payload(t, *which).size() != args.size()) {
+                return unsupported(r, "constructing this enum case");
+            }
+            return *which == 0 ? Operand::imm_of(0, t) : some_of(t, lower_as(*args[0], Ty::ptr()));
+        }
         const auto which = case_index(t, name);
         if (!which || mod_.enums[t.elem].cases[*which].size() != args.size()) {
             return unsupported(r, "constructing this enum case");
@@ -3293,8 +3375,14 @@ private:
         return load(s);
     }
 
-    // `.some(v)` of the Optional type `opt`.
-    Operand some_of(Ty opt, Operand v) { return case_value(opt, 1, {v}); }
+    // `.some(v)` of the Optional type `opt` (a niche one is v itself).
+    Operand some_of(Ty opt, Operand v) {
+        if (opt.niche) {
+            v.ty = opt;
+            return v;
+        }
+        return case_value(opt, 1, {v});
+    }
 
     // §9 the throwing function's result: `.ok(v)` (v Unit: no payload) or
     // `.err(e)`.
@@ -3497,12 +3585,37 @@ private:
         return out ? load(*out) : Operand::imm_of(0, Ty::void_());
     }
 
-    // Whether the Optional at `at` holds a value.
+    // Whether the Optional at `at` holds a value (a niche one: isn't null).
     Operand is_some(Operand at, Ty opt) {
+        if (opt.niche) {
+            return cmp(mir::CmpOp::Ne, load_ptr(at, opt), Operand::imm_of(0, opt));
+        }
         return cmp(mir::CmpOp::Eq, tag_of(at, opt), Operand::imm_of(1, Ty::integer(32, true)));
     }
 
+    // The payload types of case `which` of enum `t` (a niche Optional's
+    // `some` holds its pointer).
+    std::vector<Ty> case_payload(Ty t, std::uint32_t which) const {
+        if (t.niche) {
+            return which == 1 ? std::vector{Ty::ptr()} : std::vector<Ty>{};
+        }
+        return mod_.enums[t.elem].cases[which];
+    }
+
+    // Whether the enum at `at` holds case `which`.
+    Operand holds_case(Operand at, Ty t, std::uint32_t which) {
+        if (t.niche) {
+            const Operand some = is_some(at, t);
+            return which == 1 ? some : bin(mir::BinOp::Xor, some, Operand::imm_of(1, Ty::boolean()));
+        }
+        return cmp(mir::CmpOp::Eq, tag_of(at, t), Operand::imm_of(which, Ty::integer(32, true)));
+    }
+
+    // A niche Optional's value is where the Optional is.
     Operand payload_addr(Operand base, Ty t, std::uint32_t which, std::uint32_t field) {
+        if (t.niche) {
+            return base;
+        }
         const Temp a = temp();
         emit(mir::PayloadAddr{a, base, t.elem, which, field});
         return Operand::of(a, Ty::ptr());
@@ -3524,7 +3637,7 @@ private:
         // names: an integer, a Bool or a string.
         const auto st = sema_ty(*m.scrutinee);
         if (!st
-            || (st->kind != Ty::Kind::Enum && st->kind != Ty::Kind::Int
+            || (st->kind != Ty::Kind::Enum && !st->niche && st->kind != Ty::Kind::Int
                 && st->kind != Ty::Kind::Bool && st->kind != Ty::Kind::Str
                 && st->kind != Ty::Kind::String)) {
             return unsupported(m.scrutinee->range, "a match on a value of this type");
@@ -3695,19 +3808,18 @@ private:
         }
         case ast::NodeKind::EnumPat: {
             const auto& ep = static_cast<const ast::EnumPat&>(p);
-            const auto which =
-                t.kind == Ty::Kind::Enum ? case_index(t, ep.case_name) : std::nullopt;
+            const auto which = t.kind == Ty::Kind::Enum || t.niche ? case_index(t, ep.case_name)
+                                                                   : std::nullopt;
             if (!which) {
                 unsupported(p.range, "this enum pattern");
                 return false;
             }
-            const auto& payload = mod_.enums[t.elem].cases[*which];
+            const auto payload = case_payload(t, *which);
             if (!ep.children.empty() && ep.children.size() != payload.size()) {
                 unsupported(p.range, "this enum pattern");
                 return false;
             }
-            branch_unless(cmp(mir::CmpOp::Eq, tag_of(at, t), Operand::imm_of(*which, Ty::integer(32, true))),
-                          fail);
+            branch_unless(holds_case(at, t, *which), fail);
             for (std::uint32_t i = 0; i < ep.children.size(); ++i) {
                 if (!test_pattern(*ep.children[i], payload_addr(at, t, *which, i), payload[i], fail)) {
                     return false;
@@ -3822,12 +3934,12 @@ private:
             return out.emplace(static_cast<const ast::BindPat&>(p).name, std::pair{t, &p}).second;
         case ast::NodeKind::EnumPat: {
             const auto& ep = static_cast<const ast::EnumPat&>(p);
-            const auto which =
-                t.kind == Ty::Kind::Enum ? case_index(t, ep.case_name) : std::nullopt;
+            const auto which = t.kind == Ty::Kind::Enum || t.niche ? case_index(t, ep.case_name)
+                                                                   : std::nullopt;
             if (!which) {
                 return false;
             }
-            const auto& payload = mod_.enums[t.elem].cases[*which];
+            const auto payload = case_payload(t, *which);
             if (!ep.children.empty() && ep.children.size() != payload.size()) {
                 return false;
             }

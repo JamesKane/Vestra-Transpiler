@@ -1,0 +1,60 @@
+// §9, §A3 an Optional of a raw pointer (`Ptr[T]?`) is `.none` or the pointer: `nil`, `== nil`, `??`, `if let`, `!`, `match` on `.some` / `.none`, `take()`, as a field and a Vec element, built from pointers minted under `RawMemory` (never dereferenced here). Both backends.
+
+struct Node {
+    var id: Int32
+    var next: Ptr[UInt32]?
+}
+
+func addr(_ n: UInt64) -> Ptr[UInt32] {
+    with RawMemory {
+        return Ptr.unchecked(fromAddress: n)
+    }
+}
+
+func pick(_ c: Bool) -> Ptr[UInt32]? {
+    if c {
+        return addr(4096)
+    }
+    return nil
+}
+
+func held(_ o: Ptr[UInt32]?) -> Int32 {
+    return match o {
+        case .some(_): 1
+        case .none: 0
+    }
+}
+
+func main() using Log, Alloc -> Int32 {
+    let a = pick(true)
+    let b = pick(false)
+    println("\(a != nil) \(b == nil) \(held(a)) \(held(b)) \(held(.none)) \(held(.some(addr(8))))")
+    if let p = a {
+        let again: Ptr[UInt32]? = p
+        println("bound \(again != nil)")
+    }
+    if let p = b {
+        println("unexpected")
+    } else {
+        println("empty")
+    }
+    let c: Ptr[UInt32]? = b ?? addr(8192)
+    let d: Ptr[UInt32]? = a!
+    println("\(c != nil) \(d != nil)")
+    var s = copy a
+    let t = s.take()
+    println("\(t != nil) \(s == nil)")
+    var n = Node(id: 1, next: nil)
+    let before = n.next == nil
+    n.next = pick(true)
+    var v: Vec[Ptr[UInt32]?] = Vec.new()
+    v.push(a)
+    v.push(nil)
+    v.push(n.next)
+    var count: Int32 = 0
+    for x in v {
+        count += held(x)
+    }
+    println("\(before) \(n.next != nil) \(count)")
+    return 0
+}

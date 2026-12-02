@@ -19,8 +19,10 @@ rm -rf "$work" && mkdir -p "$work" || exit 1
 # binding moves an owned payload out of the scrutinee, and it doesn't declare
 # an or-pattern's names in a leaving match or nested in a payload; a match
 # no arm takes is undefined there; and a string literal as a String? doesn't
-# compile there, nor a throwing method; a handler's `throw` is undefined there.
-skip="tests/e2e/llvm/snap_unit_main.vst tests/e2e/llvm/ll_for_max.vst tests/e2e/llvm/ll_struct_order.vst tests/e2e/llvm/ll_enum_nested.vst tests/e2e/llvm/ll_enum_move.vst tests/e2e/llvm/ll_enum_or_only.vst tests/e2e/llvm/ll_match_nomatch.vst tests/e2e/llvm/ll_opt_only.vst tests/e2e/llvm/ll_throws_only.vst"
+# compile there, nor a throwing method; a handler's `throw` is undefined there;
+# an extern returning `Ptr[T]?` there returns a std::optional. args_demo prints
+# argv[0], the binary's own path, which differs between the builds.
+skip="tests/e2e/llvm/snap_unit_main.vst tests/e2e/llvm/ll_for_max.vst tests/e2e/llvm/ll_struct_order.vst tests/e2e/llvm/ll_enum_nested.vst tests/e2e/llvm/ll_enum_move.vst tests/e2e/llvm/ll_enum_or_only.vst tests/e2e/llvm/ll_match_nomatch.vst tests/e2e/llvm/ll_opt_only.vst tests/e2e/llvm/ll_throws_only.vst tests/e2e/llvm/ll_ptr_only.vst examples/args_demo.vst"
 accepted=0
 bad=0
 cd "$root" || exit 1
