@@ -61,7 +61,8 @@ spec assumes.
       `@repr(C)`).
    2. Structs, enums with payloads (tagged unions), `T?` with the pointer
       niche, `throws` as a result pair, `match`.
-   3. Ownership: moves, drops, `deinit`, `Box`, `Vec`, `String`, `Span`.
+   3. Ownership: moves, drops, `deinit`, `Box`, `Vec`, `String`, `Span`
+      (done in the LLVM backend; "Where it stands" says how).
    4. The runtime: panic, the hosted entry point, the freestanding profile,
       and the Annex A intrinsics as LLVM intrinsics or inline asm
       (`Sysreg`, barriers, cache and TLB ops, `Atomic[T]` with real
@@ -136,14 +137,15 @@ sema checks the writes): `Span.raw(at:count:)` / `MutSpan.raw`, `count`,
 `let (lo, hi) = s.split(at: k)` (k clamped to the count), and
 `s.chunks(of: n)` (a `for` over it, its `count`, chunk `i`); an `[N]T`
 passes where one is wanted, viewing the array where it lies. 3.3 is done.
-`[N]T` vectors of elements that own nothing are an LLVM `[N x T]` in
-place: literals, `.zero`, a folded `const`, nesting, and a
-bounds-checked `a[i]` read and written.
+`[N]T` vectors are an LLVM `[N x T]` in place: literals, `.zero`, a
+folded `const`, nesting, and a bounds-checked `a[i]` read and written;
+owned elements drop last first and copy one by one, and such an array
+moves whole.
 Anything else, and any build with imports or `--no-libc`, is reported as
 not lowered yet. 3.2 is done; a struct across the C ABI and `@repr` (3.1)
 and `derive` are reported. Next in 3.1:
-a struct across the C ABI and `@repr(C)`, a Vec of Vecs, an `[N]T` of
-owned elements, tuples, `Char`, `for` over an iterator, a float splice (printf can't match std::format's
+a struct across the C ABI and `@repr(C)`, a Vec of Vecs, tuples, `Char`,
+`for` over an iterator, a float splice (printf can't match std::format's
 shortest form), 128-bit constants past the Int64 range, and
 `@panic_handler`.
 `print` goes through `printf("%.*s")`, so a NUL inside a string ends its

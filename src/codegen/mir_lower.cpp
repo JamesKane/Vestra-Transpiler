@@ -323,7 +323,7 @@ private:
         if (t.kind == Ty::Kind::Box) {
             return true;  // §5 a resource-owning type is never duplicated
         }
-        if (t.kind == Ty::Kind::Vec) {
+        if (t.kind == Ty::Kind::Vec || t.kind == Ty::Kind::Array) {
             return t.elem < mod_.types.size() && no_copy(mod_.types[t.elem]);
         }
         return (t.kind == Ty::Kind::Struct && t.elem < struct_nocopy_.size()
@@ -514,6 +514,10 @@ private:
         struct_owns_.assign(mod_.structs.size(), false);
         enum_owns_.assign(mod_.enums.size(), false);
         auto owned_part = [&](Ty t) {
+            // An array is owned when its element is (through nested arrays).
+            while (t.kind == Ty::Kind::Array) {
+                t = mod_.types[t.elem];
+            }
             return t.kind == Ty::Kind::String || t.kind == Ty::Kind::Vec
                    || t.kind == Ty::Kind::Box
                    || (t.kind == Ty::Kind::Struct && struct_owns_[t.elem])
@@ -559,6 +563,8 @@ private:
                 t = struct_ty(t.elem);
             } else if (t.kind == Ty::Kind::Enum) {
                 t = enum_ty(t.elem);
+            } else if (t.kind == Ty::Kind::Array) {
+                t.owns = owned_part(t);
             }
         };
         for (auto& sdef : mod_.structs) {
@@ -1065,6 +1071,12 @@ private:
     // Drops the owned value at `at` and leaves it empty. A struct or enum
     // drops through its glue function.
     void drop_at(Operand at, Ty t) {
+        if (t.kind == Ty::Kind::Array) {
+            // §19 each element, last first (as a struct's fields).
+            const Ty e = mod_.types[t.elem];
+            for_each_array_elem(at, t, true, [&](Operand el) { drop_at(el, e); });
+            return;
+        }
         if (t.kind == Ty::Kind::Box) {
             // §18.3 the pointee drops, then its cell is freed.
             const Operand p = load_ptr(at, t);
@@ -1103,6 +1115,16 @@ private:
     // A fresh owned copy of the (borrowed) owned value `v`. A struct or
     // enum copies through its glue function, which reads it in place.
     Operand copy_of(Operand v) {
+        if (v.ty.kind == Ty::Kind::Array && !no_copy(v.ty)) {
+            // The bits, then a copy of each element over itself.
+            const Slot s = new_slot(v.ty);
+            store(s, v);
+            const Ty e = mod_.types[v.ty.elem];
+            for_each_array_elem(Operand::addr_of(s), v.ty, false, [&](Operand el) {
+                emit(mir::StorePtr{el, copy_of(load_ptr(el, e))});
+            });
+            return load(s);
+        }
         if (no_copy(v.ty)) {
             // A use sema doesn't count as a move (SPEC_GAPS §19.2).
             return unsupported(stmt_range_, "a copy of a value that can't be copied");
@@ -1259,6 +1281,31 @@ private:
         }
     }
 
+    // Calls `f(address)` for each element of the array at `at`, in order or
+    // (`reverse`) last first.
+    template <typename F>
+    void for_each_array_elem(Operand at, Ty t, bool reverse, F f) {
+        const Ty u64 = Ty::integer(64, false);
+        const auto n = static_cast<std::int64_t>(t.count);
+        const Slot i = new_slot(u64);
+        store(i, Operand::imm_of(0, u64));
+        const BlockId test = new_block();
+        const BlockId body = new_block();
+        const BlockId done = new_block();
+        terminate(mir::Br{test});
+        switch_to(test);
+        terminate(mir::CondBr{cmp(mir::CmpOp::Lt, load(i), Operand::imm_of(n, u64)), body, done});
+        switch_to(body);
+        const Operand k = reverse ? bin(mir::BinOp::Sub, Operand::imm_of(n - 1, u64), load(i))
+                                  : load(i);
+        const Temp a = temp();
+        emit(mir::ArrayElemAddr{a, at, k, t});
+        f(Operand::of(a, Ty::ptr()));
+        store(i, bin(mir::BinOp::Add, load(i), Operand::imm_of(1, u64)));
+        terminate(mir::Br{test});
+        switch_to(done);
+    }
+
     // Calls `f(address)` for each element of the Vec value `vec`, in order.
     template <typename F>
     void for_each_elem(Operand vec, Ty e, F f) {
@@ -1368,11 +1415,12 @@ private:
         // §4 `[N]T` of elements that own nothing.
         if (t->kind() == sema::TypeKind::Vector) {
             const auto e = ty_of_type(t->inner());
-            if (!e || e->is_void() || e->is_owned() || t->vector_length() < 0
+            if (!e || e->is_void() || t->vector_length() < 0
                 || !t->vector_length_name().empty()) {
                 return std::nullopt;
             }
-            return Ty::array(intern(*e), static_cast<std::uint64_t>(t->vector_length()));
+            return Ty::array(intern(*e), static_cast<std::uint64_t>(t->vector_length()),
+                             e->is_owned());
         }
         // §18.4 the chunks of a view; inner() is the chunk's view type.
         if (t->kind() == sema::TypeKind::ChunkIter && t->inner() != nullptr) {
@@ -1414,10 +1462,10 @@ private:
         if (t != nullptr && t->kind == ast::NodeKind::VectorType) {
             const auto& v = static_cast<const ast::VectorType&>(*t);
             const auto e = ty_of_sig(v.element.get());
-            if (!e || e->is_void() || e->is_owned() || !v.length_ident.empty() || v.length < 0) {
+            if (!e || e->is_void() || !v.length_ident.empty() || v.length < 0) {
                 return std::nullopt;
             }
-            return Ty::array(intern(*e), static_cast<std::uint64_t>(v.length));
+            return Ty::array(intern(*e), static_cast<std::uint64_t>(v.length), e->is_owned());
         }
         if (t != nullptr && t->kind == ast::NodeKind::OptionalType) {
             const auto e = ty_of_sig(static_cast<const ast::OptionalType&>(*t).inner.get());
@@ -2056,11 +2104,15 @@ private:
             const auto& base = strip_parens(*ix.base);
             if (vt && vt->kind == Ty::Kind::Array && ix.indices.size() == 1
                 && a.op == ast::AssignOp::Assign) {
-                const Operand v = lower_as(*a.value, mod_.types[vt->elem]);
+                const Ty et = mod_.types[vt->elem];
+                const Operand v = lower_as(*a.value, et);
                 const auto at = place_addr(target);
                 if (!at) {
                     unsupported(a.target->range, "an assignment to this place");
                     return;
+                }
+                if (et.is_owned()) {
+                    drop_at(*at, et);  // the new value is made first
                 }
                 emit(mir::StorePtr{*at, v});
                 return;
@@ -2690,6 +2742,11 @@ private:
             }
             const Slot s = new_slot(*t);
             const Ty et = mod_.types[t->elem];
+            // Owned elements made so far drop if a later one leaves.
+            if (t->is_owned()) {
+                store(s, Operand::imm_of(0, *t));
+                temp_frames_.back().push_back(s);
+            }
             for (std::size_t i = 0; i < v.elements.size(); ++i) {
                 const Operand x = lower_as(*v.elements[i], et);
                 const Temp a = temp();
@@ -2699,7 +2756,7 @@ private:
                                         *t});
                 emit(mir::StorePtr{Operand::of(a, Ty::ptr()), x});
             }
-            return load(s);
+            return t->is_owned() ? take(s) : load(s);
         }
         case ast::NodeKind::LeadingDotExpr: {
             const auto t = sema_ty(e);

@@ -36,7 +36,7 @@ struct Ty {
     // (`Span[T]` and `MutSpan[T]` alike: sema checks the writes). Chunks:
     // §18.4 `s.chunks(of: n)`, a view and its chunk size `{ data, count,
     // n }`, of Module::types[elem] elements. Array: §4 `[N]T`, `count`
-    // Module::types[elem] elements in place (none owning memory).
+    // Module::types[elem] elements in place (owned when they are).
     enum class Kind : std::uint8_t {
         Void,
         Bool,
@@ -76,8 +76,8 @@ struct Ty {
     static Ty box(std::uint32_t elem) { return {Kind::Box, 0, false, elem}; }
     static Ty span(std::uint32_t elem) { return {Kind::Span, 0, false, elem}; }
     static Ty chunks(std::uint32_t elem) { return {Kind::Chunks, 0, false, elem}; }
-    static Ty array(std::uint32_t elem, std::uint64_t n) {
-        return {Kind::Array, 0, false, elem, false, false, n};
+    static Ty array(std::uint32_t elem, std::uint64_t n, bool owns) {
+        return {Kind::Array, 0, false, elem, owns, false, n};
     }
     static Ty structure(std::uint32_t index, bool owns) {
         return {Kind::Struct, 0, false, index, owns};
@@ -89,7 +89,7 @@ struct Ty {
     // the end of its owner's scope.
     [[nodiscard]] bool is_owned() const {
         return kind == Kind::String || kind == Kind::Vec || kind == Kind::Box
-               || ((kind == Kind::Struct || kind == Kind::Enum) && owns);
+               || ((kind == Kind::Struct || kind == Kind::Enum || kind == Kind::Array) && owns);
     }
     [[nodiscard]] bool is_float() const { return kind == Kind::Float; }
     [[nodiscard]] bool is_void() const { return kind == Kind::Void; }

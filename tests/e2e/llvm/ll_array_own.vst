@@ -1,0 +1,64 @@
+// §4, §19 an `[N]T` of owned elements owns them: an element read by value is a copy, a write drops the old value first, the array copies element by element and moves whole (to `sink`, into a field; locals move into a literal), and dropping it drops each element, last first (each `deinit` here prints its id). Prints "ab 2", "xb ab", "2 x", "q r s t 4", "sum 2", "21 scope", "end", then "5" at exit. Both backends; run_diff.sh's checked build catches a leak or a double free.
+
+@extern("C")
+func putchar(_ c: Int32) -> Int32
+
+func mark(_ id: Int32) {
+    with Extern {
+        let r = putchar(48 + id)
+    }
+}
+
+struct Res {
+    var id: Int32
+    deinit {
+        mark(self.id)
+    }
+}
+
+struct Pair {
+    var names: [2]String
+    var grid: [2][2]String
+}
+
+func total(_ a: sink [2]String) -> Int64 {
+    return a[0].len() + a[1].len()
+}
+
+func lens(_ s: Span[String]) -> Int64 {
+    var n: Int64 = 0
+    var i: Int = 0
+    while i < s.count {
+        n = n + s[i].len()
+        i = i + 1
+    }
+    return n
+}
+
+func scope() {
+    let rs: [2]Res = [Res(id: 1), Res(id: 2)]
+}
+
+func main() using Log, Alloc -> Int32 {
+    let sa: String = "a"
+    let sb: String = "b"
+    var a: [2]String = [sa, sb]
+    let first = a[0]
+    println("\(first)\(a[1]) \(total(copy a))")
+    let b = copy a
+    a[0] = "x"
+    println("\(a[0])\(a[1]) \(b[0])\(b[1])")
+    let q: String = "q"
+    let r: String = "r"
+    let s: String = "s"
+    let t: String = "t"
+    let p = Pair(names: a, grid: [[q, r], [s, t]])
+    println("\(total(copy p.names)) \(p.names[0])")
+    println("\(p.grid[0][0]) \(p.grid[0][1]) \(p.grid[1][0]) \(p.grid[1][1]) \(lens(p.grid[1]) + lens(p.grid[0]))")
+    println("sum \(lens(b) + lens(p.names) - 2)")
+    scope()
+    println(" scope")
+    let last: [1]Res = [Res(id: 5)]
+    println("end")
+    return 0
+}
