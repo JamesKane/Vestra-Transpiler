@@ -1,4 +1,4 @@
-// §18.3, §A3 `Span[T]` / `MutSpan[T]` are borrowed views `(ptr, count)`: made by `Span.raw(at:count:)` / `MutSpan.raw(...)` over memory the program vouches for, passed by value, read and (a MutSpan) written by a bounds-checked `s[i]`, with `count` and `isEmpty`; a MutSpan passes where a Span is wanted. Prints "4 false true", "10", "-1 -2 -3 -4", "-10", then panics "index out of range". LLVM build only: the C++ backend declares `malloc` with its own type, which its header's clashes with.
+// §18.3, §A3 `Span[T]` / `MutSpan[T]` are borrowed views `(ptr, count)`: made by `Span.raw(at:count:)` / `MutSpan.raw(...)` over memory the program vouches for, passed by value, read and (a MutSpan) written by a bounds-checked `s[i]`, with `count` and `isEmpty`; a MutSpan passes where a Span is wanted. `split(at:)` clamps and gives disjoint halves; `chunks(of:)` is iterated, counted and indexed. Prints "4 false true", "10", "-1 -2 -3 -4", "-10", "100 193 4 0 0 4", "293 2 2 1 -4 0", then panics "index out of range". LLVM build only: the C++ backend declares `malloc` with its own type, which its header's clashes with.
 
 @extern("C")
 func malloc(_ n: UInt64) -> MutPtr[Int32]
@@ -49,6 +49,24 @@ func main() using Log, Alloc -> Int32 {
         negate(m)
         println("\(m[0]) \(m[1]) \(m[2]) \(m[3])")
         println("\(sum(view(r, 4)))")
+        // §18.4 split: k clamped to [0, count]; the halves are disjoint.
+        let (lo, hi) = m.split(at: 1)
+        lo[0] = 100
+        hi[0] = 200
+        let (all, none2) = view(r, 4).split(at: 9)
+        let (none3, all2) = view(r, 4).split(at: -1)
+        println("\(sum(lo)) \(sum(hi)) \(all.count) \(none2.count) \(none3.count) \(all2.count)")
+        // §18.4 chunks: a `for` over them, their count, chunk i (the last
+        // one shorter), and none at all for a chunk size of 0.
+        var sums: Int32 = 0
+        var pieces: Int = 0
+        for chunk in view(r, 4).chunks(of: 3) {
+            sums = sums + sum(chunk)
+            pieces = pieces + 1
+        }
+        let cs = m.chunks(of: 3)
+        let zero = m.chunks(of: 0)
+        println("\(sums) \(pieces) \(cs.count) \(cs[1].count) \(cs[1][0]) \(zero.count)")
         let bad = m[4]
         free(p)
     }

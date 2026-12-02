@@ -146,6 +146,8 @@ std::string ty_spelling(Ty t) {
         return "Box";
     case Ty::Kind::Span:
         return "Span";
+    case Ty::Kind::Chunks:
+        return "chunks";
     case Ty::Kind::Struct:
         return "a struct";
     case Ty::Kind::Enum:
@@ -1301,6 +1303,7 @@ private:
             return 16;
         case Ty::Kind::String:
         case Ty::Kind::Vec:
+        case Ty::Kind::Chunks:
             return 24;
         default:
             return 8;
@@ -1359,6 +1362,11 @@ private:
         if (t->kind() == sema::TypeKind::Span || t->kind() == sema::TypeKind::MutSpan) {
             const auto e = ty_of_type(t->inner());
             return e ? span_of(*e) : std::nullopt;
+        }
+        // §18.4 the chunks of a view; inner() is the chunk's view type.
+        if (t->kind() == sema::TypeKind::ChunkIter && t->inner() != nullptr) {
+            const auto e = ty_of_type(t->inner()->inner());
+            return e ? std::optional<Ty>{Ty::chunks(intern(*e))} : std::nullopt;
         }
         if (t->kind() == sema::TypeKind::Struct) {
             const auto* d = t->nominal_decl();
@@ -1758,9 +1766,25 @@ private:
     // §19.10 the address of element `index` of the Vec `vec`, which panics
     // ("index out of range") unless 0 <= index < its length.
     Operand elem_addr(Operand vec, const ast::Expr& index) {
+        const Operand len = rt(vec.ty.kind == Ty::Kind::Span ? "__vstr_view_len" : "__vstr_vec_len",
+                               Ty::integer(64, false), {vec});
+        const auto iu = checked_index(index, len);
+        if (!iu) {
+            return Operand::imm_of(0, Ty::void_());
+        }
+        const Temp a = temp();
+        emit(mir::ElemAddr{a, vec, *iu, mod_.types[vec.ty.elem]});
+        return Operand::of(a, Ty::ptr());
+    }
+
+    // An index made and checked against `len` (an unsigned i64): a
+    // negative one or one past the end panics. Nothing when the index's
+    // type isn't lowered (reported).
+    std::optional<Operand> checked_index(const ast::Expr& index, Operand len) {
         const auto it = sema_ty(index);
         if (!it || it->kind != Ty::Kind::Int || it->bits > 64) {
-            return unsupported(index.range, "an index of this type");
+            unsupported(index.range, "an index of this type");
+            return std::nullopt;
         }
         Operand i = lower_as(index, *it);
         if (it->is_signed) {
@@ -1773,12 +1797,8 @@ private:
         }
         Operand iu = i;
         iu.ty = Ty::integer(64, false);
-        const Operand len = rt(vec.ty.kind == Ty::Kind::Span ? "__vstr_view_len" : "__vstr_vec_len",
-                               Ty::integer(64, false), {vec});
         panic_if(cmp(mir::CmpOp::Ge, iu, len), "index out of range");
-        const Temp a = temp();
-        emit(mir::ElemAddr{a, vec, iu, mod_.types[vec.ty.elem]});
-        return Operand::of(a, Ty::ptr());
+        return iu;
     }
 
     // An owned value made by an expression, kept in a statement temporary
@@ -1916,6 +1936,10 @@ private:
     }
 
     void lower_binding(const ast::Stmt& s, const ast::Pattern* pat, const ast::Expr* value) {
+        if (pat != nullptr && pat->kind == ast::NodeKind::TuplePat && value != nullptr
+            && lower_split(static_cast<const ast::TuplePat&>(*pat), *value)) {
+            return;
+        }
         if (pat == nullptr
             || (pat->kind != ast::NodeKind::BindPat && pat->kind != ast::NodeKind::IdentPat)) {
             unsupported(s.range, "a destructuring binding");
@@ -1940,6 +1964,46 @@ private:
         if (t->is_owned()) {
             scopes_.back().push_back(slot);
         }
+    }
+
+    // §18.4 `let (lo, hi) = s.split(at: k)`: the two views, bound by
+    // name. False when the binding isn't that (it is reported then).
+    bool lower_split(const ast::TuplePat& tp, const ast::Expr& value) {
+        const auto& x = strip_parens(value);
+        if (x.kind != ast::NodeKind::CallExpr || tp.elements.size() != 2) {
+            return false;
+        }
+        const auto& c = static_cast<const ast::CallExpr&>(x);
+        if (c.callee->kind != ast::NodeKind::MemberExpr || c.args.size() != 1) {
+            return false;
+        }
+        const auto& m = static_cast<const ast::MemberExpr&>(*c.callee);
+        const auto st = sema_ty(*m.base);
+        const auto kt = sema_ty(*c.args[0].value);
+        if (m.member != "split" || m.is_optional_chain || !st || st->kind != Ty::Kind::Span || !kt
+            || kt->kind != Ty::Kind::Int || kt->bits != 64) {
+            return false;
+        }
+        const Operand v = lower_as(*m.base, *st);
+        const Operand k = lower_as(*c.args[0].value, *kt);
+        const Operand size = elem_size(mod_.types[st->elem]);
+        for (std::size_t i = 0; i < 2; ++i) {
+            const auto* p = tp.elements[i].get();
+            const Operand part = rt("__vstr_view_split", *st,
+                                    {v, k, size, Operand::imm_of(i == 1 ? 1 : 0, Ty::boolean())});
+            if (p == nullptr || p->kind == ast::NodeKind::WildcardPat) {
+                continue;
+            }
+            const auto* sym = res_.pattern_symbol(p);
+            if (sym == nullptr) {
+                unsupported(p->range, "this binding pattern");
+                return true;
+            }
+            const Slot slot = new_slot(*st);
+            store(slot, part);
+            locals_[sym] = slot;
+        }
+        return true;
     }
 
     void lower_assign(const ast::AssignStmt& a) {
@@ -2118,6 +2182,10 @@ private:
             lower_for_vec(f, *vt);
             return;
         }
+        if (const auto ct = sema_ty(iter); ct && ct->kind == Ty::Kind::Chunks) {
+            lower_for_chunks(f, *ct);
+            return;
+        }
         const auto* range = iter.kind == ast::NodeKind::BinaryExpr
                                  ? static_cast<const ast::BinaryExpr*>(&iter)
                                  : nullptr;
@@ -2175,6 +2243,45 @@ private:
 
     // §18 `for x in v` over a Vec: v is borrowed once, and x reads each
     // element in turn without owning it (as the C++ backend's `auto&&`).
+    // §18.4 `for chunk in s.chunks(of: n)`: each chunk in turn, a view.
+    void lower_for_chunks(const ast::ForStmt& f, Ty ct) {
+        if (f.pattern != nullptr && f.pattern->kind != ast::NodeKind::IdentPat
+            && f.pattern->kind != ast::NodeKind::BindPat
+            && f.pattern->kind != ast::NodeKind::WildcardPat) {
+            unsupported(f.pattern->range, "a destructuring `for` binding");
+            return;
+        }
+        const Ty u64 = Ty::integer(64, false);
+        const Slot cs = new_slot(ct);
+        store(cs, lower_as(*f.iter, ct));
+        const Operand n = rt("__vstr_chunks_count", u64, {load(cs)});
+        const Operand size = elem_size(mod_.types[ct.elem]);
+        const Slot i = new_slot(u64);
+        const Slot x = new_slot(Ty::span(ct.elem));
+        store(i, Operand::imm_of(0, u64));
+        if (const auto* sym = res_.binding_symbol(&f); sym != nullptr) {
+            locals_[sym] = x;
+        }
+        const BlockId test = new_block();
+        const BlockId body = new_block();
+        const BlockId step = new_block();
+        const BlockId exit = new_block();
+        ensure_open();
+        terminate(mir::Br{test});
+        switch_to(test);
+        terminate(mir::CondBr{cmp(mir::CmpOp::Lt, load(i), n), body, exit});
+        switch_to(body);
+        store(x, rt("__vstr_chunks_at", Ty::span(ct.elem), {load(cs), load(i), size}));
+        loops_.push_back({f.label, step, exit, scopes_.size(), temp_frames_.size()});
+        lower_body(*f.body);
+        loops_.pop_back();
+        terminate(mir::Br{step});
+        switch_to(step);
+        store(i, bin(mir::BinOp::Add, load(i), Operand::imm_of(1, u64)));
+        terminate(mir::Br{test});
+        switch_to(exit);
+    }
+
     void lower_for_vec(const ast::ForStmt& f, Ty vt) {
         if (f.pattern != nullptr && f.pattern->kind != ast::NodeKind::IdentPat
             && f.pattern->kind != ast::NodeKind::BindPat
@@ -2415,6 +2522,17 @@ private:
         case ast::NodeKind::IndexExpr: {
             const auto& ix = static_cast<const ast::IndexExpr&>(e);
             const auto vt = sema_ty(*ix.base);
+            // §18.4 chunk i of a chunks value: checked against the count.
+            if (vt && vt->kind == Ty::Kind::Chunks && ix.indices.size() == 1) {
+                const Operand cs = lower_as(*ix.base, *vt);
+                const Operand n = rt("__vstr_chunks_count", Ty::integer(64, false), {cs});
+                const auto i = checked_index(*ix.indices[0], n);
+                if (!i) {
+                    return Operand::imm_of(0, Ty::void_());
+                }
+                const Ty et = mod_.types[vt->elem];
+                return rt("__vstr_chunks_at", Ty::span(vt->elem), {cs, *i, elem_size(et)});
+            }
             if (!vt || (vt->kind != Ty::Kind::Vec && vt->kind != Ty::Kind::Span)
                 || ix.indices.size() != 1) {
                 return unsupported(e.range, "this index expression");
@@ -2487,6 +2605,11 @@ private:
             }
             if (const auto pt = pointee_of(m)) {
                 return load_ptr(lower_as(*m.base, Ty::ptr()), *pt);
+            }
+            // §18.4 how many chunks there are.
+            if (const auto ct = sema_ty(*m.base);
+                ct && ct->kind == Ty::Kind::Chunks && m.member == "count" && !m.is_optional_chain) {
+                return rt("__vstr_chunks_count", Ty::integer(64, true), {lower_as(*m.base, *ct)});
             }
             // §18.3 a Span's `count` and `isEmpty`.
             if (const auto st = sema_ty(*m.base);
@@ -3278,6 +3401,18 @@ private:
                 && !m.is_optional_chain) {
                 return rt(bt->kind == Ty::Kind::String ? "__vstr_string_len" : "__vstr_vec_len",
                           Ty::integer(64, true), {lower_borrow(*m.base)});
+            }
+            // §18.4 `s.chunks(of: n)` on a Span or MutSpan.
+            if (bt && bt->kind == Ty::Kind::Span && m.member == "chunks" && c.args.size() == 1
+                && !m.is_optional_chain) {
+                const auto ct = sema_ty(c);
+                const auto nt = sema_ty(*c.args[0].value);
+                if (!ct || ct->kind != Ty::Kind::Chunks || !nt || nt->kind != Ty::Kind::Int
+                    || nt->bits != 64) {
+                    return unsupported(c.range, "these chunks");
+                }
+                const Operand v = lower_as(*m.base, *bt);
+                return rt("__vstr_chunks_of", *ct, {v, lower_as(*c.args[0].value, *nt)});
             }
             if (bt && bt->kind == Ty::Kind::Str && m.member == "len" && c.args.empty()
                 && !m.is_optional_chain) {

@@ -273,6 +273,9 @@ void Resolver::bind_tuple_pattern(const ast::TuplePat& pat, TypePtr value_type, 
         sym.definition_range = sub->range;
         if (auto* prev = scopes_.current().insert(std::move(sym))) {
             duplicate_definition(*prev, sym.name, sub->range);
+        } else {
+            // The LLVM backend keys the binding by its Symbol.
+            resolution_.set_pattern_symbol(sub.get(), scopes_.current().lookup(name));
         }
     }
 }

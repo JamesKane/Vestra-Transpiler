@@ -43,6 +43,7 @@ std::string ty_name(Ty t) {
         return "{ ptr, i64 }";
     case Ty::Kind::String:
     case Ty::Kind::Vec:
+    case Ty::Kind::Chunks:
         return "{ ptr, i64, i64 }";
     case Ty::Kind::Ptr:
     case Ty::Kind::Box:
@@ -414,6 +415,71 @@ const std::vector<RuntimeFn>& runtime_fns() {
          "  %b = insertvalue { ptr, i64 } %a, i64 %n, 1\n"
          "  ret { ptr, i64 } %b\n"
          "}\n"},
+        // §18.4 `s.split(at: k)`: k clamped to [0, count]; `hi` selects the
+        // part after it. `size` is an element's size in bytes.
+        {"__vstr_view_split", {},
+         "define internal { ptr, i64 } @__vstr_view_split({ ptr, i64 } %v, i64 %at, i64 %size, i1 %hi) {\n"
+         "entry:\n"
+         "  %p = extractvalue { ptr, i64 } %v, 0\n"
+         "  %n = extractvalue { ptr, i64 } %v, 1\n"
+         "  %neg = icmp slt i64 %at, 0\n"
+         "  %big = icmp sgt i64 %at, %n\n"
+         "  %k0 = select i1 %big, i64 %n, i64 %at\n"
+         "  %k = select i1 %neg, i64 0, i64 %k0\n"
+         "  %off = mul i64 %k, %size\n"
+         "  %q = getelementptr i8, ptr %p, i64 %off\n"
+         "  %rest = sub i64 %n, %k\n"
+         "  %rp = select i1 %hi, ptr %q, ptr %p\n"
+         "  %rn = select i1 %hi, i64 %rest, i64 %k\n"
+         "  %a = insertvalue { ptr, i64 } poison, ptr %rp, 0\n"
+         "  %b = insertvalue { ptr, i64 } %a, i64 %rn, 1\n"
+         "  ret { ptr, i64 } %b\n"
+         "}\n"},
+        // §18.4 `s.chunks(of: n)`: the view and its chunk size; the count
+        // of chunks (none when n is 0), and chunk i ([i*n, i*n+n), the last
+        // one shorter), in unsigned arithmetic as the C++ backend's.
+        {"__vstr_chunks_of", {},
+         "define internal { ptr, i64, i64 } @__vstr_chunks_of({ ptr, i64 } %v, i64 %step) {\n"
+         "entry:\n"
+         "  %p = extractvalue { ptr, i64 } %v, 0\n"
+         "  %n = extractvalue { ptr, i64 } %v, 1\n"
+         "  %a = insertvalue { ptr, i64, i64 } poison, ptr %p, 0\n"
+         "  %b = insertvalue { ptr, i64, i64 } %a, i64 %n, 1\n"
+         "  %c = insertvalue { ptr, i64, i64 } %b, i64 %step, 2\n"
+         "  ret { ptr, i64, i64 } %c\n"
+         "}\n"},
+        {"__vstr_chunks_count", {},
+         "define internal i64 @__vstr_chunks_count({ ptr, i64, i64 } %c) {\n"
+         "entry:\n"
+         "  %n = extractvalue { ptr, i64, i64 } %c, 1\n"
+         "  %step = extractvalue { ptr, i64, i64 } %c, 2\n"
+         "  %zero = icmp eq i64 %step, 0\n"
+         "  br i1 %zero, label %none, label %some\n"
+         "none:\n"
+         "  ret i64 0\n"
+         "some:\n"
+         "  %t = add i64 %n, %step\n"
+         "  %u = sub i64 %t, 1\n"
+         "  %k = udiv i64 %u, %step\n"
+         "  ret i64 %k\n"
+         "}\n"},
+        {"__vstr_chunks_at", {},
+         "define internal { ptr, i64 } @__vstr_chunks_at({ ptr, i64, i64 } %c, i64 %i, i64 %size) {\n"
+         "entry:\n"
+         "  %p = extractvalue { ptr, i64, i64 } %c, 0\n"
+         "  %n = extractvalue { ptr, i64, i64 } %c, 1\n"
+         "  %step = extractvalue { ptr, i64, i64 } %c, 2\n"
+         "  %start = mul i64 %i, %step\n"
+         "  %end = add i64 %start, %step\n"
+         "  %full = icmp ule i64 %end, %n\n"
+         "  %tail = sub i64 %n, %start\n"
+         "  %len = select i1 %full, i64 %step, i64 %tail\n"
+         "  %off = mul i64 %start, %size\n"
+         "  %q = getelementptr i8, ptr %p, i64 %off\n"
+         "  %a = insertvalue { ptr, i64 } poison, ptr %q, 0\n"
+         "  %b = insertvalue { ptr, i64 } %a, i64 %len, 1\n"
+         "  ret { ptr, i64 } %b\n"
+         "}\n"},
         {"__vstr_view_len", {},
          "define internal i64 @__vstr_view_len({ ptr, i64 } %v) {\n"
          "entry:\n"
@@ -725,6 +791,7 @@ private:
             return {16, 8};
         case Ty::Kind::String:
         case Ty::Kind::Vec:
+        case Ty::Kind::Chunks:
             return {24, 8};
         case Ty::Kind::Ptr:
         case Ty::Kind::Box:

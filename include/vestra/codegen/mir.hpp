@@ -33,7 +33,9 @@ struct Ty {
     // Module::enums[elem] (§6). Box: §18.3 the address of a heap cell
     // holding a Module::types[elem], owned (null when empty). Span: §18.3
     // a borrowed view `{ data, count }` of Module::types[elem] elements
-    // (`Span[T]` and `MutSpan[T]` alike: sema checks the writes).
+    // (`Span[T]` and `MutSpan[T]` alike: sema checks the writes). Chunks:
+    // §18.4 `s.chunks(of: n)`, a view and its chunk size `{ data, count,
+    // n }`, of Module::types[elem] elements.
     enum class Kind : std::uint8_t {
         Void,
         Bool,
@@ -46,7 +48,8 @@ struct Ty {
         Struct,
         Enum,
         Box,
-        Span
+        Span,
+        Chunks
     };
     Kind kind = Kind::Void;
     std::uint8_t bits = 0;
@@ -69,6 +72,7 @@ struct Ty {
     static Ty vec(std::uint32_t elem) { return {Kind::Vec, 0, false, elem}; }
     static Ty box(std::uint32_t elem) { return {Kind::Box, 0, false, elem}; }
     static Ty span(std::uint32_t elem) { return {Kind::Span, 0, false, elem}; }
+    static Ty chunks(std::uint32_t elem) { return {Kind::Chunks, 0, false, elem}; }
     static Ty structure(std::uint32_t index, bool owns) {
         return {Kind::Struct, 0, false, index, owns};
     }
