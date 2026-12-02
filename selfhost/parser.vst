@@ -1379,7 +1379,7 @@ func mergeWhere(_ gens: Vec[Nd], _ wheres: Vec[Nd]) using Alloc -> Vec[Nd] {
 func mergeOne(_ g: Nd, _ wheres: Vec[Nd]) using Alloc -> Nd {
     return match g {
         case .genType(let name, let bounds): Nd.genType(name, boundsFor(name, bounds, wheres))
-        default: g
+        default: copy g
     }
 }
 

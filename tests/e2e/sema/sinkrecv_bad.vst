@@ -1,0 +1,71 @@
+// §7, §19.2 a `sink` method takes its receiver, a method's `sink` parameter takes its argument, and an `if` or `match` used as a value moves the place each branch yields: a later use of any of them is a use after the move, a `read` parameter can't be moved that way, and a linear place one branch yields leaks on the others.
+
+struct Tok {
+    var name: String
+
+    sink func finish() -> Int64 {
+        return self.name.len()
+    }
+}
+
+struct Bag {
+    var items: Vec[String]
+
+    inout func add(_ s: sink String) {
+        self.items.push(s)
+    }
+}
+
+func twice() using Alloc -> Int64 {
+    let t: Tok = Tok(name: "x")
+    let n = t.finish()
+    return n + t.finish()
+}
+
+func afterSinkParam() using Alloc -> Int64 {
+    var b: Bag = Bag(items: Vec.new())
+    let s: String = "s"
+    b.add(s)
+    return s.len()
+}
+
+func afterIf(_ k: Bool) using Alloc -> Int64 {
+    let a: String = "a"
+    let b: String = "b"
+    let c = if k { a } else { b }
+    return a.len()
+}
+
+func afterMatch(_ k: Int32) using Alloc -> Int64 {
+    let a: String = "a"
+    let b: String = "b"
+    let c = match k {
+        case 0: a
+        default: b
+    }
+    return b.len()
+}
+
+func readInBranch(_ a: String, _ b: String, _ k: Bool) using Alloc -> String {
+    return if k { a } else { copy b }
+}
+
+// A linear place yielded by one branch only stays behind on the other.
+linear struct Handle {
+    var id: Int32
+}
+
+func close(_ h: sink Handle) { }
+
+func linearBranch(_ k: Bool) -> Int32 {
+    let c: Handle = Handle(id: 1)
+    let d: Handle = Handle(id: 2)
+    let e = if k { c } else { d }
+    let n = e.id
+    close(e)
+    return n
+}
+
+func main() -> Int32 {
+    return 0
+}

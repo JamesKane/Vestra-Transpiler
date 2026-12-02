@@ -246,9 +246,9 @@ func putVal(_ mv: Value, _ kv: Value, _ val: Value) using Alloc -> Value {
     return match mv {
         case .map(let m): match kv {
             case .str(let k): putInto(m, k, val)
-            default: mv
+            default: copy mv
         }
-        default: mv
+        default: copy mv
     }
 }
 
@@ -412,7 +412,7 @@ func atVal(_ lv: Value, _ i: Int) using Alloc -> Value {
 func takeVal(_ lv: Value, _ n: Int) using Alloc -> Value {
     return match lv {
         case .list(let xs): takeInto(xs, n)
-        default: lv
+        default: copy lv
     }
 }
 
@@ -431,7 +431,7 @@ func takeInto(_ xs: Vec[Value], _ n: Int) using Alloc -> Value {
 func dropVal(_ lv: Value, _ n: Int) using Alloc -> Value {
     return match lv {
         case .list(let xs): dropInto(xs, n)
-        default: lv
+        default: copy lv
     }
 }
 
@@ -453,7 +453,7 @@ func dropInto(_ xs: Vec[Value], _ n: Int) using Alloc -> Value {
 func reverseVal(_ lv: Value) using Alloc -> Value {
     return match lv {
         case .list(let xs): reverseInto(xs)
-        default: lv
+        default: copy lv
     }
 }
 
@@ -492,7 +492,7 @@ func listIndexOf(_ xs: Vec[Value], _ target: Value) -> Int {
 func setVal(_ lv: Value, _ i: Int, _ v: Value) using Alloc -> Value {
     return match lv {
         case .list(let xs): setInto(xs, i, v)
-        default: lv
+        default: copy lv
     }
 }
 
@@ -511,9 +511,9 @@ func removeVal(_ mv: Value, _ kv: Value) using Alloc -> Value {
     return match mv {
         case .map(let m): match kv {
             case .str(let k): removeInto(m, k)
-            default: mv
+            default: copy mv
         }
-        default: mv
+        default: copy mv
     }
 }
 
@@ -594,7 +594,7 @@ func concatVal(_ av: Value, _ bv: Value) using Alloc -> Value {
     return match av {
         case .list(let a): match bv {
             case .list(let b): concatInto(a, b)
-            default: av
+            default: copy av
         }
         default: emptyList()
     }
@@ -631,7 +631,7 @@ func lessVal(_ a: Value, _ b: Value) -> Bool {
 func sortVal(_ lv: Value) using Alloc -> Value {
     return match lv {
         case .list(let xs): sortInto(xs)
-        default: lv
+        default: copy lv
     }
 }
 
@@ -943,9 +943,9 @@ func mapListVal(_ ts: Vec[Token], _ lv: Value, _ fnv: Value,
     return match lv {
         case .list(let xs): match fnv {
             case .str(let fname): mapListInto(ts, xs, fname, fparams, fbody)
-            default: lv
+            default: copy lv
         }
-        default: lv
+        default: copy lv
     }
 }
 
@@ -969,9 +969,9 @@ func filterListVal(_ ts: Vec[Token], _ lv: Value, _ fnv: Value,
     return match lv {
         case .list(let xs): match fnv {
             case .str(let fname): filterListInto(ts, xs, fname, fparams, fbody)
-            default: lv
+            default: copy lv
         }
-        default: lv
+        default: copy lv
     }
 }
 
@@ -998,9 +998,9 @@ func reduceListVal(_ ts: Vec[Token], _ lv: Value, _ fnv: Value, _ init: Value,
     return match lv {
         case .list(let xs): match fnv {
             case .str(let fname): reduceListInto(ts, xs, fname, init, fparams, fbody)
-            default: init
+            default: copy init
         }
-        default: init
+        default: copy init
     }
 }
 

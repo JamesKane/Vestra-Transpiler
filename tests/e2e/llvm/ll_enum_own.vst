@@ -103,15 +103,15 @@ func main() using Log, Alloc -> Int32 {
     }
     println(grab("grabbed"))
 
-    // A binding used by value is a copy; the scrutinee keeps its own.
+    // A copy of a binding; the scrutinee keeps its own.
     let kept = match a {
-        case .text(let s): s
+        case .text(let s): copy s
         default: copy c.describe()
     }
     println("\(kept) \(a.describe())")
 
-    // A sink method consumes a copy.
-    println("\(a.into_text()) \(a.describe())")
+    // A sink method consumes its receiver: here a copy.
+    println("\((copy a).into_text()) \(a.describe())")
 
     // An enum in a struct in an enum, and a String beside an enum.
     var w = Wrapped.env(Envelope(msg: listed("deep", "er"), id: 4))

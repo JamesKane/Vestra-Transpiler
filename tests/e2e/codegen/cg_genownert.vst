@@ -8,8 +8,8 @@ enum Pair2[T] {
 
     func first() -> T {
         return match self {
-            case .one(let a): a
-            case .two(let a, let b): a
+            case .one(let a): copy a
+            case .two(let a, let b): copy a
         }
     }
     func orElse(_ d: T) -> T { return copy d }

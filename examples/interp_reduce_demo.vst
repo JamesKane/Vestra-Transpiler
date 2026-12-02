@@ -211,9 +211,9 @@ func putVal(_ mv: Value, _ kv: Value, _ val: Value) using Alloc -> Value {
     return match mv {
         case .map(let m): match kv {
             case .str(let k): putInto(m, k, val)
-            default: mv
+            default: copy mv
         }
-        default: mv
+        default: copy mv
     }
 }
 
@@ -344,7 +344,7 @@ func concatVal(_ av: Value, _ bv: Value) using Alloc -> Value {
     return match av {
         case .list(let a): match bv {
             case .list(let b): concatInto(a, b)
-            default: av
+            default: copy av
         }
         default: emptyList()
     }
@@ -381,7 +381,7 @@ func lessVal(_ a: Value, _ b: Value) -> Bool {
 func sortVal(_ lv: Value) using Alloc -> Value {
     return match lv {
         case .list(let xs): sortInto(xs)
-        default: lv
+        default: copy lv
     }
 }
 

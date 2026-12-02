@@ -1475,7 +1475,7 @@ func mergeWhere(_ gens: Vec[Nd], _ wheres: Vec[Nd]) using Alloc -> Vec[Nd] {
 func mergeOne(_ g: Nd, _ wheres: Vec[Nd]) using Alloc -> Nd {
     return match g {
         case .genType(let name, let bounds): Nd.genType(name, boundsFor(name, bounds, wheres))
-        default: g
+        default: copy g
     }
 }
 
@@ -3881,8 +3881,8 @@ func tnLeaveGens(_ env: inout TnEnv) using Alloc {
 
 func tnGenName(_ g: Nd) using Alloc -> String {
     return match g {
-        case .genConst(let n, let ct): n
-        case .genType(let n, let bounds): n
+        case .genConst(let n, let ct): copy n
+        case .genType(let n, let bounds): copy n
         default: own("")
     }
 }
@@ -5358,7 +5358,7 @@ func exCalleeNameBoxed(_ callee: Vec[Nd]) using Alloc -> String {
 
 func exCalleeName(_ callee: Nd) using Alloc -> String {
     return match callee {
-        case .ident(let nm): nm
+        case .ident(let nm): copy nm
         default: own("")
     }
 }
@@ -5547,6 +5547,7 @@ struct OwnEnv {
     var mOwner: Vec[String]     // global: struct / enum method rows — owner ...
     var mName: Vec[String]      // ... method name ...
     var mInout: Vec[Bool]       // ... and whether its receiver is `inout`
+    var mSink: Vec[Bool]        // ... or `sink` (its signature is in sig* as "Owner.name")
 }
 
 // §6, §19.2 where a binding's value lives (the bootstrap's BoundFrom).
@@ -7424,7 +7425,7 @@ func ownPatTuple(_ env: inout OwnEnv, _ els: Vec[Nd], _ t: Nd, _ src: OwnBnd, _ 
 
 func ownTupleTys(_ t: Nd) using Alloc -> Vec[Nd] {
     return match t {
-        case .tupleT(let xs): xs
+        case .tupleT(let xs): copy xs
         default: Vec.new()
     }
 }
@@ -7455,7 +7456,7 @@ func ownPatKids(_ env: inout OwnEnv, _ cn: String, _ kids: Vec[Nd], _ t: Nd, _ s
 
 func ownOptInner(_ t: Nd) using Alloc -> Vec[Nd] {
     return match t {
-        case .opt(let x): x
+        case .opt(let x): copy x
         default: Vec.new()
     }
 }
@@ -7666,6 +7667,11 @@ func ownCollectMethods(_ env: inout OwnEnv, _ owner: String, _ ms: Vec[Nd]) usin
                 env.mOwner.push(copy owner)
                 env.mName.push(copy name)
                 env.mInout.push(containsSub(mods, "inout "))
+                env.mSink.push(containsSub(mods, "sink "))
+                var key: String = own(owner)
+                key.append(".")
+                key.append(name)
+                ownRecordSig(env, key, params)
             }
             default: { }
         }
@@ -7698,7 +7704,7 @@ func ownArmGuard(_ env: inout OwnEnv, _ arm: Nd) using Alloc {
 
 func ownArmBody(_ arm: Nd) using Alloc -> Vec[Nd] {
     return match arm {
-        case .matchArm(let d, let pat, let g, let body): body
+        case .matchArm(let d, let pat, let g, let body): copy body
         default: Vec.new()
     }
 }
@@ -7888,7 +7894,14 @@ func ownCall(_ env: inout OwnEnv, _ callee: Vec[Nd], _ args: Vec[Nd]) using Allo
 func ownCallArgs(_ env: inout OwnEnv, _ callee: Vec[Nd], _ args: Vec[Nd]) using Alloc {
     if ownOptMethod(env, callee, args) { return }
     ownCallee(env, callee)
-    let fname = exCalleeNameBoxed(callee)
+    // §7 a method of a struct or an enum, found through its receiver's type.
+    let mi = ownMethodRow(env, callee)
+    var fname = exCalleeNameBoxed(callee)
+    if mi >= 0 {
+        fname = own(env.mOwner.get(mi) ?? own(""))
+        fname.append(".")
+        fname.append(env.mName.get(mi) ?? own(""))
+    }
     var isCtor: Bool = ownIsCtor(env, fname)
     // §18.3, §18.9 `ch.send(x)` and `Box.new(x)` take their value `sink T`.
     if args.len() == 1 && ownBuiltinSink(env, callee) { isCtor = true }
@@ -7897,7 +7910,43 @@ func ownCallArgs(_ env: inout OwnEnv, _ callee: Vec[Nd], _ args: Vec[Nd]) using 
         ownCallArg(env, fname, isCtor, i, args.get(i) ?? Nd.wildcard)
         i = i + 1
     }
+    // A `sink` method takes its receiver, after the arguments are made.
+    if mi >= 0 && (env.mSink.get(mi) ?? false) { ownSinkRecv(env, callee) }
     ownKillStatics(env)   // any call may write a static
+}
+
+// The row of the method a call names (the first of its name, as sema
+// resolves it), or -1.
+func ownMethodRow(_ env: inout OwnEnv, _ callee: Vec[Nd]) using Alloc -> Int {
+    let c = callee.get(0) ?? Nd.wildcard
+    return match c {
+        case .member(let base, let m, let ch): ownMethodRowOf(env, base, m, ch)
+        default: -1
+    }
+}
+
+func ownMethodRowOf(_ env: inout OwnEnv, _ base: Vec[Nd], _ m: String, _ ch: Bool) using Alloc -> Int {
+    if ch { return -1 }
+    let ty = ownScrTy(env, base)
+    if ty.len() == 0 { return -1 }
+    let h = ownTyHead(ty)
+    var i: Int = 0
+    while i < env.mOwner.len() {
+        if streq(env.mOwner.get(i) ?? own(""), h) && streq(env.mName.get(i) ?? own(""), m) { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+func ownSinkRecv(_ env: inout OwnEnv, _ callee: Vec[Nd]) using Alloc {
+    let c = callee.get(0) ?? Nd.wildcard
+    match c {
+        case .member(let base, let m, let ch): {
+            ownRejectMoveOut(env, base)
+            ownConsumeBoxed(env, base)
+        }
+        default: { }
+    }
 }
 
 func ownBuiltinSink(_ env: inout OwnEnv, _ callee: Vec[Nd]) using Alloc -> Bool {
@@ -7978,7 +8027,7 @@ func ownIdentName(_ v: Vec[Nd]) using Alloc -> String {
 
 func ownArgValue(_ a: Nd) using Alloc -> Vec[Nd] {
     return match a {
-        case .arg(let l, let io, let v): v
+        case .arg(let l, let io, let v): copy v
         default: Vec.new()
     }
 }
@@ -8013,11 +8062,107 @@ func ownArgVal(_ env: inout OwnEnv, _ fname: String, _ isCtor: Bool, _ idx: Int,
     }
 }
 
+func ownConsumeBranches(_ env: inout OwnEnv, _ e: Nd) using Alloc -> Bool {
+    return match e {
+        case .ifE(let ln, let li, let cond, let thenB, let els): ownConsumeIfBranches(env, thenB, els)
+        case .matchE(let scr, let arms): ownConsumeArms(env, arms)
+        case .block(let stmts): ownConsumeBlockTail(env, stmts)
+        default: false
+    }
+}
+
+func ownConsumeBlockTail(_ env: inout OwnEnv, _ stmts: Vec[Nd]) using Alloc -> Bool {
+    var out: Vec[Nd] = Vec.new()
+    esTailOf(stmts, &out)
+    return ownConsumeTail(env, out)
+}
+
+func ownConsumeIfBranches(_ env: inout OwnEnv, _ thenB: Vec[Nd], _ els: Vec[Nd]) using Alloc -> Bool {
+    if els.len() > 0 {
+        var tails: Vec[Nd] = Vec.new()
+        ownPushTail(esTail(thenB), &tails)
+        ownPushTail(esTail(els), &tails)
+        ownConsumeTails(env, tails)
+    }
+    return true
+}
+
+func ownConsumeArms(_ env: inout OwnEnv, _ arms: Vec[Nd]) using Alloc -> Bool {
+    var tails: Vec[Nd] = Vec.new()
+    var i: Int = 0
+    while i < arms.len() {
+        ownPushTail(esTail(ownArmBody(arms.get(i) ?? Nd.wildcard)), &tails)
+        i = i + 1
+    }
+    ownConsumeTails(env, tails)
+    return true
+}
+
+func ownPushTail(_ t: Vec[Nd], _ tails: inout Vec[Nd]) using Alloc {
+    if let x = t.get(0) { tails.push(copy x) }
+}
+
+// §19.6 a linear place yielded by some branches only is left behind,
+// unconsumed, on the others; then each branch's value is moved.
+func ownConsumeTails(_ env: inout OwnEnv, _ tails: Vec[Nd]) using Alloc {
+    var names: Vec[String] = Vec.new()
+    var i: Int = 0
+    while i < tails.len() {
+        names.push(ownTailName(tails.get(i) ?? Nd.wildcard))
+        i = i + 1
+    }
+    var reported: Vec[String] = Vec.new()
+    i = 0
+    while i < names.len() {
+        let n = names.get(i) ?? own("")
+        if !streq(n, "") && ownFindIn(reported, n) < 0 && ownLocalLinear(env, n) && ownCountIn(names, n) < names.len() {
+            env.bad.push(ownBranchLeakMsg(n))
+            reported.push(copy n)
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < tails.len() {
+        var one: Vec[Nd] = Vec.new()
+        one.push(copy (tails.get(i) ?? Nd.wildcard))
+        ownConsumeTail(env, one)
+        i = i + 1
+    }
+}
+
+func ownTailName(_ e: Nd) using Alloc -> String {
+    return match e {
+        case .ident(let n): copy n
+        case .paren(let x): ownTailName(x.get(0) ?? Nd.wildcard)
+        default: own("")
+    }
+}
+
+func ownCountIn(_ xs: Vec[String], _ n: String) -> Int {
+    var c: Int = 0
+    var i: Int = 0
+    while i < xs.len() {
+        if let x = xs.get(i) { if streq(x, n) { c = c + 1 } }
+        i = i + 1
+    }
+    return c
+}
+
+func ownConsumeTail(_ env: inout OwnEnv, _ t: Vec[Nd]) using Alloc -> Bool {
+    if t.len() > 0 {
+        ownRejectMoveOut(env, t)
+        ownConsumeBoxed(env, t)
+    }
+    return true
+}
+
 func ownConsumeBoxed(_ env: inout OwnEnv, _ v: Vec[Nd]) using Alloc {
     if v.len() > 0 { ownConsumeExpr(env, v.get(0) ?? Nd.wildcard) }
 }
 
 func ownConsumeExpr(_ env: inout OwnEnv, _ e: Nd) using Alloc {
+    // §19.2 an `if` / `match` used as a value moves what each branch yields.
+    if ownConsumeBranches(env, e) { return }
     var boxed: Vec[Nd] = Vec.new()
     boxed.push(copy e)
     ownChange(env, boxed)
@@ -10855,7 +11000,7 @@ func tyValuePat(_ env: inout TyEnv, _ p: Nd) using Alloc -> Nd {
         case .enumP(let cn, let ch): Nd.enumP(own(cn), tyValuePats(env, ch))
         case .tupleP(let xs): Nd.tupleP(tyValuePats(env, xs))
         case .orP(let alts): Nd.orP(tyValuePats(env, alts))
-        default: p
+        default: copy p
     }
 }
 
@@ -10956,7 +11101,7 @@ func tyCoverRow(_ out: inout Vec[Nd], _ isDef: Bool, _ pat: Vec[Nd], _ guard: Ve
 
 func tyRowCells(_ r: Nd) using Alloc -> Vec[Nd] {
     return match r {
-        case .tupleP(let xs): xs
+        case .tupleP(let xs): copy xs
         default: Vec.new()
     }
 }
@@ -11064,7 +11209,7 @@ func tyBoolInt(_ v: Bool) -> Int {
 
 func tyOrAlts(_ p: Nd) using Alloc -> Vec[Nd] {
     return match p {
-        case .orP(let alts): alts
+        case .orP(let alts): copy alts
         default: Vec.new()
     }
 }
@@ -15023,7 +15168,7 @@ func dropDeclMacros(_ u: NUnit) using Alloc -> NUnit {
 func withDeinitMethod(_ d: Nd) using Alloc -> Nd {
     return match d {
         case .structD(let vis, let name, let fl, let m, let dn, let lin, let g): structWithDeinit(vis, name, fl, m, dn, lin, g)
-        default: d
+        default: copy d
     }
 }
 
@@ -15480,7 +15625,8 @@ func main() -> Int32 {
                                       payCase: Vec.new(), bndName: Vec.new(), bndKind: Vec.new(),
                                       bndInfo: Vec.new(), selfSink: false, bndRoot: Vec.new(), bndTy: Vec.new(),
                                       lentName: Vec.new(), lentRoot: Vec.new(), staleName: Vec.new(),
-                                      staleRoot: Vec.new(), mOwner: Vec.new(), mName: Vec.new(), mInout: Vec.new())
+                                      staleRoot: Vec.new(), mOwner: Vec.new(), mName: Vec.new(), mInout: Vec.new(),
+                                      mSink: Vec.new())
                     ownCheck(&oenv, u)
                     var o: Int = 0
                     while o < oenv.bad.len() {

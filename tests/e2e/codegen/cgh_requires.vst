@@ -8,7 +8,7 @@ func same[T: Eq](_ a: T, _ b: T) -> Bool {
 }
 
 func clamp[T: Comparable & Eq](_ v: T, _ lo: T, _ hi: T) -> T {
-    return if v < lo { lo } else if v > hi { hi } else { v }
+    return if v < lo { copy lo } else if v > hi { copy hi } else { copy v }
 }
 
 func both[A, B](_ a: A, _ b: B) -> Bool where A: Eq & Hash, B: Default & Ordered {

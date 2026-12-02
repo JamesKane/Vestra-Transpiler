@@ -10,7 +10,7 @@ func identity[T](_ x: T) -> T {
 
 // Pick the larger of two values. `>` on T needs the bound `T: Comparable`.
 func max_of[T: Comparable](_ a: T, _ b: T) -> T {
-    return if a > b { a } else { b }
+    return if a > b { copy a } else { copy b }
 }
 
 func compute() -> Int32 {

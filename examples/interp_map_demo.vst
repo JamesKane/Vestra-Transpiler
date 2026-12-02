@@ -209,9 +209,9 @@ func putVal(_ mv: Value, _ kv: Value, _ val: Value) using Alloc -> Value {
     return match mv {
         case .map(let m): match kv {
             case .str(let k): putInto(m, k, val)
-            default: mv
+            default: copy mv
         }
-        default: mv
+        default: copy mv
     }
 }
 

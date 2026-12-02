@@ -1,0 +1,48 @@
+// §7, §19.2 a `sink` method takes its receiver, a method's `sink` parameter takes its argument, and an `if` or `match` used as a value moves the place each branch yields: a copy taken first keeps the original, a temporary moves freely, and a value assigned again is live.
+
+struct Tok {
+    var name: String
+
+    sink func finish() -> Int64 {
+        return self.name.len()
+    }
+}
+
+struct Bag {
+    var items: Vec[String]
+
+    inout func add(_ s: sink String) {
+        self.items.push(s)
+    }
+}
+
+func receivers() using Alloc -> Int64 {
+    let t: Tok = Tok(name: "x")
+    let n = (copy t).finish()
+    return n + t.finish() + Tok(name: "temp").finish()
+}
+
+func sinkParams() using Alloc -> Int {
+    var b: Bag = Bag(items: Vec.new())
+    let s: String = "s"
+    b.add(copy s)
+    b.add(s)
+    return b.items.len()
+}
+
+func branches(_ k: Bool, _ r: String) using Alloc -> Int64 {
+    var a: String = "a"
+    let b: String = "b"
+    let c = if k { a } else { copy b }
+    a = "again"
+    let d = match a.len() {
+        case 0: copy r
+        default: copy a
+    }
+    return a.len() + b.len() + c.len() + d.len()
+}
+
+func main() using Alloc -> Int32 {
+    let n = receivers() + branches(true, "r")
+    return Int32(n) + Int32(sinkParams())
+}

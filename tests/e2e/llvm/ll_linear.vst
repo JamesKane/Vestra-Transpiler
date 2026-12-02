@@ -1,8 +1,13 @@
-// §19.6 a linear value must be consumed: it moves (to a `sink` parameter, out of an Optional slot by `take()`, into one by `put`, out of an `if let` that owns it), is never copied, and is dropped only by a consumer of its own module, whose `sink` parameter drops at its scope's exit, the String it holds with it. Prints "opened a", "stored", "moved true true", "closed a 2", "closed a 1", "closed b 2". Both backends; run_diff.sh's checked build catches a leak or a double free.
+// §19.6 a linear value must be consumed: it moves (to a `sink` parameter, out of an Optional slot by `take()`, into one by `put`, out of an `if let` that owns it), is never copied, and is dropped only by a consumer of its own module, whose `sink` parameter drops at its scope's exit, the String it holds with it. A `sink` method consumes too. Prints "opened a", "stored", "moved true true", "closed a 2", "closed a 1", "closed b 2", "shut 3 4". Both backends; run_diff.sh's checked build catches a leak or a double free.
 
 linear struct Handle {
     var name: String
     var id: Int32
+
+    // A consumer as a method: its receiver drops here.
+    sink func shut() -> Int32 {
+        return self.id
+    }
 }
 
 struct Slot {
@@ -46,5 +51,8 @@ func main() using Log, Alloc -> Int32 {
     if let h = o {
         close(h)
     }
+    let c = open("c", 3)
+    let d = open("d", 4)
+    println("shut \(c.shut()) \(relay(d).shut())")
     return 0
 }

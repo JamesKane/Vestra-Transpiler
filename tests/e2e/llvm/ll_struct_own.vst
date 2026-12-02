@@ -80,8 +80,8 @@ func main() using Log, Alloc -> Int32 {
     // Fields of a made struct, read through a temporary.
     println("\(make("tmp").name) \(make("tmp2").first_tag()) \(make("w").tag.weight)")
 
-    // read and sink parameters; a sink method takes its own copy.
-    println("\(weight(a)) \(consume(b)) \(a.into_name()) \(a.name)")
+    // read and sink parameters; a sink method takes its receiver (a copy).
+    println("\(weight(a)) \(consume(b)) \((copy a).into_name()) \(a.name)")
 
     // Reassigning a whole struct, and a struct field, drops the old value.
     a = make("gamma")

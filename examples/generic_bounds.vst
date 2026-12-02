@@ -19,7 +19,7 @@ func areEqual[T: Eq](_ a: T, _ b: T) -> Bool {
 
 // where-clause bound: T must be Comparable.
 func maxOf[T](_ a: T, _ b: T) -> T where T: Comparable {
-    return if a > b { a } else { b }
+    return if a > b { copy a } else { copy b }
 }
 
 // A user struct that derives the protocol its use requires.

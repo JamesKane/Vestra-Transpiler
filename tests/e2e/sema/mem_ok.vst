@@ -7,7 +7,7 @@ struct Outer { var inner: Inner; var tag: String }
 func takesInt32(_ a: Int32) -> Int32 { return a }
 
 func ok(_ o: Outer) -> Int32 {
-    let a: String = o.tag         // String field
+    let a: String = copy o.tag         // String field
     let b: Int32 = o.inner.n      // nested Int32 field
     let c: Int32 = takesInt32(o.inner.n)  // member as argument
     var n: Int32 = 0

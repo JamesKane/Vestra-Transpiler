@@ -1201,7 +1201,7 @@ func attachAttrs(_ d: Nd, _ attrs: Vec[Nd]) using Alloc -> Nd {
         case .staticD(let vis, let name, let ty, let v, let old): Nd.staticD(vis, name, ty, v, ndsCopy(attrs))
         case .structD(let vis, let name, let fl, let m, let dn, let isLinear, let generics, let old):
             Nd.structD(vis, name, fl, m, dn, isLinear, generics, ndsCopy(attrs))
-        default: d
+        default: copy d
     }
 }
 
@@ -1421,7 +1421,7 @@ func mergeWhere(_ gens: Vec[Nd], _ wheres: Vec[Nd]) using Alloc -> Vec[Nd] {
 func mergeOne(_ g: Nd, _ wheres: Vec[Nd]) using Alloc -> Nd {
     return match g {
         case .genType(let name, let bounds): Nd.genType(name, boundsFor(name, bounds, wheres))
-        default: g
+        default: copy g
     }
 }
 
@@ -3096,7 +3096,7 @@ func exCalleeNameBoxed(_ callee: Vec[Nd]) using Alloc -> String {
 
 func exCalleeName(_ callee: Nd) using Alloc -> String {
     return match callee {
-        case .ident(let nm): nm
+        case .ident(let nm): copy nm
         default: own("")
     }
 }
@@ -5580,7 +5580,7 @@ func dfQualify(_ env: inout TyEnv, _ n: Nd) using Alloc -> Nd {
         case .member(let base, let name, let chain): Nd.member(dfQualV(env, base), own(name), chain)
         case .vecLit(let xs): Nd.vecLit(dfQualV(env, xs))
         case .tupleLit(let xs): Nd.tupleLit(dfQualV(env, xs))
-        default: n
+        default: copy n
     }
 }
 
@@ -6074,7 +6074,7 @@ func enumMethodFunc(_ ename: Str, _ gens: Vec[Nd], _ m: Nd) using Alloc -> Nd {
     return match m {
         case .funcD(let vis, let mods, let name, let g, let params, let caps, let thr, let res, let body, let attrs):
             enumMethodFunc2(ename, gens, mods, name, params, caps, thr, res, body)
-        default: m
+        default: copy m
     }
 }
 
@@ -15341,7 +15341,7 @@ func rwDeclName(_ m: QMap, _ d: Nd) using Alloc -> Nd {
         case .constD(let vis, let name, let ty, let v): Nd.constD(vis, qmGet(m, name), ty, v)
         case .staticD(let vis, let name, let ty, let v, let at): Nd.staticD(vis, qmGet(m, name), ty, v, at)
         case .opaqueD(let vis, let name, let u): Nd.opaqueD(vis, qmGet(m, name), u)
-        default: d
+        default: copy d
     }
 }
 
@@ -15444,7 +15444,7 @@ func rwNd(_ m: QMap, _ mode: Int, _ n: Nd) using Alloc -> Nd {
         case .staticD(let vis, let name, let t, let v, let at): Nd.staticD(own(vis), own(name), rwV(m, mode, t), rwV(m, mode, v), ndsCopy(at))
         case .opaqueD(let vis, let name, let u): Nd.opaqueD(own(vis), own(name), rwV(m, mode, u))
         case .deriveD(let ps, let t): Nd.deriveD(rwV(m, mode, ps), rwV(m, mode, t))
-        default: n
+        default: copy n
     }
 }
 

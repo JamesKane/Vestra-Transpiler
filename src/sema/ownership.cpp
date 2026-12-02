@@ -563,6 +563,10 @@ void OwnershipChecker::check_call_args(const ast::CallExpr& c) {
     // params behave as `sink` (the constructed value owns its inputs).
     const auto* callee_sym = resolution_->symbol_of(c.callee.get());
     const ast::FuncDecl* fn = nullptr;
+    // §7 a method of a struct or an enum, found through its receiver's type.
+    const ast::FuncDecl* method = c.callee->kind == ast::NodeKind::MemberExpr
+                                      ? method_decl(static_cast<const ast::MemberExpr&>(*c.callee))
+                                      : nullptr;
     bool is_constructor = false;
     if (callee_sym != nullptr) {
         if (callee_sym->decl != nullptr && callee_sym->decl->kind == ast::NodeKind::Func) {
@@ -587,6 +591,8 @@ void OwnershipChecker::check_call_args(const ast::CallExpr& c) {
             mode = ast::ParamMode::Sink;
         } else if (fn != nullptr && i < fn->params.size()) {
             mode = fn->params[i].mode;
+        } else if (method != nullptr && i < method->params.size()) {
+            mode = method->params[i].mode;
         } else if (arg.is_inout) {
             // An explicit `&x` at the call site signals an inout binding for
             // an unresolved callee. Treat it like an inout param (no consume).
@@ -605,6 +611,13 @@ void OwnershipChecker::check_call_args(const ast::CallExpr& c) {
             }
         }
     }
+    // §7 a `sink` method takes its receiver: after the arguments are made,
+    // `x.m()` moves x, as passing it to a `sink` parameter would.
+    if (method != nullptr && method->recv_mode == ast::FuncDecl::RecvMode::Sink) {
+        const auto& base = *static_cast<const ast::MemberExpr&>(*c.callee).base;
+        reject_move_out(base, base.range);
+        consume_place(base, base.range);
+    }
     // Any call may write a static.
     std::erase_if(empty_places_, [](const PlaceKey& k) { return k.root_is_static; });
 }
@@ -612,6 +625,30 @@ void OwnershipChecker::check_call_args(const ast::CallExpr& c) {
 // ============================================================================
 // Place handling
 // ============================================================================
+
+const ast::FuncDecl* OwnershipChecker::method_decl(const ast::MemberExpr& m) const {
+    const auto bt = resolution_->type_of(m.base.get());
+    const auto* d = bt != nullptr && (bt->kind() == TypeKind::Struct || bt->kind() == TypeKind::Enum)
+                        ? bt->nominal_decl()
+                        : nullptr;
+    const std::vector<ast::DeclPtr>* methods = nullptr;
+    if (d != nullptr && d->kind == ast::NodeKind::Struct) {
+        methods = &static_cast<const ast::StructDecl*>(d)->methods;
+    } else if (d != nullptr && d->kind == ast::NodeKind::Enum) {
+        methods = &static_cast<const ast::EnumDecl*>(d)->methods;
+    }
+    if (methods == nullptr) {
+        return nullptr;
+    }
+    // Sema resolves a call to the first method of its name.
+    for (const auto& md : *methods) {
+        if (md->kind == ast::NodeKind::Func
+            && static_cast<const ast::FuncDecl&>(*md).name == m.member) {
+            return static_cast<const ast::FuncDecl*>(md.get());
+        }
+    }
+    return nullptr;
+}
 
 const Symbol* OwnershipChecker::place_symbol(const ast::Expr& e) const {
     // `copy x` is not a place — the consumed value is the fresh copy, not x.
@@ -631,7 +668,76 @@ const Symbol* OwnershipChecker::place_symbol(const ast::Expr& e) const {
     return sym;
 }
 
+// The value a branch body produces: a block's last expression statement,
+// through nested blocks.
+static const ast::Expr* branch_value(const ast::Expr* e) {
+    while (e != nullptr && e->kind == ast::NodeKind::BlockExpr) {
+        const auto& b = static_cast<const ast::BlockExpr&>(*e);
+        if (b.stmts.empty() || b.stmts.back()->kind != ast::NodeKind::ExprStmt) {
+            return nullptr;
+        }
+        e = static_cast<const ast::ExprStmt&>(*b.stmts.back()).expr.get();
+    }
+    return e;
+}
+
 void OwnershipChecker::consume_place(const ast::Expr& e, diag::SourceRange site) {
+    // §19.2 an `if` / `match` used as a value moves what each branch
+    // yields: a place there is moved (on every path, as the merge already
+    // treats a move on some path).
+    const ast::Expr* x = &e;
+    while (x->kind == ast::NodeKind::ParenExpr) {
+        x = static_cast<const ast::ParenExpr&>(*x).inner.get();
+    }
+    if (x->kind == ast::NodeKind::IfExpr || x->kind == ast::NodeKind::MatchExpr
+        || x->kind == ast::NodeKind::BlockExpr) {
+        std::vector<const ast::Expr*> values;
+        if (x->kind == ast::NodeKind::IfExpr) {
+            const auto& i = static_cast<const ast::IfExpr&>(*x);
+            if (i.else_branch) {
+                values = {branch_value(i.then_branch.get()), branch_value(i.else_branch.get())};
+            }
+        } else if (x->kind == ast::NodeKind::MatchExpr) {
+            for (const auto& arm : static_cast<const ast::MatchExpr&>(*x).arms) {
+                values.push_back(branch_value(arm.body.get()));
+            }
+        } else {
+            values.push_back(branch_value(x));
+        }
+        // §19.6 a linear place yielded by some branches only is left
+        // behind, unconsumed, on the others.
+        std::vector<const Symbol*> yielded;
+        std::size_t yielding = 0;
+        for (const auto* v : values) {
+            if (v != nullptr && v != x) {
+                ++yielding;
+                yielded.push_back(place_symbol(*v));
+            }
+        }
+        std::vector<const Symbol*> reported;
+        for (const auto* sym : yielded) {
+            if (sym == nullptr || !is_linear_type(sym->type)
+                || std::ranges::contains(reported, sym)) {
+                continue;
+            }
+            if (static_cast<std::size_t>(std::ranges::count(yielded, sym)) < yielding) {
+                reporter_->report(
+                    diag::Diagnostic::error(
+                        std::format("linear value '{}' is consumed on some branches but leaks on "
+                                    "the path(s) that do not consume it",
+                                    sym->name))
+                        .at(site));
+                reported.push_back(sym);
+            }
+        }
+        for (const auto* v : values) {
+            if (v != nullptr && v != x) {
+                reject_move_out(*v, v->range);
+                consume_place(*v, v->range);
+            }
+        }
+        return;
+    }
     note_change(e);
     if (consume_field(e, site)) {
         return;
