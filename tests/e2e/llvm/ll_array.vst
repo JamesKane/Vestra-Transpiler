@@ -1,0 +1,66 @@
+// §4, §18.3 `[N]T` vectors hold N elements in place: a literal, a folded `const` (`.zero` in comptime code), a bounds-checked `a[i]` read and written, passed and copied by value, nested; and an `[N]T` passes where a Span or MutSpan is wanted, viewing the array where it lies. Prints "6 0 10", "60 100 4", "10 3", "10050 604" (a split and chunks of arrays as Spans), then panics "index out of range". Both backends.
+
+comptime func mkArr() -> [4]Int32 {
+    var t: [4]Int32 = .zero
+    for i in 0 ..< 4 {
+        t[i] = Int32(i) + 1
+    }
+    return t
+}
+
+const Four: [4]Int32 = comptime { mkArr() }
+
+func sum(_ s: Span[Int32]) -> Int32 {
+    var total: Int32 = 0
+    var i: Int = 0
+    while i < s.count {
+        total = total + s[i]
+        i = i + 1
+    }
+    return total
+}
+
+func scale(_ s: MutSpan[Int32], _ k: Int32) {
+    var i: Int = 0
+    while i < s.count {
+        s[i] = s[i] * k
+        i = i + 1
+    }
+}
+
+func halves(_ s: Span[Int32]) -> Int32 {
+    let (lo, hi) = s.split(at: 1)
+    return sum(lo) * 1000 + sum(hi)
+}
+
+func chunked(_ s: Span[Int32]) -> Int32 {
+    var total: Int32 = 0
+    for c in s.chunks(of: 3) {
+        total = total * 100 + sum(c)
+    }
+    return total
+}
+
+func first(_ a: [3]Int32) -> Int32 {
+    return a[0]
+}
+
+func pick(_ a: [3]Int32, _ i: Int) -> Int32 {
+    return a[i]
+}
+
+func main() using Log, Alloc -> Int32 {
+    var a: [3]Int32 = [1, 2, 3]
+    let z: [3]Int32 = [0, 0, 0]
+    println("\(sum(a)) \(sum(z)) \(sum(Four))")
+    scale(a, 10)
+    let b = copy a
+    a[0] = 0
+    println("\(sum(b)) \(first(b) * 10 + a[0] * 5) \(Four[3])")
+    var grid: [2][2]Int32 = [[0, 0], [0, 0]]
+    grid[1][0] = 3
+    grid[0][1] = 7
+    println("\(grid[0][1] + grid[1][0]) \(grid[1][0])")
+    println("\(halves(b)) \(chunked(Four))")
+    return pick(b, 3)
+}

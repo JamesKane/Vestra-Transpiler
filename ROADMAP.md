@@ -134,13 +134,16 @@ sema doesn't count as a move is reported (SPEC_GAPS §19.2). `Span[T]` and
 sema checks the writes): `Span.raw(at:count:)` / `MutSpan.raw`, `count`,
 `isEmpty`, a bounds-checked `s[i]` read and written in place,
 `let (lo, hi) = s.split(at: k)` (k clamped to the count), and
-`s.chunks(of: n)` (a `for` over it, its `count`, chunk `i`). 3.3 is done.
+`s.chunks(of: n)` (a `for` over it, its `count`, chunk `i`); an `[N]T`
+passes where one is wanted, viewing the array where it lies. 3.3 is done.
+`[N]T` vectors of elements that own nothing are an LLVM `[N x T]` in
+place: literals, `.zero`, a folded `const`, nesting, and a
+bounds-checked `a[i]` read and written.
 Anything else, and any build with imports or `--no-libc`, is reported as
 not lowered yet. 3.2 is done; a struct across the C ABI and `@repr` (3.1)
 and `derive` are reported. Next in 3.1:
-a struct across the C ABI and `@repr(C)`, a Vec of Vecs, `[N]T` vectors
-(and one passed where a Span is wanted), tuples, `Char`, `for` over an
-iterator, a float splice (printf can't match std::format's
+a struct across the C ABI and `@repr(C)`, a Vec of Vecs, an `[N]T` of
+owned elements, tuples, `Char`, `for` over an iterator, a float splice (printf can't match std::format's
 shortest form), 128-bit constants past the Int64 range, and
 `@panic_handler`.
 `print` goes through `printf("%.*s")`, so a NUL inside a string ends its

@@ -5865,6 +5865,8 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
             "ll_box|debug|9 whole"
             "ll_box|release|9 whole"
             "ll_linear|debug|shut 3 4"
+            "ll_array|debug|vestra panic: index out of range"
+            "ll_array|release|vestra panic: index out of range"
             "ll_linear|release|shut 3 4"
             "ll_enum_or|debug|got ed"
             "ll_enum_or|release|got ed"
@@ -5949,7 +5951,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     # bounds check's panic (an abort), under ASan.
     add_test(
         NAME    e2e_llvm_ll_span_only
-        COMMAND sh -c "rm -rf ${e2e_llvm_dir}/span_only && $<TARGET_FILE:vestra> build --backend=llvm --llvm-checks ${e2e_llvm_src}/ll_span_only.vst -o ${e2e_llvm_dir}/span_only >/dev/null && ${CMAKE_CXX_COMPILER} -Wno-override-module -fsanitize=address -x ir ${e2e_llvm_dir}/span_only/ll_span_only.ll -o ${e2e_llvm_dir}/span_only/app && { ASAN_OPTIONS=detect_leaks=0 ${e2e_llvm_dir}/span_only/app >${e2e_llvm_dir}/span_only/out 2>${e2e_llvm_dir}/span_only/err; test $? -eq 134; } && grep -qx -- '-1 -2 -3 -4' ${e2e_llvm_dir}/span_only/out && grep -qx -- '-10' ${e2e_llvm_dir}/span_only/out && grep -qx -- '100 193 4 0 0 4' ${e2e_llvm_dir}/span_only/out && grep -qx -- '293 2 2 1 -4 0' ${e2e_llvm_dir}/span_only/out && grep -qx 'vestra panic: index out of range' ${e2e_llvm_dir}/span_only/err")
+        COMMAND sh -c "rm -rf ${e2e_llvm_dir}/span_only && $<TARGET_FILE:vestra> build --backend=llvm --llvm-checks ${e2e_llvm_src}/ll_span_only.vst -o ${e2e_llvm_dir}/span_only >/dev/null && ${CMAKE_CXX_COMPILER} -Wno-override-module -fsanitize=address -x ir ${e2e_llvm_dir}/span_only/ll_span_only.ll -o ${e2e_llvm_dir}/span_only/app && { ASAN_OPTIONS=detect_leaks=0 ${e2e_llvm_dir}/span_only/app >${e2e_llvm_dir}/span_only/out 2>${e2e_llvm_dir}/span_only/err; test $? -eq 134; } && grep -qx -- '-1 -2 -3 -4' ${e2e_llvm_dir}/span_only/out && grep -qx -- '-10' ${e2e_llvm_dir}/span_only/out && grep -qx -- '100 193 4 0 0 4' ${e2e_llvm_dir}/span_only/out && grep -qx -- '293 2 2 1 -4 0' ${e2e_llvm_dir}/span_only/out && grep -qx 'zero 0' ${e2e_llvm_dir}/span_only/out && grep -qx 'vestra panic: index out of range' ${e2e_llvm_dir}/span_only/err")
     add_test(
         NAME    e2e_llvm_ll_ptr_only
         COMMAND sh -c "rm -rf ${e2e_llvm_dir}/ptr_only && $<TARGET_FILE:vestra> build --backend=llvm ${e2e_llvm_src}/ll_ptr_only.vst -o ${e2e_llvm_dir}/ptr_only >/dev/null && ${CMAKE_CXX_COMPILER} -Wno-override-module -x ir ${e2e_llvm_dir}/ptr_only/ll_ptr_only.ll -o ${e2e_llvm_dir}/ptr_only/app && ${e2e_llvm_dir}/ptr_only/app | grep -qx '16909060 false'")
@@ -5988,7 +5990,7 @@ endif()
 # A construct outside the backend's subset is an error, not an approximation:
 # each program must fail the build with its message.
 foreach(spec
-        "ll_unsupported|a binding of type .3.Int32"
+        "ll_unsupported|a binding of type .Int, Int."
         "ll_mixed_width|a value of type Int32 where Int64 is expected"
         "ll_attribute|the attribute @section"
         "ll_vec_iter|changing a Vec while a .for. iterates it"

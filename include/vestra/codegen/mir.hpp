@@ -35,7 +35,8 @@ struct Ty {
     // a borrowed view `{ data, count }` of Module::types[elem] elements
     // (`Span[T]` and `MutSpan[T]` alike: sema checks the writes). Chunks:
     // §18.4 `s.chunks(of: n)`, a view and its chunk size `{ data, count,
-    // n }`, of Module::types[elem] elements.
+    // n }`, of Module::types[elem] elements. Array: §4 `[N]T`, `count`
+    // Module::types[elem] elements in place (none owning memory).
     enum class Kind : std::uint8_t {
         Void,
         Bool,
@@ -49,7 +50,8 @@ struct Ty {
         Enum,
         Box,
         Span,
-        Chunks
+        Chunks,
+        Array
     };
     Kind kind = Kind::Void;
     std::uint8_t bits = 0;
@@ -61,6 +63,7 @@ struct Ty {
     // A Ptr that may be null: §9 `Ptr[T]?`, whose `.none` is the null
     // pointer (the niche), one word like a C `T*`.
     bool niche = false;
+    std::uint64_t count = 0;  // an Array's length
 
     static Ty void_() { return {}; }
     static Ty boolean() { return {Kind::Bool, 1, false}; }
@@ -73,6 +76,9 @@ struct Ty {
     static Ty box(std::uint32_t elem) { return {Kind::Box, 0, false, elem}; }
     static Ty span(std::uint32_t elem) { return {Kind::Span, 0, false, elem}; }
     static Ty chunks(std::uint32_t elem) { return {Kind::Chunks, 0, false, elem}; }
+    static Ty array(std::uint32_t elem, std::uint64_t n) {
+        return {Kind::Array, 0, false, elem, false, false, n};
+    }
     static Ty structure(std::uint32_t index, bool owns) {
         return {Kind::Struct, 0, false, index, owns};
     }
@@ -244,6 +250,14 @@ struct PayloadAddr {
 };
 // The size in bytes (an i64) of a value of type `ty` as LLVM lays it out,
 // padding included: the stride between Vec elements.
+// The address of element `index` (an i64, already bounds-checked) of the
+// Array value of type `array` that `base` points at.
+struct ArrayElemAddr {
+    Temp dst = 0;
+    Operand base;
+    Operand index;
+    Ty array;
+};
 struct SizeOf {
     Temp dst = 0;
     Ty ty;
@@ -258,8 +272,8 @@ struct StorePtr {
     Operand value;
 };
 using Inst = std::variant<Load, Store, Bin, Overflow, Cmp, Call, Cast, FNeg, Print, PrintInt, StrEq,
-                          RtCall, ElemAddr, FieldAddr, TagAddr, PayloadAddr, SizeOf, LoadPtr,
-                          StorePtr>;
+                          RtCall, ElemAddr, ArrayElemAddr, FieldAddr, TagAddr, PayloadAddr, SizeOf,
+                          LoadPtr, StorePtr>;
 
 struct Br {
     BlockId target = 0;

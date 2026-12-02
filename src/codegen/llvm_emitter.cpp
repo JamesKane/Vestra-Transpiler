@@ -28,8 +28,13 @@ namespace {
 using mir::Operand;
 using mir::Ty;
 
+// The module being printed: an Array's element type is in its type table.
+thread_local const mir::Module* g_module = nullptr;
+
 std::string ty_name(Ty t) {
     switch (t.kind) {
+    case Ty::Kind::Array:
+        return std::format("[{} x {}]", t.count, ty_name(g_module->types[t.elem]));
     case Ty::Kind::Void:
         return "void";
     case Ty::Kind::Bool:
@@ -102,7 +107,9 @@ std::string operand(const Operand& o) {
     if (o.ty.kind == Ty::Kind::Ptr) {
         return "null";  // the only pointer immediate (`nil` of a `Ptr[T]?`)
     }
-    if (o.ty.is_owned() || o.ty.kind == Ty::Kind::Struct || o.ty.kind == Ty::Kind::Enum) {
+    if (o.ty.is_owned() || o.ty.kind == Ty::Kind::Struct || o.ty.kind == Ty::Kind::Enum
+        || o.ty.kind == Ty::Kind::Array || o.ty.kind == Ty::Kind::Span
+        || o.ty.kind == Ty::Kind::Chunks) {
         return "zeroinitializer";  // an aggregate immediate: all zero (an empty value)
     }
     if (o.ty.kind == Ty::Kind::Str) {
@@ -796,6 +803,10 @@ private:
         case Ty::Kind::Ptr:
         case Ty::Kind::Box:
             return {8, 8};
+        case Ty::Kind::Array: {
+            const auto [size, align] = layout(m_.types[t.elem]);
+            return {size * static_cast<std::int64_t>(t.count), align};
+        }
         case Ty::Kind::Struct: {
             const auto& fields = m_.structs[t.elem].fields;
             if (fields.empty()) {
@@ -1209,6 +1220,10 @@ private:
         os_ << std::format("  %t{} = getelementptr {}, ptr %t{}.d, {}\n", i.dst, ty_name(i.elem),
                            i.dst, typed(i.index));
     }
+    void print(const mir::Function&, const mir::ArrayElemAddr& i) {
+        os_ << std::format("  %t{} = getelementptr inbounds {}, {}, i64 0, {}\n", i.dst,
+                           ty_name(i.array), typed(i.base), typed(i.index));
+    }
     void print(const mir::Function&, const mir::FieldAddr& i) {
         os_ << std::format("  %t{} = getelementptr inbounds %vstr.s{}, {}, i32 0, i32 {}\n",
                            i.dst, i.structure, typed(i.base), i.field);
@@ -1308,7 +1323,10 @@ private:
 }  // namespace
 
 std::string print_llvm(const mir::Module& module) {
-    return Printer(module).run();
+    g_module = &module;
+    auto out = Printer(module).run();
+    g_module = nullptr;
+    return out;
 }
 
 }  // namespace vestra::codegen

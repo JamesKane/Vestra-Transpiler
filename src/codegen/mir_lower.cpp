@@ -148,6 +148,8 @@ std::string ty_spelling(Ty t) {
         return "Span";
     case Ty::Kind::Chunks:
         return "chunks";
+    case Ty::Kind::Array:
+        return "an array";
     case Ty::Kind::Struct:
         return "a struct";
     case Ty::Kind::Enum:
@@ -1281,7 +1283,7 @@ private:
 
     // A Vec element's size: a struct's or enum's as LLVM lays it out.
     Operand elem_size(Ty e) {
-        if (e.kind == Ty::Kind::Struct || e.kind == Ty::Kind::Enum) {
+        if (e.kind == Ty::Kind::Struct || e.kind == Ty::Kind::Enum || e.kind == Ty::Kind::Array) {
             const Temp t = temp();
             emit(mir::SizeOf{t, e});
             return Operand::of(t, Ty::integer(64, true));
@@ -1363,6 +1365,15 @@ private:
             const auto e = ty_of_type(t->inner());
             return e ? span_of(*e) : std::nullopt;
         }
+        // §4 `[N]T` of elements that own nothing.
+        if (t->kind() == sema::TypeKind::Vector) {
+            const auto e = ty_of_type(t->inner());
+            if (!e || e->is_void() || e->is_owned() || t->vector_length() < 0
+                || !t->vector_length_name().empty()) {
+                return std::nullopt;
+            }
+            return Ty::array(intern(*e), static_cast<std::uint64_t>(t->vector_length()));
+        }
         // §18.4 the chunks of a view; inner() is the chunk's view type.
         if (t->kind() == sema::TypeKind::ChunkIter && t->inner() != nullptr) {
             const auto e = ty_of_type(t->inner()->inner());
@@ -1400,6 +1411,14 @@ private:
 
     // A signature's written type, with `Vec[T]`.
     std::optional<Ty> ty_of_sig(const ast::Type* t) {
+        if (t != nullptr && t->kind == ast::NodeKind::VectorType) {
+            const auto& v = static_cast<const ast::VectorType&>(*t);
+            const auto e = ty_of_sig(v.element.get());
+            if (!e || e->is_void() || e->is_owned() || !v.length_ident.empty() || v.length < 0) {
+                return std::nullopt;
+            }
+            return Ty::array(intern(*e), static_cast<std::uint64_t>(v.length));
+        }
         if (t != nullptr && t->kind == ast::NodeKind::OptionalType) {
             const auto e = ty_of_sig(static_cast<const ast::OptionalType&>(*t).inner.get());
             return e ? optional_of(*e) : std::nullopt;
@@ -1486,7 +1505,9 @@ private:
         if (x.kind == ast::NodeKind::IndexExpr) {
             const auto& ix = static_cast<const ast::IndexExpr&>(x);
             const auto bt = sema_ty(*ix.base);
-            return bt && (bt->kind == Ty::Kind::Vec || bt->kind == Ty::Kind::Span);
+            return bt
+                   && (bt->kind == Ty::Kind::Vec || bt->kind == Ty::Kind::Span
+                       || bt->kind == Ty::Kind::Array);
         }
         if (x.kind != ast::NodeKind::IdentExpr) {
             return false;
@@ -1602,6 +1623,10 @@ private:
             // §18 an element of a Vec that is itself a place (bounds-checked).
             const auto& ix = static_cast<const ast::IndexExpr&>(x);
             const auto vt = sema_ty(*ix.base);
+            if (vt && vt->kind == Ty::Kind::Array && ix.indices.size() == 1) {
+                const auto base = place_addr(*ix.base);
+                return base ? array_elem(*base, *vt, *ix.indices[0]) : std::nullopt;
+            }
             if (!vt || (vt->kind != Ty::Kind::Vec && vt->kind != Ty::Kind::Span)
                 || ix.indices.size() != 1) {
                 return std::nullopt;
@@ -1713,6 +1738,9 @@ private:
         if (x.kind == ast::NodeKind::IndexExpr) {
             const auto& ix = static_cast<const ast::IndexExpr&>(x);
             const auto vt = sema_ty(*ix.base);
+            if (vt && vt->kind == Ty::Kind::Array && ix.indices.size() == 1) {
+                return array_elem(addr_of_value(*ix.base, *vt), *vt, *ix.indices[0]);
+            }
             if (!vt || (vt->kind != Ty::Kind::Vec && vt->kind != Ty::Kind::Span)
                 || ix.indices.size() != 1) {
                 return std::nullopt;
@@ -1774,6 +1802,19 @@ private:
         }
         const Temp a = temp();
         emit(mir::ElemAddr{a, vec, *iu, mod_.types[vec.ty.elem]});
+        return Operand::of(a, Ty::ptr());
+    }
+
+    // §4 where element `index` of the array of type `at` at `base` lies,
+    // the index checked against its length.
+    std::optional<Operand> array_elem(Operand base, Ty at, const ast::Expr& index) {
+        const auto iu = checked_index(index, Operand::imm_of(static_cast<std::int64_t>(at.count),
+                                                             Ty::integer(64, false)));
+        if (!iu) {
+            return std::nullopt;
+        }
+        const Temp a = temp();
+        emit(mir::ArrayElemAddr{a, base, *iu, at});
         return Operand::of(a, Ty::ptr());
     }
 
@@ -2013,6 +2054,17 @@ private:
             const auto& ix = static_cast<const ast::IndexExpr&>(target);
             const auto vt = sema_ty(*ix.base);
             const auto& base = strip_parens(*ix.base);
+            if (vt && vt->kind == Ty::Kind::Array && ix.indices.size() == 1
+                && a.op == ast::AssignOp::Assign) {
+                const Operand v = lower_as(*a.value, mod_.types[vt->elem]);
+                const auto at = place_addr(target);
+                if (!at) {
+                    unsupported(a.target->range, "an assignment to this place");
+                    return;
+                }
+                emit(mir::StorePtr{*at, v});
+                return;
+            }
             if (!vt || (vt->kind != Ty::Kind::Vec && vt->kind != Ty::Kind::Span)
                 || ix.indices.size() != 1 || a.op != ast::AssignOp::Assign
                 || (base.kind != ast::NodeKind::IdentExpr && base.kind != ast::NodeKind::MemberExpr)
@@ -2377,6 +2429,36 @@ private:
     std::optional<Operand> folded(const ast::Expr& e, std::optional<Ty> hint) {
         const auto* fv = res_.folded_value(&e);
         using CK = sema::ComptimeValue::Kind;
+        // §12.1 a folded `[N]T`: its elements stored in place.
+        if (fv != nullptr && fv->kind == CK::Vector) {
+            const auto t = hint && hint->kind == Ty::Kind::Array ? hint : sema_ty(e);
+            if (!t || t->kind != Ty::Kind::Array || fv->elements.size() != t->count) {
+                return std::nullopt;
+            }
+            const Slot s = new_slot(*t);
+            const Ty et = mod_.types[t->elem];
+            for (std::size_t i = 0; i < fv->elements.size(); ++i) {
+                const auto& x = fv->elements[i];
+                Operand v;
+                if (x.kind == CK::Int || x.kind == CK::UInt || x.kind == CK::Bool) {
+                    v = Operand::imm_of(x.kind == CK::Int    ? x.i
+                                        : x.kind == CK::UInt ? static_cast<std::int64_t>(x.u)
+                                                             : (x.b ? 1 : 0),
+                                        et);
+                } else if (x.kind == CK::Float && et.is_float()) {
+                    v = Operand::fimm_of(x.f, et);
+                } else {
+                    return std::nullopt;
+                }
+                const Temp a = temp();
+                emit(mir::ArrayElemAddr{a, Operand::addr_of(s),
+                                        Operand::imm_of(static_cast<std::int64_t>(i),
+                                                        Ty::integer(64, false)),
+                                        *t});
+                emit(mir::StorePtr{Operand::of(a, Ty::ptr()), v});
+            }
+            return load(s);
+        }
         if (fv == nullptr
             || (fv->kind != CK::Int && fv->kind != CK::UInt && fv->kind != CK::Bool
                 && fv->kind != CK::Float && fv->kind != CK::String)) {
@@ -2461,6 +2543,19 @@ private:
                 return copy_of(lower_borrow(e));
             }
         }
+        // §4, §18.3 an `[N]T` where a Span (or MutSpan) is wanted: a view
+        // of the array where it lies.
+        if (want.kind == Ty::Kind::Span) {
+            if (const auto at = sema_ty(e); at && at->kind == Ty::Kind::Array) {
+                if (at->elem != want.elem) {
+                    return unsupported(e.range, "this array as a Span");
+                }
+                const Operand p = addr_of_value(e, *at);
+                return rt("__vstr_view_of", want,
+                          {p, Operand::imm_of(static_cast<std::int64_t>(at->count),
+                                              Ty::integer(64, true))});
+            }
+        }
         if (want.kind == Ty::Kind::Str) {
             if (const auto t = sema_ty(e); t && t->kind == Ty::Kind::String) {
                 return rt("__vstr_string_view", Ty::str(), {lower_borrow(e)});
@@ -2486,7 +2581,10 @@ private:
         if (sym != nullptr && sym->kind == sema::SymbolKind::Const && sym->decl != nullptr
             && sym->decl->kind == ast::NodeKind::Const) {
             const auto& cd = static_cast<const ast::ConstDecl&>(*sym->decl);
-            const auto ct = sym->type != nullptr ? ty_of_kind(sym->type->kind()) : std::nullopt;
+            auto ct = sym->type != nullptr ? ty_of_kind(sym->type->kind()) : std::nullopt;
+            if (!ct && sym->type != nullptr && sym->type->kind() == sema::TypeKind::Vector) {
+                ct = ty_of_type(sym->type);  // §12.1 a folded `[N]T`
+            }
             if (cd.value != nullptr && ct && !ct->is_void()) {
                 if (auto v = folded(*cd.value, *ct)) {
                     return *v;
@@ -2522,6 +2620,14 @@ private:
         case ast::NodeKind::IndexExpr: {
             const auto& ix = static_cast<const ast::IndexExpr&>(e);
             const auto vt = sema_ty(*ix.base);
+            // §4 element i of an array, read where the array lies.
+            if (vt && vt->kind == Ty::Kind::Array && ix.indices.size() == 1) {
+                const auto at = array_elem(addr_of_value(*ix.base, *vt), *vt, *ix.indices[0]);
+                if (!at) {
+                    return Operand::imm_of(0, Ty::void_());
+                }
+                return load_ptr(*at, mod_.types[vt->elem]);
+            }
             // §18.4 chunk i of a chunks value: checked against the count.
             if (vt && vt->kind == Ty::Kind::Chunks && ix.indices.size() == 1) {
                 const Operand cs = lower_as(*ix.base, *vt);
@@ -2575,8 +2681,33 @@ private:
             }
             return Operand::imm_of(0, *t);
         }
+        case ast::NodeKind::VectorLitExpr: {
+            // §4 `[a, b, c]`: each element made in order, in place.
+            const auto t = sema_ty(e);
+            const auto& v = static_cast<const ast::VectorLitExpr&>(e);
+            if (!t || t->kind != Ty::Kind::Array || v.elements.size() != t->count) {
+                return unsupported(e.range, "this vector literal");
+            }
+            const Slot s = new_slot(*t);
+            const Ty et = mod_.types[t->elem];
+            for (std::size_t i = 0; i < v.elements.size(); ++i) {
+                const Operand x = lower_as(*v.elements[i], et);
+                const Temp a = temp();
+                emit(mir::ArrayElemAddr{a, Operand::addr_of(s),
+                                        Operand::imm_of(static_cast<std::int64_t>(i),
+                                                        Ty::integer(64, false)),
+                                        *t});
+                emit(mir::StorePtr{Operand::of(a, Ty::ptr()), x});
+            }
+            return load(s);
+        }
         case ast::NodeKind::LeadingDotExpr: {
             const auto t = sema_ty(e);
+            // §4 `.zero` for an array: every element zero.
+            if (t && t->kind == Ty::Kind::Array
+                && static_cast<const ast::LeadingDotExpr&>(e).name == "zero") {
+                return Operand::imm_of(0, *t);
+            }
             if (!t || (t->kind != Ty::Kind::Enum && !t->niche)) {
                 return unsupported(e.range, "this expression");
             }

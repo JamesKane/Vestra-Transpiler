@@ -1,4 +1,4 @@
-// §18.3, §A3 `Span[T]` / `MutSpan[T]` are borrowed views `(ptr, count)`: made by `Span.raw(at:count:)` / `MutSpan.raw(...)` over memory the program vouches for, passed by value, read and (a MutSpan) written by a bounds-checked `s[i]`, with `count` and `isEmpty`; a MutSpan passes where a Span is wanted. `split(at:)` clamps and gives disjoint halves; `chunks(of:)` is iterated, counted and indexed. Prints "4 false true", "10", "-1 -2 -3 -4", "-10", "100 193 4 0 0 4", "293 2 2 1 -4 0", then panics "index out of range". LLVM build only: the C++ backend declares `malloc` with its own type, which its header's clashes with.
+// §18.3, §A3 `Span[T]` / `MutSpan[T]` are borrowed views `(ptr, count)`: made by `Span.raw(at:count:)` / `MutSpan.raw(...)` over memory the program vouches for, passed by value, read and (a MutSpan) written by a bounds-checked `s[i]`, with `count` and `isEmpty`; a MutSpan passes where a Span is wanted. `split(at:)` clamps and gives disjoint halves; `chunks(of:)` is iterated, counted and indexed. Prints "4 false true", "10", "-1 -2 -3 -4", "-10", "100 193 4 0 0 4", "293 2 2 1 -4 0", "zero 0", then panics "index out of range". LLVM build only: the C++ backend declares `malloc` with its own type, which its header's clashes with.
 
 @extern("C")
 func malloc(_ n: UInt64) -> MutPtr[Int32]
@@ -67,6 +67,9 @@ func main() using Log, Alloc -> Int32 {
         let cs = m.chunks(of: 3)
         let zero = m.chunks(of: 0)
         println("\(sums) \(pieces) \(cs.count) \(cs[1].count) \(cs[1][0]) \(zero.count)")
+        // §4 `.zero` at run time (the C++ backend folds it only in comptime).
+        let zs: [2]Int32 = .zero
+        println("zero \(sum(zs))")
         let bad = m[4]
         free(p)
     }
