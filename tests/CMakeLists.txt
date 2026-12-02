@@ -5869,6 +5869,8 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
             "ll_array_own|debug|21 scope"
             "ll_vec_vec|debug|ab c"
             "ll_atomic|debug|handled"
+            "ll_machine|debug|filled 7 7 2 3"
+            "ll_machine|release|filled 7 7 2 3"
             "ll_atomic|release|handled"
             "ll_vec_vec|release|ab c"
             "ll_array_own|release|21 scope"
@@ -5994,7 +5996,8 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
                    "tests/e2e/freestanding/fs_wrap" "tests/e2e/freestanding/fs_div"
                    "tests/e2e/freestanding/fs_index" "tests/e2e/freestanding/fs_coalesce"
                    "tests/e2e/freestanding/fs_enumfrom" "examples/panic_handler"
-                   "examples/addr_of" "tests/e2e/llvm/fs_atomic")
+                   "examples/addr_of" "tests/e2e/llvm/fs_atomic" "examples/sync_intrinsics"
+                   "examples/cache_tlb" "examples/mem_intrinsics" "tests/e2e/llvm/fs_events")
         get_filename_component(fsstem ${fsprog} NAME)
         add_test(
             NAME    e2e_llvm_fs_${fsstem}
@@ -6007,6 +6010,26 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     add_test(
         NAME    e2e_llvm_atomic_orders
         COMMAND sh -c "f=${e2e_llvm_dir}/atomic_orders.ll && $<TARGET_FILE:vestra> build --backend=llvm --no-libc --emit-only ${e2e_llvm_src}/fs_atomic.vst > $f && grep -q 'atomicrmw add ptr @.vestra.counter., i32 2 acq_rel' $f && grep -q 'atomicrmw sub ptr @.vestra.counter., i32 1 release' $f && grep -q 'atomicrmw and ptr @.vestra.counter., i32 255 monotonic' $f && grep -q 'atomicrmw or ptr @.vestra.counter., i32 1 acquire' $f && grep -q 'atomicrmw xor ptr @.vestra.counter., i32 2 seq_cst' $f && grep -q 'atomicrmw xchg ptr @.vestra.flag., i8 .* seq_cst' $f && grep -q 'cmpxchg weak ptr @.vestra.counter.' $f && grep -q 'i32 11 acq_rel acquire' $f && grep -q 'store atomic i128 1, ptr @.vestra.wide. release' $f && grep -q 'atomicrmw add ptr @.vestra.wide., i128 .* acq_rel' $f && grep -q 'store atomic i32 5, ptr @.vestra.counter. seq_cst' $f && grep -q 'an atomic store can.t carry the ordering' $f")
+
+    # §A5 the machine intrinsics for each architecture, with the extensions
+    # the C++ loop's probes enable (and its syntax-only fallback where this
+    # compiler has no backend for the triple).
+    foreach(fsarch "aarch64|aarch64-none-elf|" "x86_64|x86_64-none-elf|-minvpcid"
+                   "riscv64|riscv64-none-elf|-march=rv64gc_zicbom_zicboz")
+        string(REPLACE "|" ";" fsparts "${fsarch}")
+        list(GET fsparts 0 fsa)
+        list(GET fsparts 1 fstriple)
+        list(LENGTH fsparts fsn)
+        set(fsextra "")
+        if(fsn GREATER 2)
+            list(GET fsparts 2 fsextra)
+        endif()
+        add_test(
+            NAME    e2e_llvm_fs_machine_${fsa}
+            COMMAND sh ${e2e_llvm_src}/fs_build.sh $<TARGET_FILE:vestra> ${CMAKE_CXX_COMPILER}
+                    ${e2e_llvm_src}/fs_machine.vst ${e2e_llvm_dir}/fs_machine_${fsa}
+                    ${fstriple} ${fs_mode_${fstriple}} "${fsextra}" --target=${fsa})
+    endforeach()
 
     # --llvm-checks (ASan, the leak count) needs libc.
     add_test(

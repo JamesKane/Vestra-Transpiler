@@ -1,0 +1,53 @@
+// §A5 (§14.10), §15.4 the machine intrinsics in a hosted build, where they are portable: the barriers are fences, the hints and the cache and TLB maintenance do nothing, except that zeroData zeroes its range, and the memory intrinsics copy, move and fill. Prints "zeroed 0 0 0", "copied 1 2 3 4", "moved 1 1 2 3", "filled 7 7 2 3". Both backends.
+
+static src: [4]UInt8 = [1, 2, 3, 4]
+static dst: [4]UInt8 = [0, 0, 0, 0]
+
+func zero(_ z: MutSpan[UInt8]) using Asm, RawMemory {
+    zeroData(z)
+}
+
+func touch(_ s: Span[UInt8]) using Asm, RawMemory {
+    cleanData(s)
+    invalidateData(s)
+    cleanInvalidateData(s)
+    publishInstructions(s)
+    invalidateAllInstructions()
+}
+
+func fence(_ o: MemoryOrder) using Asm {
+    memoryBarrier(.full, .loadLoad)
+    memoryBarrier(.inner, .storeStore)
+    memoryBarrier(.outer, .loadStore)
+    memoryBarrier(.nonShareable, .full)
+    syncBarrier(.inner)
+    instructionBarrier()
+    compilerFence(o)
+    waitForInterrupt()
+    waitForEvent()
+    signalEvent()
+    relax()
+    nop()
+    tlbInvalidateAll(.currentEL)
+    tlbInvalidatePage(0x1000, false, .innerShareable)
+    tlbInvalidateAsid(3, .currentEL)
+}
+
+func main() using Log, Alloc, Asm, RawMemory -> Int32 {
+    fence(.seqCst)
+    var a: [3]UInt8 = [5, 6, 9]
+    zero(a)
+    touch(src)
+    println("zeroed \(a[0]) \(a[1]) \(a[2])")
+    let d: MutPtr[UInt8] = MutPtr.unchecked(fromAddress: (&dst).address)
+    let s: Ptr[UInt8] = Ptr.unchecked(fromAddress: (&src).address)
+    memcpy(d, s, 4)
+    println("copied \(dst[0]) \(dst[1]) \(dst[2]) \(dst[3])")
+    let d1: MutPtr[UInt8] = MutPtr.unchecked(fromAddress: (&dst).address + 1)
+    let s0: Ptr[UInt8] = Ptr.unchecked(fromAddress: (&dst).address)
+    memmove(d1, s0, 3)
+    println("moved \(dst[0]) \(dst[1]) \(dst[2]) \(dst[3])")
+    memset(d, 7, 2)
+    println("filled \(dst[0]) \(dst[1]) \(dst[2]) \(dst[3])")
+    return 0
+}

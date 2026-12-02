@@ -176,7 +176,16 @@ atomic load, store, atomicrmw and cmpxchg (weak too); `CASResult` is a
 written; one held in a variable gets the C++ backend's run-time checks
 (the same panics) and then runs `seq_cst`, which is never weaker. The
 builtin payload-less enums (`MemoryOrder`, `TlbScope`, ...) are tag
-enums.
+enums. The barriers, pipeline hints, cache and TLB maintenance and memory
+intrinsics are module functions with the C++ prelude's bodies: hosted,
+fences and no-ops (`zeroData` zeroes); freestanding, the target's
+instructions for aarch64, x86_64 and riscv64 (the same alignment checks
+and panics; what an extension gates, INVPCID or Zicbom / Zicboz, is
+decided where the IR is assembled). `fs_build.sh` also compares the
+system instructions in the two backends' objects (registers normalized),
+so their lowerings can't drift; where this compiler has no RISC-V backend
+the riscv64 IR is verified but its asm isn't assembled, as for the C++
+build.
 Anything else, and any build with imports, is reported as not lowered
 yet. 3.2 is done; a struct across the C ABI and `@repr` (3.1)
 and `derive` are reported. Next in 3.1:

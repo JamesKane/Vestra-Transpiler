@@ -418,6 +418,26 @@ const std::vector<RuntimeFn>& runtime_fns() {
          "  store i64 %len1, ptr %lenp\n"
          "  ret ptr %p\n"
          "}\n"},
+        // §15.4 the memory intrinsics, as LLVM's (a libc call or inline
+        // code, as the C++ backend's __builtin_mem*).
+        {"__vstr_memcpy", {"llvm.memcpy"},
+         "define internal void @__vstr_memcpy(ptr %d, ptr %s, i64 %n) {\n"
+         "entry:\n"
+         "  call void @llvm.memcpy.p0.p0.i64(ptr %d, ptr %s, i64 %n, i1 false)\n"
+         "  ret void\n"
+         "}\n"},
+        {"__vstr_memset", {"llvm.memset"},
+         "define internal void @__vstr_memset(ptr %d, i8 %v, i64 %n) {\n"
+         "entry:\n"
+         "  call void @llvm.memset.p0.i64(ptr %d, i8 %v, i64 %n, i1 false)\n"
+         "  ret void\n"
+         "}\n"},
+        {"__vstr_memmove", {"llvm.memmove"},
+         "define internal void @__vstr_memmove(ptr %d, ptr %s, i64 %n) {\n"
+         "entry:\n"
+         "  call void @llvm.memmove.p0.p0.i64(ptr %d, ptr %s, i64 %n, i1 false)\n"
+         "  ret void\n"
+         "}\n"},
         {"__vstr_view_of", {},
          "define internal { ptr, i64 } @__vstr_view_of(ptr %p, i64 %n) {\n"
          "entry:\n"
@@ -635,6 +655,12 @@ std::string_view runtime_decl(std::string_view name) {
     if (name == "abort") { return "declare void @abort() noreturn"; }
     if (name == "snprintf") { return "declare i32 @snprintf(ptr, i64, ptr, ...)"; }
     if (name == "strlen") { return "declare i64 @strlen(ptr)"; }
+    if (name == "llvm.memset") {
+        return "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1 immarg)";
+    }
+    if (name == "llvm.memmove") {
+        return "declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1 immarg)";
+    }
     if (name == "llvm.memcpy") {
         return "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1 immarg)";
     }
@@ -738,6 +764,7 @@ public:
                 define(f);
             }
         }
+        emit_machine();
         // §9, §15.5 a runtime panic's message is "vestra panic: <msg>\n";
         // the `@panic_handler`, if any, gets <msg>. Hosted, the line goes
         // to stderr and the process aborts; freestanding, the CPU parks.
@@ -970,6 +997,410 @@ private:
     bool uses_int_fmt_[2] = {false, false};  // `%lld`, `%llu`
     bool uses_memcmp_ = false;
     bool uses_memeq_ = false;   // §15.5 freestanding: memcmp's job, in the module
+
+    // ------------------------------------------------------------------
+    // §A5 (§14.10) the machine intrinsics: barriers, pipeline hints, cache
+    // and TLB maintenance, and the memory intrinsics. Each is a module
+    // function, emitted when used, with the body the C++ backend's prelude
+    // gives it: hosted, portable fences and no-ops (zeroData zeroes); in the
+    // freestanding profile, the target's instructions (aarch64, x86_64,
+    // riscv64), the same asm strings, alignment checks and panics. Which
+    // optional extension an instruction needs (INVPCID, Zicbom, Zicboz) is
+    // decided where the IR is assembled, as the C++ build decides it by its
+    // compile flags.
+    std::vector<std::string> machine_msgs_;
+    // A call that panics with `msg` (through __vstr_panic_str).
+    std::string machine_panic(std::string_view msg) {
+        uses_panic_str_ = true;
+        const auto k = machine_msgs_.size();
+        machine_msgs_.emplace_back(msg);
+        return std::format("  call void @__vstr_panic_str(ptr @.vstr.mm.{}, i64 {})\n  unreachable\n",
+                           k, msg.size());
+    }
+    static std::string asm_call(std::string_view text, std::string_view cons = "~{memory}",
+                                std::string_view args = "") {
+        return std::format("  call void asm sideeffect \"{}\", \"{}\"({})\n", text, cons, args);
+    }
+    bool fs(std::string_view arch) const { return m_.freestanding && m_.arch == arch; }
+    // A range's start and end (as integers), %a and %e, from the view %r.
+    static std::string range_prologue() {
+        return "  %p = extractvalue { ptr, i64 } %r, 0\n"
+               "  %n = extractvalue { ptr, i64 } %r, 1\n"
+               "  %a = ptrtoint ptr %p to i64\n"
+               "  %e = add i64 %a, %n\n";
+    }
+    // Panics with `msg` unless start and length are multiples of %line.
+    std::string align_check(std::string_view msg) {
+        return "  %or = or i64 %a, %n\n"
+               "  %lm = sub i64 %line, 1\n"
+               "  %mis = and i64 %or, %lm\n"
+               "  %bad = icmp ne i64 %mis, 0\n"
+               "  br i1 %bad, label %misaligned, label %go\n"
+               "misaligned:\n" + machine_panic(msg) + "go:\n";
+    }
+    // `asm_text` (with $0 the address) for each %line-sized step from %from
+    // to %e, then `after`.
+    static std::string range_loop(std::string_view asm_text, std::string_view from,
+                                  std::string_view after, std::string_view tag = "") {
+        return std::format(
+            "  br label %test{0}\n"
+            "test{0}:\n"
+            "  %i{0} = phi i64 [ {1}, %go{0}.pre ], [ %next{0}, %step{0} ]\n"
+            "  %more{0} = icmp ult i64 %i{0}, %e\n"
+            "  br i1 %more{0}, label %step{0}, label %done{0}\n"
+            "step{0}:\n"
+            "  call void asm sideeffect \"{2}\", \"r,~{{memory}}\"(i64 %i{0})\n"
+            "  %next{0} = add i64 %i{0}, %line{3}\n"
+            "  br label %test{0}\n"
+            "done{0}:\n{4}",
+            tag, from, asm_text, tag, after);
+    }
+
+    std::string machine_body(std::string_view name) {
+        const bool a64 = fs("aarch64");
+        const bool x86 = fs("x86_64");
+        const bool rv = fs("riscv64");
+        const bool host_a64 = !m_.freestanding && m_.arch == "aarch64";
+        const bool host_x86 = !m_.freestanding && m_.arch == "x86_64";
+        if (name == "__vstr_nop") {
+            return "define internal void @__vstr_nop() alwaysinline {\nentry:\n" +
+                   asm_call("nop", "") + "  ret void\n}\n";
+        }
+        // A full compiler barrier, as both C++ preludes' (never removed).
+        if (name == "__vstr_cfence") {
+            return "define internal void @__vstr_cfence() alwaysinline {\nentry:\n" + asm_call("") +
+                   "  ret void\n}\n";
+        }
+        if (name == "__vstr_mbar") {
+            std::string s = "define internal void @__vstr_mbar(i32 %scope, i32 %kind) {\nentry:\n";
+            if (a64) {
+                // dmb sy / ld / st for the full system; ish / osh / nsh narrow it.
+                static constexpr const char* doms[] = {"", "ish", "osh", "nsh"};
+                s += "  switch i32 %scope, label %s3 [ i32 0, label %s0 i32 1, label %s1 i32 2, "
+                     "label %s2 ]\n";
+                for (int d = 0; d < 4; ++d) {
+                    const std::string dom = doms[d];
+                    const std::string full = d == 0 ? "sy" : dom;
+                    s += std::format("s{0}:\n  switch i32 %kind, label %s{0}k3 [ i32 0, label %s{0}k0 "
+                                     "i32 1, label %s{0}k1 i32 2, label %s{0}k2 ]\n",
+                                     d);
+                    const std::string kinds[] = {dom + "ld", dom + "st", dom + "ld", full};
+                    for (int k = 0; k < 4; ++k) {
+                        s += std::format("s{}k{}:\n", d, k) + asm_call("dmb " + kinds[k]) + "  ret void\n";
+                    }
+                }
+            } else if (x86 || rv) {
+                const char* const x[] = {"lfence", "sfence", "", "mfence"};
+                const char* const r[] = {"fence r, r", "fence w, w", "fence r, w", "fence rw, rw"};
+                s += "  switch i32 %kind, label %k3 [ i32 0, label %k0 i32 1, label %k1 i32 2, label "
+                     "%k2 ]\n";
+                for (int k = 0; k < 4; ++k) {
+                    s += std::format("k{}:\n", k) + asm_call(x86 ? x[k] : r[k]) + "  ret void\n";
+                }
+            } else {
+                // Hosted: a fence of the kind's strength.
+                const char* const o[] = {"acquire", "release", "acq_rel", "seq_cst"};
+                s += "  switch i32 %kind, label %k3 [ i32 0, label %k0 i32 1, label %k1 i32 2, label "
+                     "%k2 ]\n";
+                for (int k = 0; k < 4; ++k) {
+                    s += std::format("k{}:\n  fence {}\n  ret void\n", k, o[k]);
+                }
+            }
+            return s + "}\n";
+        }
+        if (name == "__vstr_sbar") {
+            std::string s = "define internal void @__vstr_sbar(i32 %scope) {\nentry:\n";
+            if (a64) {
+                static constexpr const char* d[] = {"dsb sy", "dsb ish", "dsb osh", "dsb nsh"};
+                s += "  switch i32 %scope, label %s3 [ i32 0, label %s0 i32 1, label %s1 i32 2, "
+                     "label %s2 ]\n";
+                for (int k = 0; k < 4; ++k) {
+                    s += std::format("s{}:\n", k) + asm_call(d[k]) + "  ret void\n";
+                }
+            } else if (x86) {
+                s += asm_call("mfence") + "  ret void\n";
+            } else if (rv) {
+                s += asm_call("fence iorw, iorw") + "  ret void\n";
+            } else {
+                s += "  fence seq_cst\n  ret void\n";
+            }
+            return s + "}\n";
+        }
+        if (name == "__vstr_ibar") {
+            std::string s = "define internal void @__vstr_ibar() {\nentry:\n";
+            if (a64 || host_a64) {
+                s += asm_call("isb");
+            } else if (x86) {
+                // cpuid is architecturally serializing.
+                s += "  %c = call { i32, i32, i32, i32 } asm sideeffect \"cpuid\", "
+                     "\"={ax},={bx},={cx},={dx},0,2,~{memory}\"(i32 0, i32 0)\n";
+            } else if (rv) {
+                s += asm_call("fence.i");
+            } else {
+                s += "  fence seq_cst\n";
+            }
+            return s + "  ret void\n}\n";
+        }
+        // The hints: hosted, no-ops (relax spins politely where it can).
+        auto hint = [&](std::string_view fn, std::string_view a, std::string_view x,
+                        std::string_view r, std::string_view hosted) {
+            std::string s = std::format("define internal void @{}() {{\nentry:\n", fn);
+            const std::string_view text = a64 ? a : x86 ? x : rv ? r : hosted;
+            if (!text.empty()) {
+                s += asm_call(text);
+            }
+            return s + "  ret void\n}\n";
+        };
+        if (name == "__vstr_wfi") {
+            return hint(name, "wfi", "hlt", "wfi", "");
+        }
+        if (name == "__vstr_wfe") {
+            return hint(name, "wfe", "", "", "");
+        }
+        if (name == "__vstr_sev") {
+            return hint(name, "sev", "", "", "");
+        }
+        if (name == "__vstr_relax") {
+            return hint(name, "yield", "pause", ".insn i 0x0F, 0, x0, x0, 0x010",
+                        host_a64 ? "yield" : host_x86 ? "pause" : "");
+        }
+        // §14.10.3 data cache maintenance over a range.
+        struct Dc {
+            std::string_view fn, a64, x86, rv, msg_a64, msg_rv;
+        };
+        static constexpr Dc dcs[] = {
+            {"__vstr_dc_clean", "dc cvac, $0", "clflush ($0)", "cbo.clean ($0)",
+             "Cache.cleanData: range is not cache-line aligned",
+             "Cache.cleanData: range is not cache-block aligned"},
+            {"__vstr_dc_inval", "dc ivac, $0", "clflush ($0)", "cbo.inval ($0)",
+             "Cache.invalidateData: range is not cache-line aligned",
+             "Cache.invalidateData: range is not cache-block aligned"},
+            {"__vstr_dc_civac", "dc civac, $0", "clflush ($0)", "cbo.flush ($0)",
+             "Cache.cleanInvalidateData: range is not cache-line aligned",
+             "Cache.cleanInvalidateData: range is not cache-block aligned"},
+        };
+        for (const auto& dc : dcs) {
+            if (name != dc.fn) {
+                continue;
+            }
+            std::string s = std::format("define internal void @{}({{ ptr, i64 }} %r) {{\nentry:\n", dc.fn);
+            if (a64) {
+                s += range_prologue() +
+                     "  %ctr = call i64 asm sideeffect \"mrs $0, ctr_el0\", \"=r\"()\n"
+                     "  %dsh = lshr i64 %ctr, 16\n"
+                     "  %df = and i64 %dsh, 15\n"
+                     "  %line = shl i64 4, %df\n" +
+                     align_check(dc.msg_a64) + "  br label %go.pre\ngo.pre:\n" +
+                     range_loop(dc.a64, "%a", asm_call("dsb sy") + "  ret void\n");
+            } else if (x86 || rv) {
+                s += range_prologue() + "  %line = add i64 64, 0\n" +
+                     align_check(x86 ? dc.msg_a64 : dc.msg_rv) + "  br label %go.pre\ngo.pre:\n" +
+                     range_loop(x86 ? dc.x86 : dc.rv, "%a",
+                                asm_call(x86 ? "mfence" : "fence rw, rw") + "  ret void\n");
+            } else {
+                s += "  ret void\n";
+            }
+            return s + "}\n";
+        }
+        if (name == "__vstr_dc_zero") {
+            std::string s = "define internal void @__vstr_dc_zero({ ptr, i64 } %r) {\nentry:\n";
+            if (a64) {
+                s += range_prologue() +
+                     "  %dczid = call i64 asm sideeffect \"mrs $0, dczid_el0\", \"=r\"()\n"
+                     "  %dzp = and i64 %dczid, 16\n"
+                     "  %prohibited = icmp ne i64 %dzp, 0\n"
+                     "  br i1 %prohibited, label %nozva, label %sized\n"
+                     "nozva:\n" +
+                     machine_panic("Cache.zeroData: DC ZVA is prohibited (DCZID_EL0.DZP)") +
+                     "sized:\n"
+                     "  %bs = and i64 %dczid, 15\n"
+                     "  %line = shl i64 4, %bs\n" +
+                     align_check("Cache.zeroData: range is not aligned to the DC ZVA block") +
+                     "  br label %go.pre\ngo.pre:\n" +
+                     range_loop("dc zva, $0", "%a", asm_call("dsb ish") + "  ret void\n");
+            } else if (rv) {
+                s += range_prologue() + "  %line = add i64 64, 0\n" +
+                     align_check("Cache.zeroData: range is not cache-block aligned") +
+                     "  br label %go.pre\ngo.pre:\n" + range_loop("cbo.zero ($0)", "%a", "  ret void\n");
+            } else {
+                // Hosted, and x86_64 (after its alignment check): every byte
+                // stored, volatile on bare metal as the C++ prelude's.
+                s += range_prologue();
+                if (x86) {
+                    s += "  %line = add i64 64, 0\n" +
+                         align_check("Cache.zeroData: range is not cache-line aligned") +
+                         "  br label %go.pre\ngo.pre:\n";
+                } else {
+                    s += "  br label %go.pre\ngo.pre:\n";
+                }
+                s += std::format("  br label %ztest\n"
+                                 "ztest:\n"
+                                 "  %zi = phi i64 [ 0, %go.pre ], [ %znext, %zstep ]\n"
+                                 "  %zmore = icmp ult i64 %zi, %n\n"
+                                 "  br i1 %zmore, label %zstep, label %zdone\n"
+                                 "zstep:\n"
+                                 "  %zp = getelementptr i8, ptr %p, i64 %zi\n"
+                                 "  store {}i8 0, ptr %zp\n"
+                                 "  %znext = add i64 %zi, 1\n"
+                                 "  br label %ztest\n"
+                                 "zdone:\n"
+                                 "  ret void\n",
+                                 x86 ? "volatile " : "");
+            }
+            return s + "}\n";
+        }
+        if (name == "__vstr_ic_publish") {
+            std::string s = "define internal void @__vstr_ic_publish({ ptr, i64 } %r) {\nentry:\n";
+            if (a64) {
+                // dc cvau ; dsb ish ; ic ivau ; dsb ish ; isb, over the
+                // lines the range touches.
+                s += range_prologue() +
+                     "  %ctr = call i64 asm sideeffect \"mrs $0, ctr_el0\", \"=r\"()\n"
+                     "  %dsh = lshr i64 %ctr, 16\n"
+                     "  %df = and i64 %dsh, 15\n"
+                     "  %line = shl i64 4, %df\n"
+                     "  %dmask = sub i64 %line, 1\n"
+                     "  %dnot = xor i64 %dmask, -1\n"
+                     "  %dstart = and i64 %a, %dnot\n"
+                     "  %if = and i64 %ctr, 15\n"
+                     "  %linei = shl i64 4, %if\n"
+                     "  %imask = sub i64 %linei, 1\n"
+                     "  %inot = xor i64 %imask, -1\n"
+                     "  %istart = and i64 %a, %inot\n"
+                     "  br label %go.pre\ngo.pre:\n" +
+                     range_loop("dc cvau, $0", "%dstart",
+                                asm_call("dsb ish") + "  br label %goi.pre\ngoi.pre:\n" +
+                                    range_loop("ic ivau, $0", "%istart",
+                                               asm_call("dsb ish\\0A isb") + "  ret void\n", "i"));
+            } else if (x86) {
+                s += "  call void @__vstr_ibar()\n  ret void\n";
+            } else if (rv) {
+                s += asm_call("fence.i") + "  ret void\n";
+            } else {
+                s += "  ret void\n";
+            }
+            return s + "}\n";
+        }
+        if (name == "__vstr_ic_inval_all") {
+            std::string s = "define internal void @__vstr_ic_inval_all() {\nentry:\n";
+            if (a64) {
+                s += asm_call("ic ialluis\\0A dsb ish\\0A isb");
+            } else if (x86) {
+                s += "  call void @__vstr_ibar()\n";
+            } else if (rv) {
+                s += asm_call("fence.i");
+            }
+            return s + "  ret void\n}\n";
+        }
+        // §14.10.5 TLB maintenance. A scope the hardware can't honor from
+        // here panics rather than narrowing.
+        struct Tlb {
+            std::string_view fn, params, what, a64_local, a64_shared;
+        };
+        static constexpr Tlb tlbs[] = {
+            {"__vstr_tlb_all", "i32 %scope", "invalidateAll",
+             "dsb nshst\\0A tlbi vmalle1\\0A dsb nsh\\0A isb",
+             "dsb ishst\\0A tlbi vmalle1is\\0A dsb ish\\0A isb"},
+            {"__vstr_tlb_page", "i64 %va, i1 %large, i32 %scope", "invalidatePage",
+             "dsb nshst\\0A tlbi vae1, $0\\0A dsb nsh\\0A isb",
+             "dsb ishst\\0A tlbi vae1is, $0\\0A dsb ish\\0A isb"},
+            {"__vstr_tlb_asid", "i16 %asid, i32 %scope", "invalidateAsid",
+             "dsb nshst\\0A tlbi aside1, $0\\0A dsb nsh\\0A isb",
+             "dsb ishst\\0A tlbi aside1is, $0\\0A dsb ish\\0A isb"},
+        };
+        for (const auto& t : tlbs) {
+            if (name != t.fn) {
+                continue;
+            }
+            std::string s = std::format("define internal void @{}({}) {{\nentry:\n", t.fn, t.params);
+            std::string arg;  // the register operand, when the instruction takes one
+            if (t.fn == "__vstr_tlb_page") {
+                arg = a64 ? "%arg" : "%va";
+                if (a64) {
+                    s += "  %vpn = lshr i64 %va, 12\n"
+                         "  %arg = and i64 %vpn, 17592186044415\n";
+                }
+            } else if (t.fn == "__vstr_tlb_asid") {
+                s += "  %wide = zext i16 %asid to i64\n";
+                arg = "%wide";
+                if (a64) {
+                    s += "  %arg = shl i64 %wide, 48\n";
+                    arg = "%arg";
+                }
+            }
+            const std::string cons = arg.empty() ? "~{memory}" : "r,~{memory}";
+            const std::string args = arg.empty() ? "" : "i64 " + arg;
+            if (a64) {
+                s += "  switch i32 %scope, label %shared [ i32 0, label %local i32 1, label %all ]\n"
+                     "local:\n" + asm_call(t.a64_local, cons, args) + "  ret void\n"
+                     "shared:\n" + asm_call(t.a64_shared, cons, args) + "  ret void\n"
+                     "all:\n" +
+                     machine_panic(std::format("Tlb.{}(scope: .allELs) needs EL2; EL1 can only "
+                                               "invalidate EL1&0",
+                                               t.what));
+            } else if (x86 || rv) {
+                s += "  %local = icmp eq i32 %scope, 0\n"
+                     "  br i1 %local, label %ok, label %broadcast\n"
+                     "broadcast:\n" +
+                     machine_panic(x86 ? "x86_64 has no broadcast TLB invalidation; shoot down "
+                                         "other CPUs with IPIs"
+                                       : "RISC-V has no broadcast TLB invalidation; use an SBI "
+                                         "remote fence") +
+                     "ok:\n";
+                if (x86) {
+                    if (t.fn == "__vstr_tlb_all") {
+                        s += "  %cr3 = call i64 asm sideeffect \"mov %cr3, $0\\0A mov $0, %cr3\", "
+                             "\"=r,~{memory}\"()\n";
+                    } else if (t.fn == "__vstr_tlb_page") {
+                        s += asm_call("invlpg ($0)", "r,~{memory}", "i64 %va");
+                    } else {
+                        s += "  %desc = alloca { i64, i64 }\n"
+                             "  %d0 = getelementptr { i64, i64 }, ptr %desc, i32 0, i32 0\n"
+                             "  store i64 %wide, ptr %d0\n"
+                             "  %d1 = getelementptr { i64, i64 }, ptr %desc, i32 0, i32 1\n"
+                             "  store i64 0, ptr %d1\n" +
+                             asm_call("invpcid $0, $1", "*m,r,~{memory}",
+                                      "ptr elementtype({ i64, i64 }) %desc, i64 1");
+                    }
+                } else {
+                    s += t.fn == "__vstr_tlb_all"    ? asm_call("sfence.vma")
+                         : t.fn == "__vstr_tlb_page" ? asm_call("sfence.vma $0, zero", cons, args)
+                                                     : asm_call("sfence.vma zero, $0", cons, args);
+                }
+                s += "  ret void\n";
+            } else {
+                s += "  ret void\n";
+            }
+            return s + "}\n";
+        }
+        return {};
+    }
+
+    void emit_machine() {
+        static constexpr std::string_view names[] = {
+            "__vstr_nop",      "__vstr_cfence",   "__vstr_mbar",     "__vstr_sbar",
+            "__vstr_ibar",     "__vstr_wfi",      "__vstr_wfe",      "__vstr_sev",
+            "__vstr_relax",    "__vstr_dc_clean", "__vstr_dc_inval", "__vstr_dc_civac",
+            "__vstr_dc_zero",  "__vstr_ic_publish", "__vstr_ic_inval_all", "__vstr_tlb_all",
+            "__vstr_tlb_page", "__vstr_tlb_asid"};
+        std::set<std::string> want;
+        for (const auto n : names) {
+            if (runtime_used_.contains(std::string{n})) {
+                want.insert(std::string{n});
+            }
+        }
+        // x86_64 publishes instructions with the serializing barrier.
+        if (fs("x86_64") && (want.contains("__vstr_ic_publish") || want.contains("__vstr_ic_inval_all"))) {
+            want.insert("__vstr_ibar");
+        }
+        for (const auto& n : want) {
+            os_ << "\n" << machine_body(n);
+        }
+        for (std::size_t k = 0; k < machine_msgs_.size(); ++k) {
+            os_ << std::format("\n@.vstr.mm.{} = private unnamed_addr constant [{} x i8] c\"{}\"\n", k,
+                               machine_msgs_[k].size(), c_string(machine_msgs_[k]));
+        }
+    }
     bool uses_halt_ = false;
     bool declared_abort_ = false;
 

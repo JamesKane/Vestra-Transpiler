@@ -1,0 +1,6 @@
+// §A5 (§14.10.2) the event hints aarch64 alone has, freestanding.
+
+public func events() using Asm {
+    waitForEvent()
+    signalEvent()
+}

@@ -30,7 +30,11 @@ fi
 # asm is assembled; -O2 is the object compared with the C++ one.
 "$cxx" --target="$triple" $extra -Wno-override-module -O0 -c -x ir "$dir/ll/$stem.ll" \
     -o "$dir/ll/$stem.O0.o" || exit 1
-"$cxx" --target="$triple" $extra -Wno-override-module -O2 -c -x ir "$dir/ll/$stem.ll" \
+# The C++ backend gives a plain function external linkage, so its object
+# keeps every one; for a like-for-like comparison the program's own
+# functions (not the runtime's) are made external here too.
+sed -E 's/^define internal (.*@"?vestra\.)/define \1/' "$dir/ll/$stem.ll" >"$dir/ll/$stem.ext.ll"
+"$cxx" --target="$triple" $extra -Wno-override-module -O2 -c -x ir "$dir/ll/$stem.ext.ll" \
     -o "$dir/ll/$stem.o" || exit 1
 "$vestra" build --no-libc $vflags "$src" -o "$dir/cpp" >/dev/null || exit 1
 "$cxx" --target="$triple" $extra -ffreestanding -nostdlibinc -fno-exceptions -fno-rtti \
@@ -42,5 +46,34 @@ if [ -n "$extra_syms" ]; then
     echo "fs_build: the LLVM object needs symbols the C++ freestanding object doesn't:"
     echo "$extra_syms"
     exit 1
+fi
+# The machine instructions (barriers, cache and TLB maintenance, hints,
+# system registers) the two objects contain must be the same set, so the
+# backends' lowerings of the Annex A intrinsics can't drift apart.
+case "$triple" in
+    aarch64*) insns='^(dmb|dsb|isb|dc|ic|tlbi|wfi|wfe|sev|yield|mrs|msr|hvc|svc|smc|eret|brk)([[:space:]]|$)' ;;
+    x86_64*) insns='^(lfence|sfence|mfence|cpuid|hlt|pause|clflush|invlpg|invpcid|wbinvd|rdmsr|wrmsr|cli|sti|iretq|mov[a-z]* %cr)' ;;
+    *) insns='' ;;
+esac
+if [ -n "$insns" ]; then
+    for side in ll cpp; do
+        objdump -d --no-show-raw-insn "$dir/$side/$stem.o" \
+            | sed -E 's/^[[:space:]]*[0-9a-f]+:[[:space:]]*//' \
+            | grep -E "$insns" \
+            | sed -E 's/[[:space:]]+/ /g; s/([ ,[])[xw][0-9]+/\1R/g; s/%[a-z0-9]+/%R/g; s/-?0x[0-9a-f]+\(/(/g; s/ +$//' \
+            | sort -u >"$dir/$side.insns"
+    done
+    # The LLVM object may have one more: the instruction a panic parks the
+    # CPU on, where it panics and the C++ backend's behaviour is undefined
+    # (a match no arm takes).
+    case "$triple" in aarch64*) park='wfe' ;; x86_64*) park='hlt' ;; *) park='' ;; esac
+    missing=$(comm -23 "$dir/cpp.insns" "$dir/ll.insns")
+    added=$(comm -13 "$dir/cpp.insns" "$dir/ll.insns" | grep -vx "$park")
+    if [ -n "$missing$added" ]; then
+        echo "fs_build: the machine instructions differ from the C++ freestanding object's:"
+        [ -n "$missing" ] && echo "only in C++: $missing"
+        [ -n "$added" ] && echo "only in LLVM: $added"
+        exit 1
+    fi
 fi
 exit 0

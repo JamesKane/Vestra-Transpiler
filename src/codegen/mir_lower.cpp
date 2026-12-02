@@ -2826,8 +2826,23 @@ private:
             return std::nullopt;
         };
         if (fv == nullptr) {
-            // A literal the folder left alone: `false`, `0`.
+            // A literal the folder left alone: `false`, `0`, `[1, 2]`.
             const auto& x = strip_parens(e);
+            if (x.kind == ast::NodeKind::VectorLitExpr && t.kind == Ty::Kind::Array) {
+                const auto& v = static_cast<const ast::VectorLitExpr&>(x);
+                if (v.elements.size() != t.count) {
+                    return std::nullopt;
+                }
+                std::vector<Operand> out;
+                for (const auto& el : v.elements) {
+                    const auto one = static_init(*el, mod_.types[t.elem]);
+                    if (!one || one->size() != 1 || mod_.types[t.elem].kind == Ty::Kind::Array) {
+                        return std::nullopt;
+                    }
+                    out.push_back((*one)[0]);
+                }
+                return out;
+            }
             if (x.kind == ast::NodeKind::BoolLit && (t.kind == Ty::Kind::Bool || t.kind == Ty::Kind::Int)) {
                 return std::vector<Operand>{
                     Operand::imm_of(static_cast<const ast::BoolLit&>(x).value ? 1 : 0, t)};
@@ -3665,6 +3680,11 @@ private:
             }
             return rt("__vstr_args", *t, {});
         }
+        if (builtin) {
+            if (auto r = machine_call(c, name)) {
+                return *r;
+            }
+        }
         // §9 `abort()`: the process ends (hosted), or the CPU parks
         // (freestanding); it never returns.
         if (builtin && name == "abort" && c.args.empty()) {
@@ -4213,6 +4233,94 @@ private:
             return load(r);
         }
         return unsupported(c.range, std::format("the atomic operation `{}`", name));
+    }
+
+    // §A5 (§14.10) a barrier, pipeline hint, cache or TLB operation, or a
+    // memory intrinsic: a call to the module function the emitter defines
+    // for the build (hosted, or the freestanding target's instructions),
+    // enum arguments passed as their tags. Nothing when `name` isn't one.
+    std::optional<Operand> machine_call(const ast::CallExpr& c, std::string_view name) {
+        struct Op {
+            std::string_view vestra, fn;
+            std::size_t args;
+        };
+        static constexpr Op ops[] = {
+            {"memoryBarrier", "__vstr_mbar", 2},
+            {"syncBarrier", "__vstr_sbar", 1},
+            {"instructionBarrier", "__vstr_ibar", 0},
+            {"waitForInterrupt", "__vstr_wfi", 0},
+            {"waitForEvent", "__vstr_wfe", 0},
+            {"signalEvent", "__vstr_sev", 0},
+            {"relax", "__vstr_relax", 0},
+            {"nop", "__vstr_nop", 0},
+            {"compilerFence", "__vstr_cfence", 1},
+            {"cleanData", "__vstr_dc_clean", 1},
+            {"invalidateData", "__vstr_dc_inval", 1},
+            {"cleanInvalidateData", "__vstr_dc_civac", 1},
+            {"zeroData", "__vstr_dc_zero", 1},
+            {"publishInstructions", "__vstr_ic_publish", 1},
+            {"invalidateAllInstructions", "__vstr_ic_inval_all", 0},
+            {"tlbInvalidateAll", "__vstr_tlb_all", 1},
+            {"tlbInvalidatePage", "__vstr_tlb_page", 3},
+            {"tlbInvalidateAsid", "__vstr_tlb_asid", 2},
+        };
+        const Op* op = nullptr;
+        for (const auto& o : ops) {
+            if (o.vestra == name && c.args.size() == o.args) {
+                op = &o;
+            }
+        }
+        if (op == nullptr) {
+            return mem_call(c, name);
+        }
+        // What the C++ backend can't build for this target is an error there
+        // (VESTRA_UNLOWERED); here too.
+        if (mod_.freestanding && mod_.arch != "aarch64"
+            && (name == "waitForEvent" || name == "signalEvent")) {
+            return unsupported(c.range, std::format("`{}` on {}", name, mod_.arch));
+        }
+        if (mod_.freestanding && mod_.arch != "aarch64" && mod_.arch != "x86_64"
+            && mod_.arch != "riscv64") {
+            return unsupported(c.range, std::format("`{}` for this target", name));
+        }
+        std::vector<Operand> args;
+        for (std::size_t i = 0; i < c.args.size(); ++i) {
+            const auto& a = *c.args[i].value;
+            if (name == "compilerFence") {
+                (void)lower_expr(a, std::nullopt);  // a full compiler barrier, any ordering
+                continue;
+            }
+            const auto t = sema_ty(a);
+            if (!t) {
+                return unsupported(a.range, "this argument");
+            }
+            const Operand v = lower_as(a, *t);
+            args.push_back(t->kind == Ty::Kind::Enum ? enum_tag(v) : v);
+        }
+        rt(std::string{op->fn}, Ty::void_(), std::move(args));
+        return Operand::imm_of(0, Ty::void_());
+    }
+
+    // §15.4 `memcpy` / `memset` / `memmove` over raw pointers: LLVM's own.
+    std::optional<Operand> mem_call(const ast::CallExpr& c, std::string_view name) {
+        if ((name != "memcpy" && name != "memset" && name != "memmove") || c.args.size() != 3) {
+            return std::nullopt;
+        }
+        const Operand dst = lower_as(*c.args[0].value, Ty::ptr());
+        const Operand src = name == "memset" ? lower_as(*c.args[1].value, Ty::integer(8, false))
+                                             : lower_as(*c.args[1].value, Ty::ptr());
+        const Operand n = lower_as(*c.args[2].value, Ty::integer(64, true));
+        rt(std::format("__vstr_{}", name), Ty::void_(), {dst, src, n});
+        return Operand::imm_of(0, Ty::void_());
+    }
+
+    // An enum value's tag (an i32).
+    Operand enum_tag(Operand v) {
+        const Slot s = new_slot(v.ty);
+        store(s, v);
+        const Temp t = temp();
+        emit(mir::TagAddr{t, Operand::addr_of(s), v.ty.elem});
+        return load_ptr(Operand::of(t, Ty::ptr()), Ty::integer(32, true));
     }
 
     // §A4 an ordering argument: the LLVM ordering a literal names, or (held

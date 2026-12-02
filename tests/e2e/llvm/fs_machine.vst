@@ -1,0 +1,42 @@
+// §A5 (§14.10), §15.4 the machine intrinsics in the freestanding profile: every barrier, pipeline hint, cache and TLB operation and memory intrinsic, from public functions so each survives. Built and assembled for aarch64, x86_64 (with INVPCID) and riscv64 (with Zicbom and Zicboz; syntax only where the compiler has no RISC-V backend), not run: each object needs no symbol the C++ backend's doesn't.
+
+public func barriers(_ o: MemoryOrder) using Asm {
+    memoryBarrier(.full, .loadLoad)
+    memoryBarrier(.inner, .storeStore)
+    memoryBarrier(.outer, .loadStore)
+    memoryBarrier(.nonShareable, .full)
+    syncBarrier(.full)
+    syncBarrier(.inner)
+    syncBarrier(.outer)
+    syncBarrier(.nonShareable)
+    instructionBarrier()
+    compilerFence(.acqRel)
+    compilerFence(o)
+    waitForInterrupt()
+    relax()
+    nop()
+}
+
+public func caches(_ buf: Span[UInt8], _ z: MutSpan[UInt8]) using Asm, RawMemory {
+    cleanData(buf)
+    invalidateData(buf)
+    cleanInvalidateData(buf)
+    zeroData(z)
+    publishInstructions(buf)
+    invalidateAllInstructions()
+}
+
+public func tlbs(_ va: UInt64, _ asid: UInt16) using Asm {
+    tlbInvalidateAll(.currentEL)
+    tlbInvalidatePage(va, false, .currentEL)
+    tlbInvalidateAsid(asid, .currentEL)
+    tlbInvalidateAll(.innerShareable)
+}
+
+public func copies(_ d: UInt64, _ s: UInt64, _ n: Int) using RawMemory {
+    let dst: MutPtr[UInt8] = MutPtr.unchecked(fromAddress: d)
+    let src: Ptr[UInt8] = Ptr.unchecked(fromAddress: s)
+    memcpy(dst, src, n)
+    memmove(dst, src, n)
+    memset(dst, 0, n)
+}
