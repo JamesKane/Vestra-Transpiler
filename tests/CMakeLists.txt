@@ -5867,7 +5867,9 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
             "ll_opt|debug|held 2"
             "ll_opt|release|held 2"
             "ll_opt_panic|debug|vestra panic: force-unwrap of nil Optional"
-            "ll_opt_panic|release|vestra panic: force-unwrap of nil Optional")
+            "ll_opt_panic|release|vestra panic: force-unwrap of nil Optional"
+            "ll_throws|debug|-1 -100"
+            "ll_throws|release|-1 -100")
         string(REPLACE "|" ";" parts "${spec}")
         list(GET parts 0 prog)
         list(GET parts 1 profile)
@@ -5923,6 +5925,13 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     add_test(
         NAME    e2e_llvm_ll_opt_only
         COMMAND sh -c "rm -rf ${e2e_llvm_dir}/opt_only && $<TARGET_FILE:vestra> build --backend=llvm ${e2e_llvm_src}/ll_opt_only.vst -o ${e2e_llvm_dir}/opt_only >/dev/null && ${CMAKE_CXX_COMPILER} -Wno-override-module -x ir ${e2e_llvm_dir}/opt_only/ll_opt_only.ll -o ${e2e_llvm_dir}/opt_only/app && ${e2e_llvm_dir}/opt_only/app | grep -qx 'plain x arg'")
+
+    # §9 a throwing method, a `do` ending in a Unit call, a handler that
+    # throws on (the C++ backend's output doesn't compile, or is undefined,
+    # so the LLVM build runs alone).
+    add_test(
+        NAME    e2e_llvm_ll_throws_only
+        COMMAND sh -c "rm -rf ${e2e_llvm_dir}/throws_only && $<TARGET_FILE:vestra> build --backend=llvm ${e2e_llvm_src}/ll_throws_only.vst -o ${e2e_llvm_dir}/throws_only >/dev/null && ${CMAKE_CXX_COMPILER} -Wno-override-module -x ir ${e2e_llvm_dir}/throws_only/ll_throws_only.ll -o ${e2e_llvm_dir}/throws_only/app && ${e2e_llvm_dir}/throws_only/app | grep -qx 'outer named inner named seven'")
 
     # §18 args(): run with arguments (RUN_ARGS reaches every build's run).
     foreach(profile debug release)

@@ -1,0 +1,70 @@
+// §9 a method may throw, a statement-form `do` may end in a Unit call, and a `catch` handler may throw on (the C++ backend declares a throwing method with its plain result and returns the Unit call's value from the `do`'s lambda, so neither compiles, and lowers a handler's `throw` to std::unreachable(); SPEC_GAPS §9): prints "6 named end of abc", "done 3" and "outer named inner named seven". LLVM build only.
+
+enum Err {
+    case named(String)
+}
+
+struct Parser {
+    var text: String
+    var pos: Int32
+
+    inout func next() using Alloc throws(Err) -> Int32 {
+        if self.pos >= 3 {
+            throw Err.named("end of \(self.text)")
+        }
+        self.pos += 1
+        return self.pos
+    }
+}
+
+func show(_ e: Err) using Alloc -> String {
+    match e {
+        case .named(let s): { return "named \(s)" }
+    }
+}
+
+func validate(_ n: Int32) using Alloc throws(Err) {
+    if n == 7 {
+        throw .named("seven")
+    }
+}
+
+func rethrow() using Alloc throws(Err) -> String {
+    var log: String = "start"
+    do {
+        try validate(1)
+        try validate(7)
+        log = "unreached"
+    } catch e {
+        log = "inner \(show(e))"
+        throw Err.named(log)
+    }
+    return log
+}
+
+func main() using Log, Alloc -> Int32 {
+    var p = Parser(text: "abc", pos: 0)
+    var steps: Int32 = 0
+    do {
+        while true {
+            steps += try p.next()
+        }
+    } catch e {
+        println("\(steps) \(show(e))")
+    }
+    var q = Parser(text: "q", pos: 0)
+    do {
+        let n = try q.next()
+        let m = try q.next()
+        println("done \(n + m)")
+    } catch e {
+        println("unreached")
+    }
+    let r = do {
+        try rethrow()
+    } catch outer {
+        "outer \(show(outer))"
+    }
+    println(r)
+    return 0
+}

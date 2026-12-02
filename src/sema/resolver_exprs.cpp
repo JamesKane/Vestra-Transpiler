@@ -984,6 +984,7 @@ TypePtr Resolver::check_expr(const ast::Expr& e, TypePtr expected) {
         sym.type = error_type;
         sym.definition_range = dc.range;
         (void)scopes_.current().insert(std::move(sym));
+        resolution_.set_catch_symbol(&dc, scopes_.current().lookup_local(dc.error_name));
         // §9 `where guard`: type-check under the binding's scope; the
         // guard must produce Bool. A failed guard at runtime
         // propagates the bound error to the enclosing throws context,

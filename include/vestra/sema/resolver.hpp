@@ -98,6 +98,9 @@ public:
     // §9 the Local Symbol an `if let NAME = INIT` binds in its then-branch.
     [[nodiscard]] const Symbol* let_symbol(const ast::IfExpr* i) const;
     void set_let_symbol(const ast::IfExpr* i, const Symbol* sym);
+    // §9 the Local Symbol a `catch NAME` binds in its handler.
+    [[nodiscard]] const Symbol* catch_symbol(const ast::DoCatchExpr* dc) const;
+    void set_catch_symbol(const ast::DoCatchExpr* dc, const Symbol* sym);
     // §19.6 the named parameter Symbols a function binds, in order.
     [[nodiscard]] std::vector<const Symbol*> param_symbols(const ast::FuncDecl* f) const;
     void add_param_symbol(const ast::FuncDecl* f, const Symbol* sym);
@@ -109,6 +112,7 @@ public:
 private:
     const TypeArena* types_ = nullptr;
     std::unordered_map<const ast::IfExpr*, const Symbol*> let_symbols_;
+    std::unordered_map<const ast::DoCatchExpr*, const Symbol*> catch_symbols_;
     std::unordered_map<const ast::FuncDecl*, std::vector<const Symbol*>> param_symbols_;
     std::unordered_map<const ast::Expr*, TypePtr> expr_types_;
     std::unordered_map<const ast::Expr*, const Symbol*> expr_symbols_;

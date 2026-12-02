@@ -324,20 +324,53 @@ private:
                 return enum_ty(static_cast<std::uint32_t>(i));
             }
         }
-        const auto index = static_cast<std::uint32_t>(mod_.enums.size());
-        mod_.enums.push_back({"Optional", {{}, {inner}}});
-        enum_decls_.push_back(nullptr);
-        enum_bad_.push_back(false);
-        // Made after ownership is settled (in a signature or a body), it
-        // owns what T owns; before, the fixpoint decides.
-        if (owns_settled_) {
-            enum_owns_.push_back(inner.is_owned());
-        }
-        enum_opt_.resize(index + 1);
+        const auto index = synth_enum("Optional", {{}, {inner}});
         enum_opt_[index] = inner;
         return enum_ty(index);
     }
     bool owns_settled_ = false;
+
+    // An enum the compiler makes (no declaration). Made after ownership is
+    // settled (in a signature or a body), it owns what its payloads own;
+    // before, the fixpoint decides.
+    std::uint32_t synth_enum(std::string name, std::vector<std::vector<Ty>> cases) {
+        const auto index = static_cast<std::uint32_t>(mod_.enums.size());
+        const bool owns = std::ranges::any_of(
+            cases, [](const auto& c) { return std::ranges::any_of(c, &Ty::is_owned); });
+        mod_.enums.push_back({std::move(name), std::move(cases)});
+        enum_decls_.push_back(nullptr);
+        enum_bad_.push_back(false);
+        if (owns_settled_) {
+            enum_owns_.push_back(owns);
+        }
+        enum_opt_.resize(index + 1);
+        enum_res_.resize(index + 1);
+        return index;
+    }
+
+    // §9 a `throws(E)` function returning T returns `Result[T, E]`, an
+    // enum `{ ok(T), err(E) }` (ok has no payload for a Unit T), one per
+    // (T, E). `try` tests the tag.
+    std::vector<std::optional<std::pair<Ty, Ty>>> enum_res_;
+    std::optional<std::pair<Ty, Ty>> result_parts(Ty t) const {
+        return t.kind == Ty::Kind::Enum && t.elem < enum_res_.size() ? enum_res_[t.elem]
+                                                                     : std::nullopt;
+    }
+    Ty result_of(Ty value, Ty error) {
+        for (std::size_t i = 0; i < enum_res_.size(); ++i) {
+            if (enum_res_[i] && same_ty(enum_res_[i]->first, value)
+                && same_ty(enum_res_[i]->second, error)) {
+                return enum_ty(static_cast<std::uint32_t>(i));
+            }
+        }
+        std::vector<Ty> ok;
+        if (!value.is_void()) {
+            ok.push_back(value);
+        }
+        const auto index = synth_enum("Result", {ok, {error}});
+        enum_res_[index] = std::pair{value, error};
+        return enum_ty(index);
+    }
 
     // The function being lowered.
     mir::Function* fn_ = nullptr;
@@ -677,10 +710,6 @@ private:
             unsupported(f.range, "an async function");
             return;
         }
-        if (f.effects.throws_type != nullptr) {
-            unsupported(f.range, "a throwing function");
-            return;
-        }
         mir::Function fn;
         if (method) {
             fn.params.push_back(Ty::ptr());
@@ -707,6 +736,14 @@ private:
             return;
         }
         fn.result = *r;
+        if (f.effects.throws_type != nullptr) {
+            const auto e = ty_of_sig(f.effects.throws_type.get());
+            if (!e || e->is_void()) {
+                unsupported(f.effects.throws_type->range, "an error of this type");
+                return;
+            }
+            fn.result = result_of(*r, *e);
+        }
         // A string view, a struct or an enum has no C ABI form yet (an LLVM
         // aggregate isn't laid out as C passes one).
         auto no_c_form = [](Ty t) {
@@ -732,6 +769,10 @@ private:
         const bool is_main = !method && unit_.module == nullptr && f.name == "main"
                              && f.params.empty() && f.body != nullptr;
         if (is_main) {
+            if (f.effects.throws_type != nullptr) {
+                unsupported(f.range, "a throwing `main`");
+                return;
+            }
             if (!fn.result.is_void() && fn.result != Ty::integer(32, true)) {
                 unsupported(f.result->range, "a `main` that returns this type");
                 return;
@@ -784,6 +825,12 @@ private:
             fn_->slots.push_back(p);
         }
         has_self_ = methods_.contains(&f);
+        // §9 a throwing function's body makes its T; returns wrap it.
+        const auto parts =
+            f.effects.throws_type != nullptr ? result_parts(fn_->result) : std::nullopt;
+        throws_ = parts ? std::optional<Ty>{fn_->result} : std::nullopt;
+        value_ty_ = parts ? parts->first : fn_->result;
+        catches_.clear();
         const std::size_t first = has_self_ ? 1 : 0;
         const auto params = res_.param_symbols(&f);
         for (std::size_t i = 0; i < params.size() && first + i < fn_->params.size(); ++i) {
@@ -799,16 +846,22 @@ private:
         Operand v;
         if (body.kind == ast::NodeKind::BlockExpr) {
             v = lower_block(static_cast<const ast::BlockExpr&>(body),
-                            fn_->result.is_void() || unit_main_ ? std::nullopt
-                                                                : std::optional<Ty>{fn_->result});
+                            value_ty_.is_void() || unit_main_ ? std::nullopt
+                                                              : std::optional<Ty>{value_ty_});
         } else {
-            v = lower_as(body, fn_->result);
+            v = lower_as(body, value_ty_);
         }
         if (!terminated()) {
             drop_from(0, 0);
         }
         if (!terminated()) {
-            if (unit_main_) {
+            if (throws_) {
+                if (value_ty_.is_void() || !v.ty.is_void()) {
+                    terminate(mir::Ret{ok_of(v)});
+                } else {
+                    terminate(mir::Unreachable{});
+                }
+            } else if (unit_main_) {
                 terminate(mir::Ret{Operand::imm_of(0, Ty::integer(32, true))});
             } else if (fn_->result.is_void()) {
                 terminate(mir::Ret{});
@@ -1491,9 +1544,12 @@ private:
             const auto& r = static_cast<const ast::ReturnStmt&>(s);
             // The value is made first, then everything open drops.
             if (r.value != nullptr) {
-                const Operand v = lower_as(*r.value, fn_->result);
+                const Operand v = lower_as(*r.value, value_ty_);
                 drop_from(0, 0);
-                terminate(mir::Ret{v});
+                terminate(mir::Ret{throws_ ? ok_of(v) : v});
+            } else if (throws_) {
+                drop_from(0, 0);
+                terminate(mir::Ret{ok_of(Operand::imm_of(0, Ty::void_()))});
             } else if (unit_main_) {
                 drop_from(0, 0);
                 terminate(mir::Ret{Operand::imm_of(0, Ty::integer(32, true))});
@@ -2075,6 +2131,12 @@ private:
         }
         case ast::NodeKind::MatchExpr:
             return lower_match(static_cast<const ast::MatchExpr&>(e), hint);
+        case ast::NodeKind::ThrowExpr:
+            return lower_throw(static_cast<const ast::ThrowExpr&>(e));
+        case ast::NodeKind::TryExpr:
+            return lower_try(static_cast<const ast::TryExpr&>(e));
+        case ast::NodeKind::DoCatchExpr:
+            return lower_do(static_cast<const ast::DoCatchExpr&>(e), hint);
         case ast::NodeKind::MemberExpr: {
             if (auto name = case_name(e)) {
                 const auto t = sema_ty(e);
@@ -3098,6 +3160,11 @@ private:
                    : name == "some" ? std::optional<std::uint32_t>{1}
                                     : std::nullopt;
         }
+        if (result_parts(t)) {
+            return name == "ok"    ? std::optional<std::uint32_t>{0}
+                   : name == "err" ? std::optional<std::uint32_t>{1}
+                                   : std::nullopt;
+        }
         const auto& cases = enum_decls_[t.elem]->cases;
         for (std::size_t i = 0; i < cases.size(); ++i) {
             if (cases[i].name == name) {
@@ -3128,15 +3195,217 @@ private:
         return load(s);
     }
 
-    // `.some(v)` of the Optional type `opt`.
-    Operand some_of(Ty opt, Operand v) {
-        const Slot s = new_slot(opt);
-        store(s, Operand::imm_of(0, opt));
+    // Case `which` of enum `t` holding `payload` (the rest zero).
+    Operand case_value(Ty t, std::uint32_t which, const std::vector<Operand>& payload) {
+        const Slot s = new_slot(t);
+        store(s, Operand::imm_of(0, t));
         const Temp tag = temp();
-        emit(mir::TagAddr{tag, Operand::addr_of(s), opt.elem});
-        emit(mir::StorePtr{Operand::of(tag, Ty::ptr()), Operand::imm_of(1, Ty::integer(32, true))});
-        emit(mir::StorePtr{payload_addr(Operand::addr_of(s), opt, 1, 0), v});
+        emit(mir::TagAddr{tag, Operand::addr_of(s), t.elem});
+        emit(mir::StorePtr{Operand::of(tag, Ty::ptr()), Operand::imm_of(which, Ty::integer(32, true))});
+        for (std::uint32_t i = 0; i < payload.size(); ++i) {
+            emit(mir::StorePtr{payload_addr(Operand::addr_of(s), t, which, i), payload[i]});
+        }
         return load(s);
+    }
+
+    // `.some(v)` of the Optional type `opt`.
+    Operand some_of(Ty opt, Operand v) { return case_value(opt, 1, {v}); }
+
+    // §9 the throwing function's result: `.ok(v)` (v Unit: no payload) or
+    // `.err(e)`.
+    Operand ok_of(Operand v) {
+        return case_value(*throws_, 0, v.ty.is_void() ? std::vector<Operand>{} : std::vector{v});
+    }
+
+    // §9 where an error goes: the innermost `do`'s handler (its slot, and
+    // the scopes and temporaries open when it began), else out of the
+    // function as `.err(e)` after everything open drops.
+    struct Catch {
+        Slot error;
+        BlockId handler;
+        std::size_t scopes;
+        std::size_t temps;
+        Ty type;
+    };
+    std::vector<Catch> catches_;
+    std::optional<Ty> throws_;  // the throwing function's Result type
+    Ty value_ty_;               // what its body makes (its result otherwise)
+
+    std::optional<Ty> error_ty() const {
+        if (!catches_.empty()) {
+            return catches_.back().type;
+        }
+        return throws_ ? std::optional<Ty>{result_parts(*throws_)->second} : std::nullopt;
+    }
+
+    void raise(Operand e) {
+        if (!catches_.empty()) {
+            const Catch& c = catches_.back();
+            store(c.error, e);
+            drop_from(c.scopes, c.temps);
+            terminate(mir::Br{c.handler});
+            return;
+        }
+        drop_from(0, 0);
+        terminate(mir::Ret{case_value(*throws_, 1, {e})});
+    }
+
+    // §9 `throw e`.
+    Operand lower_throw(const ast::ThrowExpr& t) {
+        const auto et = error_ty();
+        if (!et || t.inner == nullptr) {
+            return unsupported(t.range, "this `throw`");
+        }
+        const Operand e = lower_as(*t.inner, *et);
+        if (!terminated() && !e.ty.is_void()) {
+            raise(e);
+        }
+        return Operand::imm_of(0, Ty::void_());
+    }
+
+    // §9 `try e` takes e's value, or passes its error on (to the innermost
+    // `do`, or out of the function); `try?` makes it an Optional (dropping
+    // the error); `try!` panics on an error. e's Result is consumed: its
+    // value or error moves out.
+    Operand lower_try(const ast::TryExpr& t) {
+        const Operand r = lower_expr(*t.inner, std::nullopt);
+        if (terminated() && r.ty.is_void()) {
+            return r;
+        }
+        const auto parts = result_parts(r.ty);
+        if (!parts) {
+            return unsupported(t.range, "this `try`");
+        }
+        const auto [vt, et] = *parts;
+        using F = ast::TryExpr::Form;
+        if (t.form == F::Propagating && (!error_ty() || !same_ty(*error_ty(), et))) {
+            return unsupported(t.range, "this `try`");
+        }
+        std::optional<Ty> ot;
+        if (t.form == F::Optional) {
+            ot = optional_of(vt);
+            if (!ot) {
+                return unsupported(t.range, "a `try?` of this type");
+            }
+        }
+        const Slot rs = new_slot(r.ty);
+        store(rs, r);
+        const Operand at = Operand::addr_of(rs);
+        const BlockId ok = new_block();
+        const BlockId bad = new_block();
+        terminate(mir::CondBr{cmp(mir::CmpOp::Eq, tag_of(at, r.ty),
+                                  Operand::imm_of(0, Ty::integer(32, true))),
+                              ok, bad});
+        switch_to(bad);
+        const Operand eat = payload_addr(at, r.ty, 1, 0);
+        std::optional<Slot> out;
+        if (ot) {
+            out = new_slot(*ot);
+        }
+        BlockId join = 0;
+        switch (t.form) {
+        case F::Propagating:
+            raise(load_ptr(eat, et));
+            break;
+        case F::Optional:
+            if (et.is_owned()) {
+                drop_at(eat, et);
+            }
+            store(*out, Operand::imm_of(0, *ot));
+            join = new_block();
+            terminate(mir::Br{join});
+            break;
+        case F::Forced:
+            terminate(mir::Panic{message("force-unwrap of Result error")});
+            break;
+        }
+        switch_to(ok);
+        const Operand v =
+            vt.is_void() ? Operand::imm_of(0, Ty::void_()) : load_ptr(payload_addr(at, r.ty, 0, 0), vt);
+        if (!ot) {
+            return v;
+        }
+        store(*out, some_of(*ot, v));
+        terminate(mir::Br{join});
+        switch_to(join);
+        return load(*out);
+    }
+
+    // §9 `do { … } catch e { … }`: an error the body throws or passes on
+    // (outside a nested `do`) drops what the body opened and runs the
+    // handler with e bound to it (owned by the handler, dropped at its
+    // end). A `where` guard that fails passes e on. Its value is the
+    // body's, or the handler's.
+    Operand lower_do(const ast::DoCatchExpr& dc, std::optional<Ty> hint) {
+        const auto et = ty_of_type(res_.do_catch_error_type(&dc));
+        const auto* sym = res_.catch_symbol(&dc);
+        if (!et || et->is_void() || sym == nullptr || dc.do_body == nullptr
+            || dc.catch_body == nullptr) {
+            return unsupported(dc.range, "this `do`/`catch`");
+        }
+        auto t = sema_ty(dc);
+        const bool value = t && !t->is_void() && hint.has_value();
+        if (value && t->kind == Ty::Kind::Int && hint->kind == Ty::Kind::Int) {
+            t = hint;
+        }
+        const std::optional<Slot> out = value ? std::optional<Slot>{new_slot(*t)} : std::nullopt;
+        const Slot err = new_slot(*et);
+        const BlockId handler = new_block();
+        const BlockId join = new_block();
+        auto part = [&](const ast::Expr& body) {
+            Operand v;
+            if (body.kind == ast::NodeKind::BlockExpr) {
+                v = lower_block(static_cast<const ast::BlockExpr&>(body), out ? t : std::nullopt);
+            } else {
+                v = out ? lower_as(body, *t) : lower_expr(body, std::nullopt);
+            }
+            if (out && !terminated() && !v.ty.is_void()) {
+                store(*out, v);
+            }
+            terminate(mir::Br{join});
+        };
+        catches_.push_back({err, handler, scopes_.size(), temp_frames_.size(), *et});
+        part(*dc.do_body);
+        catches_.pop_back();
+        switch_to(handler);
+        scopes_.emplace_back();
+        if (et->is_owned()) {
+            scopes_.back().push_back(err);
+        }
+        locals_[sym] = err;
+        if (dc.guard != nullptr) {
+            const Operand g = lower_as(*dc.guard, Ty::boolean());
+            const BlockId run = new_block();
+            const BlockId pass = new_block();
+            terminate(mir::CondBr{g, run, pass});
+            switch_to(pass);
+            // Passed on: moved out of the handler's slot, which then drops
+            // nothing.
+            const Operand e = load(err);
+            store(err, Operand::imm_of(0, *et));
+            raise(e);
+            switch_to(run);
+        }
+        Operand v;
+        const auto& body = *dc.catch_body;
+        if (body.kind == ast::NodeKind::BlockExpr) {
+            v = lower_block(static_cast<const ast::BlockExpr&>(body), out ? t : std::nullopt);
+        } else {
+            v = out ? lower_as(body, *t) : lower_expr(body, std::nullopt);
+        }
+        if (out && !terminated() && !v.ty.is_void()) {
+            store(*out, v);
+        }
+        auto owned = std::move(scopes_.back());
+        scopes_.pop_back();
+        if (!terminated()) {
+            for (auto it = owned.rbegin(); it != owned.rend(); ++it) {
+                drop_slot(*it);
+            }
+        }
+        terminate(mir::Br{join});
+        switch_to(join);
+        return out ? load(*out) : Operand::imm_of(0, Ty::void_());
     }
 
     // Whether the Optional at `at` holds a value.

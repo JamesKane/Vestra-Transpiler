@@ -109,11 +109,15 @@ copy glue are per-type functions).
 is wanted is wrapped): `??`, `if let` (a borrowed binding), `!`, `== nil`,
 `match` on `.some(p)` / `.none`, `?.` on a field, `take()` and `put(v)`;
 the pointer niche waits for a pointer-like type (`Ptr`, `Box`) to lower.
+`throws(E)` returns a Result enum `{ ok(T), err(E) }`: `throw`, `try`
+(to the innermost `do`'s handler, or out of the function, dropping what is
+open), `try?`, `try!`, and `do { … } catch e { … }` with a `where` guard
+that passes the error on; methods throw too.
 An enum's layout is provisional: the tag, then every case's payload side
 by side; a union layout and the `T?` niche wait for a layout calculator.
 Anything else, and any build with imports or `--no-libc`, is reported as
-not lowered yet. Next in 3.2:
-`throws`; a struct across the C ABI, `@repr`,
+not lowered yet. Next in 3.2: the tagged
+union's overlapping layout; a struct across the C ABI, `@repr`,
 `deinit` and `derive` are reported. Next in 3.1:
 a Vec of Vecs, `for` over an iterator, a
 float splice (printf can't match std::format's shortest form), 128-bit constants past the Int64 range, `for` over a `Vec` or an

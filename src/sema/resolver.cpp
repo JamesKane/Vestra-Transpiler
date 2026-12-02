@@ -83,6 +83,13 @@ const Symbol* Resolution::let_symbol(const ast::IfExpr* i) const {
 void Resolution::set_let_symbol(const ast::IfExpr* i, const Symbol* sym) {
     let_symbols_[i] = sym;
 }
+const Symbol* Resolution::catch_symbol(const ast::DoCatchExpr* dc) const {
+    auto it = catch_symbols_.find(dc);
+    return it == catch_symbols_.end() ? nullptr : it->second;
+}
+void Resolution::set_catch_symbol(const ast::DoCatchExpr* dc, const Symbol* sym) {
+    catch_symbols_[dc] = sym;
+}
 const std::string* Resolution::qualified_name_of(const ast::Expr* e) const {
     auto it = qualified_names_.find(e);
     return it == qualified_names_.end() ? nullptr : &it->second;
