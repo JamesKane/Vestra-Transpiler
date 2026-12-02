@@ -201,7 +201,7 @@ func mapNew() using Alloc -> Value {
 // Functional insert: copy the backing map, bind an owned-String key to `val`, and
 // return the new map value. The key is copied (`strOf`) so the map owns its bytes.
 func putInto(_ m: HashMap[String, Value], _ k: Str, _ val: Value) using Alloc -> Value {
-    var dup: HashMap[String, Value] = m
+    var dup: HashMap[String, Value] = copy m
     dup.set(strOf(k), val)
     return Value.map(dup)
 }
@@ -333,8 +333,8 @@ func pushVal(_ lv: Value, _ v: Value) using Alloc -> Value {
 }
 
 func pushInto(_ xs: Vec[Value], _ v: Value) using Alloc -> Value {
-    var dup: Vec[Value] = xs
-    dup.push(v)
+    var dup: Vec[Value] = copy xs
+    dup.push(copy v)
     return Value.list(dup)
 }
 
@@ -351,7 +351,7 @@ func concatVal(_ av: Value, _ bv: Value) using Alloc -> Value {
 }
 
 func concatInto(_ a: Vec[Value], _ b: Vec[Value]) using Alloc -> Value {
-    var dup: Vec[Value] = a
+    var dup: Vec[Value] = copy a
     var i: Int = 0
     while i < b.len() {
         dup.push(b.get(i) ?? Value.int(0))
@@ -386,7 +386,7 @@ func sortVal(_ lv: Value) using Alloc -> Value {
 }
 
 func sortInto(_ xs: Vec[Value]) using Alloc -> Value {
-    var dup: Vec[Value] = xs
+    var dup: Vec[Value] = copy xs
     let n = dup.len()
     var i: Int = 0
     while i < n {

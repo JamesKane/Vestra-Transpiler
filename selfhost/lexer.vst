@@ -475,7 +475,7 @@ func eatC(_ l: inout Lex, _ expected: Char) -> Bool {
 // so the next newline knows whether to continue the statement.
 func emitTok(_ toks: inout Vec[Token], _ l: inout Lex, _ k: TokKind, _ start: Int) using Alloc {
     let bin = isBinOp(k)
-    toks.push(Token(kind: k, text: l.src.slice(start, l.pos)))
+    toks.push(Token(kind: copy k, text: l.src.slice(start, l.pos)))
     l.prevOp = bin
 }
 
@@ -732,7 +732,7 @@ func scanChar(_ toks: inout Vec[Token], _ l: inout Lex, _ start: Int) using Allo
 
 // The main scan loop: skip trivia, dispatch on the first char, append Eof.
 func tokenize(_ src: Str) using Alloc -> Vec[Token] {
-    var l = Lex(src: src, pos: 0, depth: 0, prevOp: false)
+    var l = Lex(src: copy src, pos: 0, depth: 0, prevOp: false)
     var toks: Vec[Token] = Vec.new()
     var splices: Vec[Int] = Vec.new()
     while !atEndL(l) {
@@ -846,7 +846,7 @@ func tokenize(_ src: Str) using Alloc -> Vec[Token] {
 func finish(_ toks: inout Vec[Token], _ l: inout Lex) using Alloc -> Vec[Token] {
     let n = l.src.len()
     toks.push(Token(kind: TokKind.eof, text: l.src.slice(n, n)))
-    return toks
+    return copy toks
 }
 
 func main() -> Int32 {

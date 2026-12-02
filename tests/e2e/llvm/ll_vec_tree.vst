@@ -20,7 +20,7 @@ struct Grove {
 }
 
 func node(_ l: Str) using Alloc -> Node {
-    return Node(label: l, kids: Vec.new())
+    return Node(label: copy l, kids: Vec.new())
 }
 
 func count(_ n: Node) -> Int64 {

@@ -12,13 +12,13 @@ enum Pair2[T] {
             case .two(let a, let b): a
         }
     }
-    func orElse(_ d: T) -> T { return d }
+    func orElse(_ d: T) -> T { return copy d }
 }
 
 struct Cell[T] {
     var v: T
     func get() -> T { return self.v }
-    func replaced(_ x: T) -> Cell[T] { return Cell(v: x) }
+    func replaced(_ x: T) -> Cell[T] { return Cell(v: copy x) }
 }
 
 func main() using Log, Alloc -> Int32 {

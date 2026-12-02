@@ -481,7 +481,7 @@ func eatC(_ l: inout Lex, _ expected: Char) -> Bool {
 // so the next newline knows whether to continue the statement.
 func emitTok(_ toks: inout Vec[Token], _ l: inout Lex, _ k: TokKind, _ start: Int) using Alloc {
     let bin = isBinOp(k)
-    toks.push(Token(kind: k, text: l.src.slice(start, l.pos)))
+    toks.push(Token(kind: copy k, text: l.src.slice(start, l.pos)))
     l.prevOp = bin
 }
 
@@ -738,7 +738,7 @@ func scanChar(_ toks: inout Vec[Token], _ l: inout Lex, _ start: Int) using Allo
 
 // The main scan loop: skip trivia, dispatch on the first char, append Eof.
 func tokenize(_ src: Str) using Alloc -> Vec[Token] {
-    var l = Lex(src: src, pos: 0, depth: 0, prevOp: false)
+    var l = Lex(src: copy src, pos: 0, depth: 0, prevOp: false)
     var toks: Vec[Token] = Vec.new()
     var splices: Vec[Int] = Vec.new()
     while !atEndL(l) {
@@ -852,7 +852,7 @@ func tokenize(_ src: Str) using Alloc -> Vec[Token] {
 func finish(_ toks: inout Vec[Token], _ l: inout Lex) using Alloc -> Vec[Token] {
     let n = l.src.len()
     toks.push(Token(kind: TokKind.eof, text: l.src.slice(n, n)))
-    return toks
+    return copy toks
 }
 
 // ===========================================================================
@@ -970,8 +970,8 @@ struct BP {
 
 // ----- small constructors / helpers ----------------------------------------
 func own(_ s: Str) using Alloc -> String { var r: String = ""; r.append(s); return r }
-func bE(_ e: Nd) using Alloc -> Vec[Nd] { var v: Vec[Nd] = Vec.new(); v.push(e); return v }
-func bT(_ t: Nd) using Alloc -> Vec[Nd] { var v: Vec[Nd] = Vec.new(); v.push(t); return v }
+func bE(_ e: Nd) using Alloc -> Vec[Nd] { var v: Vec[Nd] = Vec.new(); v.push(copy e); return v }
+func bT(_ t: Nd) using Alloc -> Vec[Nd] { var v: Vec[Nd] = Vec.new(); v.push(copy t); return v }
 func noE() using Alloc -> Vec[Nd] { var v: Vec[Nd] = Vec.new(); return v }
 func noT() using Alloc -> Vec[Nd] { var v: Vec[Nd] = Vec.new(); return v }
 func errE() using Alloc -> Nd { return Nd.ident("?") }
@@ -1443,7 +1443,7 @@ func boundsFor(_ name: String, _ bounds: Vec[Nd], _ wheres: Vec[Nd]) using Alloc
 func appendWhereBounds(_ name: String, _ entry: Nd, _ nb: inout Vec[Nd]) using Alloc {
     match entry {
         case .genType(let wname, let wbounds): appendIfMatch(name, wname, wbounds, &nb)
-        default: nb.push(entry)
+        default: nb.push(copy entry)
     }
 }
 
@@ -1750,7 +1750,7 @@ func parseStmt(_ p: inout Ps) using Alloc -> Nd {
     return Nd.exprS(bE(e))
 }
 
-func bP(_ x: Nd) using Alloc -> Vec[Nd] { var v: Vec[Nd] = Vec.new(); v.push(x); return v }
+func bP(_ x: Nd) using Alloc -> Vec[Nd] { var v: Vec[Nd] = Vec.new(); v.push(copy x); return v }
 
 func firstCharLower(_ s: Str) -> Bool {
     let c = s.charAt(0) ?? ' '
@@ -2288,7 +2288,7 @@ func parseIf(_ p: inout Ps) using Alloc -> Nd {
 }
 
 func parsePostfix(_ p: inout Ps, _ start: Nd) using Alloc -> Nd {
-    var lhs = start
+    var lhs = copy start
     var go: Bool = true
     while go {
         if isKind(p, TokKind.lparen) {
@@ -3422,16 +3422,16 @@ func tyPushCaseFieldTyped(_ env: inout TyEnv, _ enumName: String, _ cn: String, 
 }
 
 func tyPushCaseFieldRow(_ env: inout TyEnv, _ enumName: String, _ cn: String, _ idx: Int, _ label: String, _ sp: String) using Alloc {
-    env.ecfEnum.push(enumName)
-    env.ecfCase.push(cn)
+    env.ecfEnum.push(copy enumName)
+    env.ecfCase.push(copy cn)
     env.ecfIdx.push(idx)
-    env.ecfName.push(label)
-    env.ecfTy.push(sp)
+    env.ecfName.push(copy label)
+    env.ecfTy.push(copy sp)
 }
 
 func tyPushCase(_ env: inout TyEnv, _ enumName: String, _ cn: String, _ arity: Int) using Alloc {
-    env.ecEnum.push(enumName)
-    env.ecName.push(cn)
+    env.ecEnum.push(copy enumName)
+    env.ecName.push(copy cn)
     env.ecArity.push(arity)
 }
 
@@ -3572,10 +3572,10 @@ func tyPushMethodParam(_ env: inout TyEnv, _ owner: String, _ name: String, _ id
 }
 
 func tyPushMethodParamRow(_ env: inout TyEnv, _ owner: String, _ name: String, _ idx: Int, _ tn: Nd) using Alloc {
-    env.mpOwner.push(owner)
-    env.mpName.push(name)
+    env.mpOwner.push(copy owner)
+    env.mpName.push(copy name)
     env.mpIdx.push(idx)
-    env.mpTyNode.push(tn)
+    env.mpTyNode.push(copy tn)
 }
 
 func tyMethodParamTypeNode(_ env: inout TyEnv, _ owner: Str, _ mname: Str, _ idx: Int) using Alloc -> Nd {
@@ -3612,8 +3612,8 @@ func tyRecordField(_ env: inout TyEnv, _ structName: String, _ f: Nd) using Allo
 // Record a constructible field (`let`/`var`); embeds aren't set by label.
 func tyPushField(_ env: inout TyEnv, _ structName: String, _ kind: String, _ fname: String, _ fty: Vec[Nd]) using Alloc {
     if containsSub(kind, "embed") { return }
-    env.sFldStruct.push(structName)
-    env.sFldName.push(fname)
+    env.sFldStruct.push(copy structName)
+    env.sFldName.push(copy fname)
     env.sFldType.push(tyAnnSpelling(fty))
 }
 
@@ -3773,11 +3773,11 @@ func tyAnnNode(_ ty: Vec[Nd]) using Alloc -> Nd {
 }
 
 func tyPushParam(_ env: inout TyEnv, _ name: String, _ idx: Int, _ sp: String, _ tn: Nd, _ md: String) using Alloc {
-    env.pFn.push(name)
+    env.pFn.push(copy name)
     env.pIdx.push(idx)
-    env.pType.push(sp)
-    env.pTyNode.push(tn)
-    env.pMode.push(md)
+    env.pType.push(copy sp)
+    env.pTyNode.push(copy tn)
+    env.pMode.push(copy md)
 }
 
 func tyParamMode(_ env: inout TyEnv, _ name: Str, _ idx: Int) using Alloc -> String {
@@ -3944,7 +3944,7 @@ func tyAddParamSym(_ env: inout TyEnv, _ nm: String, _ ty: Vec[Nd]) using Alloc 
 func tyAddSym(_ env: inout TyEnv, _ name: String, _ ty: Vec[Nd]) using Alloc {
     let sp = tyAnnSpelling(ty)
     if !streq(sp, "") {
-        env.symName.push(name)
+        env.symName.push(copy name)
         env.symType.push(sp)
     }
 }
@@ -4320,7 +4320,7 @@ func tyCtorArgLabeled(_ env: inout TyEnv, _ structName: String, _ idx: Int, _ la
     let ft = tyFieldType(env, structName, label)
     let at = tyInferBoxed(env, val)
     if !tyAssignable(at, ft) { env.bad.push(tyFieldMsg(label, ft, at)) }
-    seen.push(label)
+    seen.push(copy label)
 }
 
 func tyCtorMissing(_ env: inout TyEnv, _ structName: String, _ seen: inout Vec[String]) using Alloc {
@@ -4602,7 +4602,7 @@ func tyInferTupleLit(_ env: inout TyEnv, _ elems: Vec[Nd]) using Alloc -> String
 // through — funcRet never carries the Task wrapper). Other prefixes stay
 // unknown.
 func tyInferPrefix(_ env: inout TyEnv, _ kw: Str, _ inner: Vec[Nd]) using Alloc -> String {
-    if streq(kw, "try ") || streq(kw, "try! ") { return tyInferBoxed(env, inner) }
+    if streq(kw, "try ") || streq(kw, "try! ") || streq(kw, "copy ") { return tyInferBoxed(env, inner) }
     if streq(kw, "try? ") {
         var t: String = tyInferBoxed(env, inner)
         if streq(t, "") { return own("") }
@@ -4624,7 +4624,7 @@ func tySpawnOf(_ t: String) using Alloc -> String {
 
 func tyAwaitOf(_ t: String) using Alloc -> String {
     if tyStartsWith(t, "Future[") { return tyBracketInner(t) }
-    return t
+    return copy t
 }
 
 // A match expression types as its first known-typed arm body — the same baseline
@@ -4863,8 +4863,8 @@ func tyNumResult(_ lt: String, _ rt: String, _ needInt: Bool) using Alloc -> Str
     if needInt { lok = tyIsInt(lt) }
     if !lok { return own("") }
     if !tyReqMatch(lt, rt) { return own("") }
-    if streq(lt, "Int") || streq(lt, "UInt") { return rt }
-    return lt
+    if streq(lt, "Int") || streq(lt, "UInt") { return copy rt }
+    return copy lt
 }
 
 // The self-host AST spells both prefix logical-not `!x` and postfix force-unwrap
@@ -5256,7 +5256,7 @@ func tyMethodRet(_ env: inout TyEnv, _ owner: String, _ name: String) using Allo
                 if let mn = env.mName.get(i) {
                     if streq(mn, name) {
                         let r = env.mRet.get(i) ?? own("")
-                        if streq(r, "Self") { return owner }
+                        if streq(r, "Self") { return copy owner }
                         return r
                     }
                 }
@@ -5347,7 +5347,7 @@ func tyVecTSpelling(_ len: String, _ elem: Vec[Nd]) using Alloc -> String {
 }
 
 func tyNamedSpelling(_ path: String, _ hasG: Bool, _ args: Vec[Nd]) using Alloc -> String {
-    var s: String = path
+    var s: String = copy path
     if hasG && args.len() > 0 {
         s.append("[")
         var i: Int = 0
@@ -5769,7 +5769,7 @@ func tyComputeMoveOnly(_ env: inout TyEnv) using Alloc {
 func tyMarkMoveOnly(_ env: inout TyEnv, _ owner: String, _ t: String) using Alloc -> Bool {
     if tyInMoveOnly(env, owner) { return false }
     if !tyIsMoveOnly(env, t) { return false }
-    env.moveOnly.push(owner)
+    env.moveOnly.push(copy owner)
     return true
 }
 
@@ -9160,7 +9160,7 @@ func pushCondHoist(_ env: inout TyEnv, _ node: Nd, _ tyB: Vec[Nd]) using Alloc {
     env.tryN = env.tryN + 1
     env.condUse = own(nm)
     env.hoistName.push(nm)
-    env.hoistExpr.push(node)
+    env.hoistExpr.push(copy node)
     env.hoistKind.push(true)
     while env.condTy.len() > 0 { let _ = env.condTy.pop() }
     if tyB.len() > 0 { env.condTy.push(tyB.get(0) ?? Nd.wildcard) }
@@ -10370,8 +10370,8 @@ func calleeIsNew(_ callee: Vec[Nd]) using Alloc -> Bool {
 
 func tyAddSymSpelling(_ env: inout TyEnv, _ name: String, _ sp: String) using Alloc {
     if !streq(sp, "") {
-        env.symName.push(name)
-        env.symType.push(sp)
+        env.symName.push(copy name)
+        env.symType.push(copy sp)
     }
 }
 
@@ -13704,7 +13704,7 @@ func baseCallThrows(_ env: inout TyEnv, _ base: Vec[Nd]) using Alloc -> Nd {
 
 func vecElemOrEmpty(_ n: Nd) using Alloc -> Vec[Nd] {
     var b: Vec[Nd] = Vec.new()
-    if !isWildcardNode(n) { b.push(n) }
+    if !isWildcardNode(n) { b.push(copy n) }
     return b
 }
 
@@ -15346,7 +15346,7 @@ func rwDeclName(_ m: QMap, _ d: Nd) using Alloc -> Nd {
 }
 
 func rwUnit(_ m: QMap, _ u: NUnit) using Alloc -> NUnit {
-    if m.keys.len() == 0 { return u }
+    if m.keys.len() == 0 { return copy u }
     return NUnit(hasMod: u.hasMod, modPath: own(u.modPath), imports: ndsCopy(u.imports), decls: rwV(m, 1, u.decls))
 }
 

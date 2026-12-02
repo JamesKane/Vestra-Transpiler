@@ -11,7 +11,7 @@ struct Box2 {
 }
 
 func identity[T](_ x: T) -> T {
-    return x
+    return copy x
 }
 
 func pick[T, U](_ a: T, _ b: U, _ takeFirst: Bool) -> Int32 {
@@ -24,7 +24,7 @@ func firstOf[T](_ xs: Vec[T]) -> T? {
 }
 
 func swallow[T](_ x: T) {
-    let y = x
+    let y = copy x
 }
 
 func useThem() -> Int32 {

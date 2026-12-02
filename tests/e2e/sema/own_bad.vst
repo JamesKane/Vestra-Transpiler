@@ -7,23 +7,23 @@ struct Wrap { var s: String }
 func readLen(_ x: String) -> Int32 { return 0 }
 func consume(_ x: sink String) -> Int32 { return 0 }
 
-func useAfterMove(_ s: String) -> Int32 {
+func useAfterMove(_ s: sink String) -> Int32 {
     let c: String = s    // moves s
     return readLen(s)    // use of s after move
 }
 
-func doubleMove(_ s: String) -> Int32 {
+func doubleMove(_ s: sink String) -> Int32 {
     let a: String = s    // moves s
     let b: String = s    // use after move, then already moved
     return 0
 }
 
-func viaSink(_ s: String) -> Int32 {
+func viaSink(_ s: sink String) -> Int32 {
     let n: Int32 = consume(s)  // sink parameter consumes s
     return readLen(s)          // use after move
 }
 
-func viaConstructor(_ s: String) -> Int32 {
+func viaConstructor(_ s: sink String) -> Int32 {
     let w: Wrap = Wrap(s: s)   // construction moves s in
     return readLen(s)          // use after move
 }

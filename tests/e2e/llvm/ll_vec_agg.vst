@@ -41,7 +41,7 @@ struct Box {
 func item(_ n: Str, _ x: Int32) using Alloc -> Item {
     var tags: Vec[String] = Vec.new()
     tags.push(copy n)
-    return Item(name: n, tags: tags, at: Point(x: x, y: 0))
+    return Item(name: copy n, tags: tags, at: Point(x: x, y: 0))
 }
 
 func show(_ m: Msg) using Alloc -> String {

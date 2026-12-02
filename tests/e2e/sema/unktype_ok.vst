@@ -8,11 +8,11 @@ struct Box[T] {
 
 opaque type Id = Int32
 
-func usesId(_ h: Id) -> Id { return h }
+func usesId(_ h: Id) -> Id { return copy h }
 
 func f[U](_ x: U, _ v: Vec[Int32]) -> U {
-    let w: Vec[Int32] = v
-    let y: U = x
+    let w: Vec[Int32] = copy v
+    let y: U = copy x
     return y
 }
 

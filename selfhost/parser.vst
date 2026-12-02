@@ -485,7 +485,7 @@ func eatC(_ l: inout Lex, _ expected: Char) -> Bool {
 // so the next newline knows whether to continue the statement.
 func emitTok(_ toks: inout Vec[Token], _ l: inout Lex, _ k: TokKind, _ start: Int) using Alloc {
     let bin = isBinOp(k)
-    toks.push(Token(kind: k, text: l.src.slice(start, l.pos)))
+    toks.push(Token(kind: copy k, text: l.src.slice(start, l.pos)))
     l.prevOp = bin
 }
 
@@ -742,7 +742,7 @@ func scanChar(_ toks: inout Vec[Token], _ l: inout Lex, _ start: Int) using Allo
 
 // The main scan loop: skip trivia, dispatch on the first char, append Eof.
 func tokenize(_ src: Str) using Alloc -> Vec[Token] {
-    var l = Lex(src: src, pos: 0, depth: 0, prevOp: false)
+    var l = Lex(src: copy src, pos: 0, depth: 0, prevOp: false)
     var toks: Vec[Token] = Vec.new()
     var splices: Vec[Int] = Vec.new()
     while !atEndL(l) {
@@ -856,7 +856,7 @@ func tokenize(_ src: Str) using Alloc -> Vec[Token] {
 func finish(_ toks: inout Vec[Token], _ l: inout Lex) using Alloc -> Vec[Token] {
     let n = l.src.len()
     toks.push(Token(kind: TokKind.eof, text: l.src.slice(n, n)))
-    return toks
+    return copy toks
 }
 
 // ===========================================================================
@@ -971,8 +971,8 @@ struct BP {
 
 // ----- small constructors / helpers ----------------------------------------
 func own(_ s: Str) using Alloc -> String { var r: String = ""; r.append(s); return r }
-func bE(_ e: Nd) using Alloc -> Vec[Nd] { var v: Vec[Nd] = Vec.new(); v.push(e); return v }
-func bT(_ t: Nd) using Alloc -> Vec[Nd] { var v: Vec[Nd] = Vec.new(); v.push(t); return v }
+func bE(_ e: Nd) using Alloc -> Vec[Nd] { var v: Vec[Nd] = Vec.new(); v.push(copy e); return v }
+func bT(_ t: Nd) using Alloc -> Vec[Nd] { var v: Vec[Nd] = Vec.new(); v.push(copy t); return v }
 func noE() using Alloc -> Vec[Nd] { var v: Vec[Nd] = Vec.new(); return v }
 func noT() using Alloc -> Vec[Nd] { var v: Vec[Nd] = Vec.new(); return v }
 func errE() using Alloc -> Nd { return Nd.ident("?") }
@@ -1401,7 +1401,7 @@ func boundsFor(_ name: String, _ bounds: Vec[Nd], _ wheres: Vec[Nd]) using Alloc
 func appendWhereBounds(_ name: String, _ entry: Nd, _ nb: inout Vec[Nd]) using Alloc {
     match entry {
         case .genType(let wname, let wbounds): appendIfMatch(name, wname, wbounds, &nb)
-        default: nb.push(entry)
+        default: nb.push(copy entry)
     }
 }
 
@@ -1690,7 +1690,7 @@ func parseStmt(_ p: inout Ps) using Alloc -> Nd {
     return Nd.exprS(bE(e))
 }
 
-func bP(_ x: Nd) using Alloc -> Vec[Nd] { var v: Vec[Nd] = Vec.new(); v.push(x); return v }
+func bP(_ x: Nd) using Alloc -> Vec[Nd] { var v: Vec[Nd] = Vec.new(); v.push(copy x); return v }
 
 func firstCharLower(_ s: Str) -> Bool {
     let c = s.charAt(0) ?? ' '
@@ -2216,7 +2216,7 @@ func parseIf(_ p: inout Ps) using Alloc -> Nd {
 }
 
 func parsePostfix(_ p: inout Ps, _ start: Nd) using Alloc -> Nd {
-    var lhs = start
+    var lhs = copy start
     var go: Bool = true
     while go {
         if isKind(p, TokKind.lparen) {

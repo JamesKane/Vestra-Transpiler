@@ -52,7 +52,7 @@ func emptyPair(_ n: Int32) -> (Node, Int32) {
 }
 
 func copies(_ s: String, _ xs: Vec[Int32]) -> Int {
-    let t = s
-    let ys = xs
+    let t = copy s
+    let ys = copy xs
     return t.len() + ys.len()
 }

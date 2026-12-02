@@ -16,7 +16,7 @@ func okTrivial(_ n: Int32) -> Int32 {
     return n
 }
 
-func okDistinct(_ a: String, _ b: String) -> Int32 {
+func okDistinct(_ a: sink String, _ b: sink String) -> Int32 {
     let x: String = a        // moves a
     let y: String = b        // moves b: independent of a
     return 0

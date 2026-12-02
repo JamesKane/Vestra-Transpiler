@@ -4,9 +4,9 @@
 struct Hold {
     var s: Span[Int32]
 }
-func id(_ s: Span[Int32]) -> Span[Int32] { return s }
+func id(_ s: Span[Int32]) -> Span[Int32] { return copy s }
 func param(_ a: [4]Int32) -> Span[Int32] {
-    return a
+    return copy a
 }
 func passThrough(_ s: Span[Int32]) -> Span[Int32] {
     return id(s)

@@ -46,7 +46,7 @@ func describe(_ o: Int32?) -> Int32 {
 }
 
 func user(_ n: Str, _ age: Int32?) using Alloc -> User {
-    return User(name: n, age: age, home: nil, buddy: nil)
+    return User(name: copy n, age: copy age, home: nil, buddy: nil)
 }
 
 func main() using Log, Alloc -> Int32 {

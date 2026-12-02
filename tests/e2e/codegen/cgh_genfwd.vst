@@ -8,11 +8,11 @@ struct S {
 
 func outer[T](_ x: T) -> T { return pick(x, x) }
 
-func pick[T](_ x: T, _ y: T) -> T { return x }
+func pick[T](_ x: T, _ y: T) -> T { return copy x }
 
 func least[T: Comparable](_ a: T, _ b: T) -> T {
-    if a < b { return a }
-    return b
+    if a < b { return copy a }
+    return copy b
 }
 
 func main() using Log, Alloc -> Int32 {

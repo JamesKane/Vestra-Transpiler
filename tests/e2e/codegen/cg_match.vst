@@ -21,7 +21,7 @@ func label(_ d: Dir) -> Str {
   }
 }
 func viaLocal(_ d: Dir) -> Int32 {
-  let e = d
+  let e = copy d
   return match e {
     case .north: 1
     case .south: 2

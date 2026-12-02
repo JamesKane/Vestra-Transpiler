@@ -52,7 +52,7 @@ func cold(_ x: Int32) -> Int32 { return x - 1 }
 func hinted(_ x: Int32) -> Int32 { return x * 2 }
 
 @inline(.always)
-func ident[T](_ v: T) -> T { return v }
+func ident[T](_ v: T) -> T { return copy v }
 
 @panic_handler
 func onPanic(_ message: Str, _ file: StrConst, _ line: Int) -> Never {

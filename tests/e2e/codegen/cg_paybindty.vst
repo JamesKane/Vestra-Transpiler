@@ -12,7 +12,7 @@ enum Value {
 }
 
 func mkString(_ s: Str) using Alloc -> String {
-    let t: String = s
+    let t: String = copy s
     return t
 }
 

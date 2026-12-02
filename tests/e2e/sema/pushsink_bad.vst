@@ -1,20 +1,20 @@
 // §18 `Vec.push(_ x: sink T)` takes its value. The bootstrap borrowed it, so
 // a pushed String could be used, or pushed again, after the push.
 
-func twice(_ s: String) using Alloc -> Int {
+func twice(_ s: sink String) using Alloc -> Int {
     var xs: Vec[String] = Vec.new()
     xs.push(s)
     xs.push(s)
     return xs.len()
 }
 
-func after(_ s: String) using Alloc -> Int {
+func after(_ s: sink String) using Alloc -> Int {
     var xs: Vec[String] = Vec.new()
     xs.push(s)
     return s.len()
 }
 
-func looped(_ s: String) using Alloc -> Int {
+func looped(_ s: sink String) using Alloc -> Int {
     var xs: Vec[String] = Vec.new()
     var i: Int = 0
     while i < 3 {

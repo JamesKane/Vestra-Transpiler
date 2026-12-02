@@ -21,8 +21,8 @@ opaque type Id = UInt32
 derive(Eq, Ord) for Id
 
 func biggest[T: Ord](_ a: T, _ b: T) -> T {
-    if a > b { return a }
-    return b
+    if a > b { return copy a }
+    return copy b
 }
 
 func flag(_ c: Bool) -> Int32 {

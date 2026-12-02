@@ -1,0 +1,31 @@
+// §19.2 a `read` or `inout` parameter is the caller's value: moving it (to a `sink` parameter, into a `let` or `var`, by `return`, into a constructor) is rejected, as moving one of its fields is; only a Trivial value copies implicitly.
+
+struct Wrap { var s: String }
+
+func take(_ s: sink String) -> Int64 { return s.len() }
+
+func toSink(_ s: String) -> Int64 { return take(s) }
+
+func toLet(_ s: String) -> Int64 {
+    let t = s
+    return t.len()
+}
+
+func toVar(_ s: inout String) -> Int64 {
+    var t: String = s
+    return t.len()
+}
+
+func byReturn(_ s: String) -> String { return s }
+
+func intoCtor(_ s: String) -> Wrap { return Wrap(s: s) }
+
+func generic[T](_ x: T) -> T { return x }
+
+func pushed(_ s: String) using Alloc -> Int {
+    var xs: Vec[String] = Vec.new()
+    xs.push(s)
+    return xs.len()
+}
+
+func main() -> Int32 { return 0 }

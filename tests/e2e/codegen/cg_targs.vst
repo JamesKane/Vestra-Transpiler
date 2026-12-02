@@ -3,8 +3,8 @@
 // would infer (`id[String]("s")` takes a String, not the literal's StrConst).
 // They lower to C++ template arguments.
 
-func id[T](_ x: T) -> T { return x }
-func pair[A, B](_ a: A, _ b: B) -> A { return a }
+func id[T](_ x: T) -> T { return copy x }
+func pair[A, B](_ a: A, _ b: B) -> A { return copy a }
 
 func main() using Log, Alloc -> Int32 {
     let a = id[Int64](7)

@@ -8,7 +8,7 @@ enum K {
 
 func fill(_ xs: inout Vec[Str], _ k: K, _ w: Str) using Alloc {
     match k {
-        case .a: xs.push(w)
+        case .a: xs.push(copy w)
         default: xs.push("lit")
     }
 }
@@ -26,5 +26,5 @@ func local(_ k: K) using Alloc -> Int {
 func main() -> Int32 { return 0 }
 
 func bound(_ xs: inout Vec[Str], _ w: Str) using Alloc {
-    let u = xs.push(w)
+    let u = xs.push(copy w)
 }

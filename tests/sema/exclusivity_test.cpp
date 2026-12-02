@@ -215,7 +215,7 @@ std::string with_span(std::string body) {
 }  // namespace
 
 TEST_CASE("inout borrow of a split half conflicts with inout borrow of the parent") {
-    auto r = check(with_span("func bad(_ s: MutSpan[Int32]) {\n"
+    auto r = check(with_span("func bad(_ s: sink MutSpan[Int32]) {\n"
                              "    var sv = s\n"
                              "    let (lo, hi) = sv.split(at: 2)\n"
                              "    var lov = lo\n"
@@ -237,7 +237,7 @@ TEST_CASE("the two halves of a split are disjoint and borrow independently") {
 }
 
 TEST_CASE("an alias of a split half inherits its parent provenance") {
-    auto r = check(with_span("func bad(_ s: MutSpan[Int32]) {\n"
+    auto r = check(with_span("func bad(_ s: sink MutSpan[Int32]) {\n"
                              "    var sv = s\n"
                              "    let (lo, hi) = sv.split(at: 2)\n"
                              "    var alias = lo\n"
@@ -275,7 +275,7 @@ TEST_CASE("a mutating Vec method aliasing its argument is an exclusivity error")
     // `n.kids.push(n)` borrows the receiver `n.kids` inout while reading `n` as
     // the pushed argument; `n` contains `n.kids`, so the two overlap.
     auto r = check("struct Node { var kids: Vec[Node]\n var id: Int32 }\n"
-                   "func grow(_ n: inout Node) using Alloc {\n"
+                   "func grow(_ n: sink Node) using Alloc {\n"
                    "    n.kids.push(n)\n"
                    "}\n");
     CHECK(r.error_count >= 1);
@@ -285,7 +285,7 @@ TEST_CASE("a mutating Vec method aliasing its argument is an exclusivity error")
 TEST_CASE("a mutating Vec method with a disjoint argument is clean") {
     // Distinct roots (`n.kids` receiver, `child` argument) — no overlap.
     CHECK(check("struct Node { var kids: Vec[Node]\n var id: Int32 }\n"
-                "func grow(_ n: inout Node, _ child: Node) using Alloc {\n"
+                "func grow(_ n: inout Node, _ child: sink Node) using Alloc {\n"
                 "    n.kids.push(child)\n"
                 "}\n")
               .error_count

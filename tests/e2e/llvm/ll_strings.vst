@@ -6,7 +6,7 @@ func pick(_ loud: Bool) -> StrConst {
     return if loud { "LOUD" } else { "quiet" }
 }
 
-func echo(_ s: Str) -> Str { return s }
+func echo(_ s: Str) -> Str { return copy s }
 
 func show(_ label: StrConst, _ s: Str) using Log {
     print(label)

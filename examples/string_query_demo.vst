@@ -67,7 +67,7 @@ func afterDot(_ s: Str) -> Str {
     if let dot = s.find(".") {
         return s.slice(dot + 1, s.len())
     }
-    return s
+    return copy s
 }
 
 // The same queries run against an *owned* `String` receiver, proving the

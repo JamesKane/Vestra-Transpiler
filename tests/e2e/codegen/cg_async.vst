@@ -36,7 +36,7 @@ async func stop(_ x: Int32) {
 }
 
 async func label(_ s: String, _ n: Int32) -> String {
-    return s
+    return copy s
 }
 
 async func awaitVoidSpawn(_ x: Int32) -> Int32 {

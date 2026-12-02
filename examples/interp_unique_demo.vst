@@ -242,7 +242,7 @@ func mapNew() using Alloc -> Value {
 // Functional insert: copy the backing map, bind an owned-String key to `val`, and
 // return the new map value. The key is copied (`strOf`) so the map owns its bytes.
 func putInto(_ m: HashMap[String, Value], _ k: Str, _ val: Value) using Alloc -> Value {
-    var dup: HashMap[String, Value] = m
+    var dup: HashMap[String, Value] = copy m
     dup.set(strOf(k), val)
     return Value.map(dup)
 }
@@ -503,7 +503,7 @@ func setVal(_ lv: Value, _ i: Int, _ v: Value) using Alloc -> Value {
 }
 
 func setInto(_ xs: Vec[Value], _ i: Int, _ v: Value) using Alloc -> Value {
-    var dup: Vec[Value] = xs
+    var dup: Vec[Value] = copy xs
     if i >= 0 && i < dup.len() {
         dup.set(i, v)
     }
@@ -636,8 +636,8 @@ func pushVal(_ lv: Value, _ v: Value) using Alloc -> Value {
 }
 
 func pushInto(_ xs: Vec[Value], _ v: Value) using Alloc -> Value {
-    var dup: Vec[Value] = xs
-    dup.push(v)
+    var dup: Vec[Value] = copy xs
+    dup.push(copy v)
     return Value.list(dup)
 }
 
@@ -654,7 +654,7 @@ func concatVal(_ av: Value, _ bv: Value) using Alloc -> Value {
 }
 
 func concatInto(_ a: Vec[Value], _ b: Vec[Value]) using Alloc -> Value {
-    var dup: Vec[Value] = a
+    var dup: Vec[Value] = copy a
     var i: Int = 0
     while i < b.len() {
         dup.push(b.get(i) ?? Value.int(0))
@@ -689,7 +689,7 @@ func sortVal(_ lv: Value) using Alloc -> Value {
 }
 
 func sortInto(_ xs: Vec[Value]) using Alloc -> Value {
-    var dup: Vec[Value] = xs
+    var dup: Vec[Value] = copy xs
     let n = dup.len()
     var i: Int = 0
     while i < n {
@@ -1118,7 +1118,7 @@ func mapListInto(_ ts: Vec[Token], _ xs: Vec[Value], _ fname: Str,
 func keyOf(_ ts: Vec[Token], _ fname: Str, _ elem: Value,
            _ fparams: HashMap[Str, Vec[Str]], _ fbody: HashMap[Str, Int]) using Alloc -> Value {
     var callArgs: Vec[Value] = Vec.new()
-    callArgs.push(elem)
+    callArgs.push(copy elem)
     return callFunc(ts, fname, callArgs, fparams, fbody)
 }
 
@@ -1137,7 +1137,7 @@ func sortByVal(_ ts: Vec[Token], _ lv: Value, _ fnv: Value,
 
 func sortByInto(_ ts: Vec[Token], _ xs: Vec[Value], _ fname: Str,
                 _ fparams: HashMap[Str, Vec[Str]], _ fbody: HashMap[Str, Int]) using Alloc -> Value {
-    var dup: Vec[Value] = xs
+    var dup: Vec[Value] = copy xs
     let n = dup.len()
     var i: Int = 0
     while i < n {
@@ -1243,7 +1243,7 @@ func updateVal(_ ts: Vec[Token], _ mv: Value, _ kv: Value, _ fnv: Value,
 
 func updateInto(_ ts: Vec[Token], _ m: HashMap[String, Value], _ k: Str, _ fname: Str,
                 _ fparams: HashMap[Str, Vec[Str]], _ fbody: HashMap[Str, Int]) using Alloc -> Value {
-    var dup: HashMap[String, Value] = m
+    var dup: HashMap[String, Value] = copy m
     var callArgs: Vec[Value] = Vec.new()
     callArgs.push(dup.get(k) ?? Value.int(0))
     let updated: Value = callFunc(ts, fname, callArgs, fparams, fbody)
@@ -1264,7 +1264,7 @@ func mergeVal(_ av: Value, _ bv: Value) using Alloc -> Value {
 }
 
 func mergeInto(_ a: HashMap[String, Value], _ b: HashMap[String, Value]) using Alloc -> Value {
-    var dup: HashMap[String, Value] = a
+    var dup: HashMap[String, Value] = copy a
     for (k, v) in b.entries() {
         dup.set(strOf(k), v)
     }
@@ -1413,7 +1413,7 @@ func reduceListVal(_ ts: Vec[Token], _ lv: Value, _ fnv: Value, _ init: Value,
 
 func reduceListInto(_ ts: Vec[Token], _ xs: Vec[Value], _ fname: Str, _ init: Value,
                     _ fparams: HashMap[Str, Vec[Str]], _ fbody: HashMap[Str, Int]) using Alloc -> Value {
-    var acc: Value = init
+    var acc: Value = copy init
     var i: Int = 0
     while i < xs.len() {
         var callArgs: Vec[Value] = Vec.new()

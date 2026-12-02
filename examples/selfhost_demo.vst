@@ -23,7 +23,7 @@ func trimCR(_ s: Str) -> Str {
     if s.endsWith("\r") {
         return s.slice(0, s.len() - 1)
     }
-    return s
+    return copy s
 }
 
 // Tabulate the words + integer sum of `content` and render the report.

@@ -45,8 +45,8 @@ func make(_ s: Str) using Alloc -> Msg {
 
 func listed(_ a: Str, _ b: Str) using Alloc -> Msg {
     var v: Vec[String] = Vec.new()
-    v.push(a)
-    v.push(b)
+    v.push(copy a)
+    v.push(copy b)
     return .list(v)
 }
 

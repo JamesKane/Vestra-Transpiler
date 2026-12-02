@@ -1,7 +1,7 @@
 // §18 `Vec.push` takes its value: `copy` keeps the original, a Copyable
 // value is copied anyway, and a value pushed last needs neither.
 
-func twice(_ s: String) using Alloc -> Int {
+func twice(_ s: sink String) using Alloc -> Int {
     var xs: Vec[String] = Vec.new()
     xs.push(copy s)
     xs.push(s)
@@ -15,7 +15,7 @@ func ints(_ n: Int32) using Alloc -> Int {
     return xs.len()
 }
 
-func looped(_ s: String) using Alloc -> Int {
+func looped(_ s: sink String) using Alloc -> Int {
     var xs: Vec[String] = Vec.new()
     var i: Int = 0
     while i < 3 {

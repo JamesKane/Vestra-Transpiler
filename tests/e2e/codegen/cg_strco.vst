@@ -13,7 +13,7 @@ func takeString(_ s: String) -> Int32 {
 }
 
 func retParam(_ s: Str) -> String {
-    return s
+    return copy s
 }
 
 func retLit() -> String {
@@ -21,11 +21,11 @@ func retLit() -> String {
 }
 
 func retString(_ s: String) -> String {
-    return s
+    return copy s
 }
 
 func bindAnn(_ s: Str) -> Int32 {
-    let t: String = s
+    let t: String = copy s
     return takeString(t)
 }
 
@@ -40,5 +40,5 @@ func viaArg(_ s: Str) -> Int32 {
 }
 
 func viaCtor(_ s: Str) -> Named {
-    return Named(name: s, tag: 1)
+    return Named(name: copy s, tag: 1)
 }

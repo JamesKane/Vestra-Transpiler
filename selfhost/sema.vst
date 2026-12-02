@@ -483,7 +483,7 @@ func eatC(_ l: inout Lex, _ expected: Char) -> Bool {
 // so the next newline knows whether to continue the statement.
 func emitTok(_ toks: inout Vec[Token], _ l: inout Lex, _ k: TokKind, _ start: Int) using Alloc {
     let bin = isBinOp(k)
-    toks.push(Token(kind: k, text: l.src.slice(start, l.pos)))
+    toks.push(Token(kind: copy k, text: l.src.slice(start, l.pos)))
     l.prevOp = bin
 }
 
@@ -740,7 +740,7 @@ func scanChar(_ toks: inout Vec[Token], _ l: inout Lex, _ start: Int) using Allo
 
 // The main scan loop: skip trivia, dispatch on the first char, append Eof.
 func tokenize(_ src: Str) using Alloc -> Vec[Token] {
-    var l = Lex(src: src, pos: 0, depth: 0, prevOp: false)
+    var l = Lex(src: copy src, pos: 0, depth: 0, prevOp: false)
     var toks: Vec[Token] = Vec.new()
     var splices: Vec[Int] = Vec.new()
     while !atEndL(l) {
@@ -854,7 +854,7 @@ func tokenize(_ src: Str) using Alloc -> Vec[Token] {
 func finish(_ toks: inout Vec[Token], _ l: inout Lex) using Alloc -> Vec[Token] {
     let n = l.src.len()
     toks.push(Token(kind: TokKind.eof, text: l.src.slice(n, n)))
-    return toks
+    return copy toks
 }
 
 // ===========================================================================
@@ -985,8 +985,8 @@ struct BP {
 
 // ----- small constructors / helpers ----------------------------------------
 func own(_ s: Str) using Alloc -> String { var r: String = ""; r.append(s); return r }
-func bE(_ e: Nd) using Alloc -> Vec[Nd] { var v: Vec[Nd] = Vec.new(); v.push(e); return v }
-func bT(_ t: Nd) using Alloc -> Vec[Nd] { var v: Vec[Nd] = Vec.new(); v.push(t); return v }
+func bE(_ e: Nd) using Alloc -> Vec[Nd] { var v: Vec[Nd] = Vec.new(); v.push(copy e); return v }
+func bT(_ t: Nd) using Alloc -> Vec[Nd] { var v: Vec[Nd] = Vec.new(); v.push(copy t); return v }
 func noE() using Alloc -> Vec[Nd] { var v: Vec[Nd] = Vec.new(); return v }
 func noT() using Alloc -> Vec[Nd] { var v: Vec[Nd] = Vec.new(); return v }
 func errE() using Alloc -> Nd { return Nd.ident("?") }
@@ -1497,7 +1497,7 @@ func boundsFor(_ name: String, _ bounds: Vec[Nd], _ wheres: Vec[Nd]) using Alloc
 func appendWhereBounds(_ name: String, _ entry: Nd, _ nb: inout Vec[Nd]) using Alloc {
     match entry {
         case .genType(let wname, let wbounds): appendIfMatch(name, wname, wbounds, &nb)
-        default: nb.push(entry)
+        default: nb.push(copy entry)
     }
 }
 
@@ -1797,7 +1797,7 @@ func parseStmt(_ p: inout Ps) using Alloc -> Nd {
     return Nd.exprS(bE(e))
 }
 
-func bP(_ x: Nd) using Alloc -> Vec[Nd] { var v: Vec[Nd] = Vec.new(); v.push(x); return v }
+func bP(_ x: Nd) using Alloc -> Vec[Nd] { var v: Vec[Nd] = Vec.new(); v.push(copy x); return v }
 
 func firstCharLower(_ s: Str) -> Bool {
     let c = s.charAt(0) ?? ' '
@@ -2326,7 +2326,7 @@ func parseIf(_ p: inout Ps) using Alloc -> Nd {
 }
 
 func parsePostfix(_ p: inout Ps, _ start: Nd) using Alloc -> Nd {
-    var lhs = start
+    var lhs = copy start
     var go: Bool = true
     while go {
         if isKind(p, TokKind.lparen) {
@@ -3090,7 +3090,7 @@ struct Env {
 
 func noop() {}
 
-func addName(_ env: inout Env, _ n: String) using Alloc { env.names.push(n) }
+func addName(_ env: inout Env, _ n: String) using Alloc { env.names.push(copy n) }
 
 // Scope tracking for duplicate-definition detection: each scope records where it
 // began in `names`; a binding clashes only with names introduced at the same
@@ -3145,7 +3145,7 @@ func popTo(_ env: inout Env, _ target: Int) {
 }
 
 func reportUndef(_ env: inout Env, _ n: String) using Alloc {
-    if !inScope(env, n) { env.bad.push(n) }
+    if !inScope(env, n) { env.bad.push(copy n) }
 }
 
 func addBuiltins(_ env: inout Env) using Alloc {
@@ -3462,7 +3462,7 @@ func bareNote(_ env: inout Env, _ n: String, _ from: Int) using Alloc {
         if streq(env.bareMiss.get(i) ?? own(""), n) { return }
         i = i + 1
     }
-    env.bareMiss.push(n)
+    env.bareMiss.push(copy n)
 }
 
 func bareScan(_ env: inout Env, _ p: Nd, _ from: Int) using Alloc {
@@ -3519,7 +3519,7 @@ func tryModRef(_ env: inout Env, _ base: Vec[Nd], _ n: String) using Alloc -> Bo
 func modSegs(_ base: Vec[Nd], _ n: String) using Alloc -> Vec[String] {
     var segs = modBaseSegs(base)
     if segs.len() == 0 { return Vec.new() }
-    segs.push(n)
+    segs.push(copy n)
     return segs
 }
 
@@ -3538,7 +3538,7 @@ func modSegsOf(_ e: Nd) using Alloc -> Vec[String] {
 
 func modSingle(_ h: String) using Alloc -> Vec[String] {
     var v: Vec[String] = Vec.new()
-    v.push(h)
+    v.push(copy h)
     return v
 }
 
@@ -3546,7 +3546,7 @@ func modNested(_ b2: Vec[Nd], _ m2: String, _ chain2: Bool) using Alloc -> Vec[S
     if chain2 { return Vec.new() }
     var inner = modBaseSegs(b2)
     if inner.len() == 0 { return Vec.new() }
-    inner.push(m2)
+    inner.push(copy m2)
     return inner
 }
 
@@ -3773,7 +3773,7 @@ func tnCollectType(_ env: inout TnEnv, _ d: Nd) using Alloc {
 func tnRecordType(_ env: inout TnEnv, _ name: String, _ generics: Vec[Nd]) using Alloc {
     env.types.push(copy name)
     env.userTypes.push(copy name)
-    if generics.len() > 0 { env.genericUserTypes.push(name) }
+    if generics.len() > 0 { env.genericUserTypes.push(copy name) }
 }
 
 func tnCheck(_ env: inout TnEnv, _ u: NUnit, _ srcPaths: Vec[String],
@@ -4535,7 +4535,7 @@ func recordFunc(_ env: inout CapEnv, _ name: String, _ mods: String, _ caps: Vec
         i = i + 1
     }
     if containsSub(mods, "async") {
-        env.fcNames.push(name)
+        env.fcNames.push(copy name)
         env.fcCaps.push("Async")
     }
 }
@@ -4548,8 +4548,8 @@ func capRowFor(_ env: inout CapEnv, _ name: String, _ t: Nd) using Alloc {
 }
 
 func addRow(_ env: inout CapEnv, _ name: String, _ path: String) using Alloc {
-    env.fcNames.push(name)
-    env.fcCaps.push(path)
+    env.fcNames.push(copy name)
+    env.fcCaps.push(copy path)
 }
 
 // ----- pass 2: walk bodies, discharging capability uses ---------------------
@@ -5068,9 +5068,9 @@ func exAddSigRow(_ env: inout ExEnv, _ name: String, _ idx: Int, _ p: Nd) using 
 }
 
 func exPushSig(_ env: inout ExEnv, _ name: String, _ idx: Int, _ md: String) using Alloc {
-    env.sigName.push(name)
+    env.sigName.push(copy name)
     env.sigIdx.push(idx)
-    env.sigMode.push(md)
+    env.sigMode.push(copy md)
 }
 
 func exModeOf(_ env: inout ExEnv, _ name: String, _ idx: Int) using Alloc -> String {
@@ -5211,8 +5211,8 @@ func exAsyncParamRow(_ env: inout ExEnv, _ name: String, _ nm: String, _ lbl: St
 }
 
 func exParamName(_ nm: String, _ lbl: String) -> String {
-    if streq(nm, "") { return lbl }
-    return nm
+    if streq(nm, "") { return copy lbl }
+    return copy nm
 }
 
 func exAsyncMsg(_ fn: String, _ pn: String) using Alloc -> String {
@@ -5379,8 +5379,8 @@ func exGatherArgVal(_ env: inout ExEnv, _ fname: String, _ idx: Int, _ isInout: 
 }
 
 func exPushBorrow(_ bs: inout Borrows, _ root: String, _ path: String, _ isInout: Bool) using Alloc {
-    bs.roots.push(root)
-    bs.paths.push(path)
+    bs.roots.push(copy root)
+    bs.paths.push(copy path)
     bs.inouts.push(isInout)
 }
 
@@ -5792,7 +5792,7 @@ func ndsCopyO(_ xs: Vec[Nd]) using Alloc -> Vec[Nd] {
 }
 
 func ownCollectStatic(_ env: inout OwnEnv, _ name: String, _ ty: Vec[Nd]) using Alloc {
-    env.staticName.push(name)
+    env.staticName.push(copy name)
     env.staticTy.push(ty.get(0) ?? Nd.wildcard)
 }
 
@@ -5809,7 +5809,7 @@ func ownCollectFunc(_ env: inout OwnEnv, _ name: String, _ params: Vec[Nd], _ r:
 }
 
 func ownNoteNever(_ env: inout OwnEnv, _ name: String, _ path: String) using Alloc {
-    if streq(path, "Never") { env.neverFns.push(name) }
+    if streq(path, "Never") { env.neverFns.push(copy name) }
 }
 
 func ownCollectStruct(_ env: inout OwnEnv, _ name: String, _ isLinear: Bool, _ fields: Vec[Nd]) using Alloc {
@@ -5830,8 +5830,8 @@ func ownCollectField(_ env: inout OwnEnv, _ owner: String, _ f: Nd) using Alloc 
 }
 
 func ownPushField(_ env: inout OwnEnv, _ owner: String, _ name: String, _ ty: Vec[Nd]) using Alloc {
-    env.fieldOwner.push(owner)
-    env.fieldName.push(name)
+    env.fieldOwner.push(copy owner)
+    env.fieldName.push(copy name)
     env.fieldTy.push(ty.get(0) ?? Nd.wildcard)
 }
 
@@ -5914,9 +5914,9 @@ func ownAddSigRow(_ env: inout OwnEnv, _ name: String, _ idx: Int, _ p: Nd) usin
 }
 
 func ownPushSig(_ env: inout OwnEnv, _ name: String, _ idx: Int, _ md: String) using Alloc {
-    env.sigName.push(name)
+    env.sigName.push(copy name)
     env.sigIdx.push(idx)
-    env.sigMode.push(md)
+    env.sigMode.push(copy md)
 }
 
 func ownModeOf(_ env: inout OwnEnv, _ name: String, _ idx: Int) using Alloc -> String {
@@ -6108,7 +6108,7 @@ func ownRegisterParam(_ env: inout OwnEnv, _ p: Nd) using Alloc {
 
 func ownRegisterParam2(_ env: inout OwnEnv, _ name: String, _ md: String, _ ty: Vec[Nd]) using Alloc {
     env.pName.push(copy name)
-    env.pMode.push(md)
+    env.pMode.push(copy md)
     env.pTy.push(ty.get(0) ?? Nd.wildcard)
     ownRegister(env, name, ty)
 }
@@ -6118,7 +6118,7 @@ func ownRegister(_ env: inout OwnEnv, _ name: String, _ ty: Vec[Nd]) using Alloc
 }
 
 func ownPush(_ env: inout OwnEnv, _ name: String, _ consumed: Bool, _ lin: Bool) using Alloc {
-    env.names.push(name)
+    env.names.push(copy name)
     env.consumed.push(consumed)
     env.isLin.push(lin)
 }
@@ -6145,11 +6145,27 @@ func ownFind(_ env: inout OwnEnv, _ name: String) -> Int {
 
 func ownConsume(_ env: inout OwnEnv, _ name: String) using Alloc {
     if ownConsumeBound(env, name) { return }
+    if ownBorrowedParam(env, name) { return }
     if !streq(ownMovedField(env, name), "") { return }   // ownUse reported the partial move
     let idx = ownFind(env, name)
     if idx < 0 { return }
     if env.consumed.get(idx) ?? false { env.bad.push(ownAlreadyMoved(name)) }
     else { env.consumed.set(idx, true) }
+}
+
+// §19.2 moving a `read` / `inout` parameter: the caller still owns it, as
+// for one of its fields. A linear one is ownRejectMoveOut's.
+func ownBorrowedParam(_ env: inout OwnEnv, _ name: String) using Alloc -> Bool {
+    if ownFind(env, name) < 0 { return false }
+    let pi = ownFindIn(env.pName, name)
+    if pi < 0 || ownFindIn(env.locName, name) >= 0 { return false }
+    if streq(env.pMode.get(pi) ?? own(""), "sink ") { return false }
+    if ownIsLinTy(env, env.pTy.get(pi) ?? Nd.wildcard) { return false }
+    var m: String = "can't move '"
+    m.append(name)
+    m.append("': it's a `read` or `inout` parameter, so the caller still owns it; use `copy` or take it as `sink`")
+    env.bad.push(m)
+    return true
 }
 
 func ownUse(_ env: inout OwnEnv, _ name: String) using Alloc {
@@ -8905,7 +8921,7 @@ func tyPushPayL(_ env: inout TyEnv, _ enumName: String, _ cn: String, _ sp: Stri
 func tyPushPay(_ env: inout TyEnv, _ enumName: String, _ cn: String, _ sp: String) using Alloc {
     env.ecpEnum.push(own(enumName))
     env.ecpCase.push(own(cn))
-    env.ecpType.push(sp)
+    env.ecpType.push(copy sp)
 }
 
 func tyPayTypes(_ env: inout TyEnv, _ enumName: String, _ cn: String) using Alloc -> Vec[String] {
@@ -8921,8 +8937,8 @@ func tyPayTypes(_ env: inout TyEnv, _ enumName: String, _ cn: String) using Allo
 }
 
 func tyPushCase(_ env: inout TyEnv, _ enumName: String, _ cn: String, _ arity: Int) using Alloc {
-    env.ecEnum.push(enumName)
-    env.ecName.push(cn)
+    env.ecEnum.push(copy enumName)
+    env.ecName.push(copy cn)
     env.ecArity.push(arity)
 }
 
@@ -9016,7 +9032,7 @@ func tyPushMethodLabels(_ env: inout TyEnv, _ owner: String, _ name: String, _ p
 func tyPushMl(_ env: inout TyEnv, _ owner: String, _ name: String, _ label: String) using Alloc {
     env.mlOwner.push(own(owner))
     env.mlName.push(own(name))
-    env.mlLabel.push(label)
+    env.mlLabel.push(copy label)
 }
 
 func tyPushMethodM(_ env: inout TyEnv, _ owner: String, _ name: String, _ gens: Vec[Nd], _ result: Vec[Nd], _ isInout: Bool) using Alloc {
@@ -9027,8 +9043,8 @@ func tyPushMethodM(_ env: inout TyEnv, _ owner: String, _ name: String, _ gens: 
 
 func tyPushMethod(_ env: inout TyEnv, _ owner: String, _ name: String, _ gens: Vec[Nd], _ result: Vec[Nd]) using Alloc {
     if gens.len() > 0 { return }
-    env.mStruct.push(owner)
-    env.mName.push(name)
+    env.mStruct.push(copy owner)
+    env.mName.push(copy name)
     env.mRet.push(tyRetSpelling(result))
 }
 
@@ -9051,8 +9067,8 @@ func tyRecordField(_ env: inout TyEnv, _ structName: String, _ f: Nd) using Allo
 // Record a constructible field (`let`/`var`); embeds aren't set by label.
 func tyPushField(_ env: inout TyEnv, _ structName: String, _ kind: String, _ fname: String, _ fty: Vec[Nd]) using Alloc {
     if containsSub(kind, "embed") { return }
-    env.sFldStruct.push(structName)
-    env.sFldName.push(fname)
+    env.sFldStruct.push(copy structName)
+    env.sFldName.push(copy fname)
     env.sFldType.push(tyAnnSpelling(fty))
 }
 
@@ -9293,7 +9309,7 @@ func tyNeKey(_ name: String, _ idx: Int) using Alloc -> String {
 
 func tyPushParamL(_ env: inout TyEnv, _ name: String, _ idx: Int, _ sp: String, _ label: String) using Alloc {
     tyPushParam(env, name, idx, sp)
-    env.pLabel.push(label)
+    env.pLabel.push(copy label)
 }
 
 // §7 a parameter's argument label: none for `_`, else the external label or
@@ -9305,9 +9321,9 @@ func tyWantLabel(_ omitted: Bool, _ label: String, _ name: String) using Alloc -
 }
 
 func tyPushParam(_ env: inout TyEnv, _ name: String, _ idx: Int, _ sp: String) using Alloc {
-    env.pFn.push(name)
+    env.pFn.push(copy name)
     env.pIdx.push(idx)
-    env.pType.push(sp)
+    env.pType.push(copy sp)
 }
 
 func tyArity(_ env: inout TyEnv, _ name: String) -> Int {
@@ -9576,7 +9592,7 @@ func tyGenPushOne(_ env: inout TyEnv, _ n: String, _ bounds: Vec[Nd]) using Allo
 
 func tyGenRow(_ env: inout TyEnv, _ n: String, _ b: String) using Alloc {
     env.gName.push(own(n))
-    env.gBound.push(b)
+    env.gBound.push(copy b)
     env.gSeq.push(env.gNext)
 }
 
@@ -10325,7 +10341,7 @@ func muMethodInout(_ env: inout TyEnv, _ owner: String, _ m: String) using Alloc
 func tyAddSym(_ env: inout TyEnv, _ name: String, _ ty: Vec[Nd]) using Alloc {
     let sp = tyAnnSpelling(ty)
     if !streq(sp, "") {
-        env.symName.push(name)
+        env.symName.push(copy name)
         env.symType.push(sp)
     }
 }
@@ -10822,7 +10838,7 @@ func tyValuePat(_ env: inout TyEnv, _ p: Nd) using Alloc -> Nd {
 }
 
 func tyValueIdent(_ env: inout TyEnv, _ p: Nd, _ n: String) using Alloc -> Nd {
-    if esInList(env.bareMiss, n) { return p }
+    if esInList(env.bareMiss, n) { return copy p }
     return Nd.litP(Vec.new())
 }
 
@@ -11000,7 +11016,7 @@ func tyEnumPKids(_ p: Nd, _ arity: Int) using Alloc -> Vec[Nd] {
 }
 
 func tyKidsOrWild(_ ch: Vec[Nd], _ arity: Int) using Alloc -> Vec[Nd] {
-    if ch.len() == arity { return ch }
+    if ch.len() == arity { return copy ch }
     return tyWilds(arity)
 }
 
@@ -11033,7 +11049,7 @@ func tyOrAlts(_ p: Nd) using Alloc -> Vec[Nd] {
 
 // Expand or-patterns at each row's head into one row per alternative.
 func tyExpandOr(_ rows: Vec[Nd]) using Alloc -> Vec[Nd] {
-    var cur = rows
+    var cur = copy rows
     var again: Bool = true
     while again {
         again = false
@@ -12236,11 +12252,11 @@ func tyCtorArgLabeled(_ env: inout TyEnv, _ structName: String, _ idx: Int, _ la
     let ft = tyFieldType(env, structName, label)
     // §7 a field typed by the struct's own parameter takes any value: the
     // construction binds it (the bootstrap infers the instance).
-    if tyIsTypeGenOf(env, structName, ft) { seen.push(label); return }
+    if tyIsTypeGenOf(env, structName, ft) { seen.push(copy label); return }
     let at = tyInferBoxed(env, val)
     tyLitRange(env, val, ft)
     if !tyFits(at, val, ft) { env.bad.push(tyFieldMsg(label, ft, at)) }
-    seen.push(label)
+    seen.push(copy label)
 }
 
 func tyCtorMissing(_ env: inout TyEnv, _ structName: String, _ seen: inout Vec[String]) using Alloc {
@@ -13867,8 +13883,8 @@ func tyNumResult(_ lt: String, _ rt: String, _ needInt: Bool) using Alloc -> Str
     if needInt { lok = tyIsInt(lt) }
     if !lok { return own("") }
     if !tyReqMatch(lt, rt) { return own("") }
-    if streq(lt, "Int") || streq(lt, "UInt") { return rt }
-    return lt
+    if streq(lt, "Int") || streq(lt, "UInt") { return copy rt }
+    return copy lt
 }
 
 // The self-host AST spells both prefix logical-not `!x` and postfix force-unwrap
@@ -14151,7 +14167,7 @@ func tyMethodRet(_ env: inout TyEnv, _ owner: String, _ name: String) using Allo
                 if let mn = env.mName.get(i) {
                     if streq(mn, name) {
                         let r = env.mRet.get(i) ?? own("")
-                        if streq(r, "Self") { return owner }
+                        if streq(r, "Self") { return copy owner }
                         return r
                     }
                 }
@@ -14227,7 +14243,7 @@ func tyVecTSpelling(_ len: String, _ elem: Vec[Nd]) using Alloc -> String {
 }
 
 func tyNamedSpelling(_ path: String, _ hasG: Bool, _ args: Vec[Nd]) using Alloc -> String {
-    var s: String = path
+    var s: String = copy path
     if hasG && args.len() > 0 {
         s.append("[")
         var i: Int = 0
@@ -14268,7 +14284,7 @@ func tyLitRange(_ env: inout TyEnv, _ e: Vec[Nd], _ to: String) using Alloc {
     if !tyIsInt(t) { return }
     var neg: Bool = false
     var lit: String = own("")
-    var cur: Vec[Nd] = e
+    var cur: Vec[Nd] = copy e
     var go: Bool = true
     while go {
         go = false

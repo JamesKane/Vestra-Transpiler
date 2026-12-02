@@ -10,6 +10,6 @@ enum Maybe[T] {
 struct Plain { let x: Int32 }
 
 func f(_ a: Gen[Int32], _ b: Vec[Int32], _ c: Maybe[Bool], _ p: Plain) -> Int32 {
-    let d: Gen[Int32] = a
+    let d: Gen[Int32] = copy a
     return 0
 }

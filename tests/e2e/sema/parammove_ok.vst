@@ -1,0 +1,33 @@
+// §19.2 a `read` or `inout` parameter is the caller's value: `copy` duplicates it, a `sink` parameter is the function's own to move, and a Trivial one copies implicitly.
+
+struct Wrap { var s: String }
+
+func take(_ s: sink String) -> Int64 { return s.len() }
+
+func copied(_ s: String) -> Int64 { return take(copy s) }
+
+func owned(_ s: sink String) -> Wrap { return Wrap(s: s) }
+
+func kept(_ s: inout String) -> String {
+    let t = copy s
+    s = "changed"
+    return t
+}
+
+func trivial(_ n: Int32) -> Int32 {
+    let m = n
+    return n + m
+}
+
+func generic[T](_ x: T) -> T { return copy x }
+
+func peek(_ s: String) -> Int64 { return s.len() }
+
+func main() using Alloc, Log -> Int32 {
+    var s: String = "abc"
+    let a = copied(s)
+    let w = owned(copy s)
+    let k = kept(&s)
+    println("\(a) \(w.s) \(k) \(s) \(trivial(2)) \(generic(5)) \(peek(s))")
+    return 0
+}

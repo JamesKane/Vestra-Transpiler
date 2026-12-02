@@ -24,7 +24,7 @@ struct Item {
     }
 
     inout func add(_ t: Str) using Alloc {
-        self.tags.push(t)
+        self.tags.push(copy t)
         self.count += 1
     }
 
@@ -41,7 +41,7 @@ struct Item {
 func make(_ n: Str) using Alloc -> Item {
     var tags: Vec[String] = Vec.new()
     tags.push("new")
-    return Item(name: n, tags: tags, tag: Tag(label: "plain", weight: 1), count: 0)
+    return Item(name: copy n, tags: tags, tag: Tag(label: "plain", weight: 1), count: 0)
 }
 
 func weight(_ i: Item) -> Int32 {

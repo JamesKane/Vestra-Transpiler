@@ -19,9 +19,9 @@ struct Buffer[const N: Int32] {
 
 func bounded[T: Ord](_ a: T, _ b: T) -> T {
     if a < b {
-        return b
+        return copy b
     }
-    return a
+    return copy a
 }
 
 struct Pair[T] {
@@ -46,9 +46,9 @@ struct Holder {
 
     func pick[T](_ a: T, _ b: T) -> T {
         if self.n > 0 {
-            return a
+            return copy a
         }
-        return b
+        return copy b
     }
 }
 

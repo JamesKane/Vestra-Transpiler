@@ -5,7 +5,7 @@ module examples.generics
 
 // Identity over any type — instantiated below at Int32 and Float64.
 func identity[T](_ x: T) -> T {
-    return x
+    return copy x
 }
 
 // Pick the larger of two values. `>` on T needs the bound `T: Comparable`.

@@ -16,7 +16,7 @@ func both[A, B](_ a: A, _ b: B) -> Bool where A: Eq & Hash, B: Default & Ordered
 }
 
 func plain[T: Hash & Clone](_ v: T) -> T {
-    return v
+    return copy v
 }
 
 func firstOf[T: Eq, const N: Int](_ xs: [N]T) -> T {

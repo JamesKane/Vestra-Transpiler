@@ -643,6 +643,22 @@ void OwnershipChecker::consume_place(const ast::Expr& e, diag::SourceRange site)
     if (consume_bound(sym, site)) {
         return;
     }
+    // §19.2 moving out of a borrow: the caller still owns the value, as for
+    // one of its fields (consume_field). A linear one is reject_move_out's.
+    if (sym->kind == SymbolKind::Parameter && current_func_ != nullptr
+        && !is_linear_type(sym->type)) {
+        for (const auto& p : current_func_->params) {
+            if (p.name == sym->name && p.mode != ast::ParamMode::Sink) {
+                reporter_->report(
+                    diag::Diagnostic::error(
+                        std::format("can't move '{}': it's a `read` or `inout` parameter, so the "
+                                    "caller still owns it; use `copy` or take it as `sink`",
+                                    sym->name))
+                        .at(site));
+                return;
+            }
+        }
+    }
     auto [it, inserted] = bindings_.try_emplace(sym);
     if (!it->second.moved_fields.empty()) {
         return;  // check_use reported the partially moved value

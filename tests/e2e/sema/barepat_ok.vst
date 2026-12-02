@@ -12,7 +12,7 @@ func code(_ k: Key) -> Int32 {
 }
 
 func pick(_ p: (Int32, Int32), _ q: (Int32, Int32)) -> Int32 {
-    let (a, b) = q
+    let (a, b) = copy q
     return match p {
         case (0, let y): y + a
         case let v: b
